@@ -1,13 +1,16 @@
 import { validateRecord, projectRecord } from './catalog.mjs';
 import { canonical, decodeDomain, selectValue } from './values.mjs';
 import { sourceKey, catalogKey, incomingPrefix, incomingKey, claimKey } from './keys.mjs';
-import { treePut, treeDelete, readRoot, treeGet } from './tree.mjs';
+import { insertPartition, treePut, treeDelete, readRoot, treeGet } from './tree.mjs';
 import { affectedPathContributors, loadPathSources } from './reference-path.mjs';
 
+// The engine collects scopes across composed mutations. Only the transaction
+// owner knows whether publication succeeded.
+export const stagedRoots = Symbol('staged roots');
 const fail = (code, message) => { throw Object.assign(new Error(message), { code }); };
 const equal = (a, b) => canonical(a) === canonical(b);
 function relations(catalog, record) {
-  const references = [], claims = [];
+  const references = [], claims = [], indexed = [];
   const model = catalog.models[record.model];
   for (const spec of model.references) {
     if (!Object.hasOwn(record.data, spec.field)) continue;
@@ -15,7 +18,7 @@ function relations(catalog, record) {
     if (spec.many && !Array.isArray(value)) fail('INVALID_REFERENCE', 'Expected reference array');
     (spec.many ? value : [value]).forEach((id, position) => {
       decodeDomain('id', id);
-      references.push({ tenant: record.tenant, sourceId: record.id, slot: spec.slot, position, targetId: id, targets: [...spec.targets] });
+      (spec.reverseSlot ? indexed : references).push({ tenant: record.tenant, sourceId: record.id, slot: spec.slot, position, targetId: id, targets: [...spec.targets] });
     });
   }
   for (const spec of model.uniqueness) {
@@ -26,7 +29,7 @@ function relations(catalog, record) {
     });
     claims.push({ tenant: record.tenant, model: record.model, slot: spec.slot, values, sourceId: record.id });
   }
-  return { references, claims };
+  return { references, claims, indexed };
 }
 const scopeOf = occurrence => ({ tenant: occurrence.tenant, view: occurrence.view, partition: occurrence.partition });
 
@@ -55,7 +58,7 @@ function occurrencesBySlot(occurrences) {
   return new Map(occurrences.map(o => [canonical([o.view, o.slot]), o]));
 }
 
-async function reconcileMemberships(tx, catalog, oldRows, nextRows) {
+async function reconcileMemberships(tx, catalog, oldRows, nextRows, additions) {
   const old = occurrencesBySlot(oldRows);
   const next = occurrencesBySlot(nextRows);
   for (const key of new Set([...old.keys(), ...next.keys()])) {
@@ -71,7 +74,11 @@ async function reconcileMemberships(tx, catalog, oldRows, nextRows) {
     if (a) {
       if (!await treeDelete(tx, catalog, a)) fail('CORRUPT_STATE', 'Missing old membership');
     }
-    if (b) await treePut(tx, catalog, b);
+    if (b) {
+      const target = canonical(scopeOf(b));
+      if (!additions.has(target)) additions.set(target, []);
+      additions.get(target).push(b);
+    }
   }
 }
 
@@ -99,9 +106,14 @@ export async function createMutation(tx, catalog, tenant) {
     state = 'staging';
     try {
       const commands = commandsFor(catalog, tenant, changes), changed = [];
+      for (let i = 0; i < commands.length; i += 128) {
+        const batch = commands.slice(i, i + 128);
+        const previous = await tx.getMany(batch.map(command => sourceKey(tenant, command.id)));
+        batch.forEach((command, n) => { command.old = previous[n]; });
+      }
       for (const command of commands) {
-        const key = sourceKey(tenant, command.id), current = await tx.get(key), next = command.record;
-        command.old = current; command.next = next;
+        const current = command.old, next = command.record;
+        command.next = next;
         if (current !== undefined) {
           validateRecord(catalog, current);
           if (current.id !== command.id || current.tenant !== tenant) fail('CORRUPT_STATE', 'Source key mismatch');
@@ -118,9 +130,9 @@ export async function createMutation(tx, catalog, tenant) {
         new Map([...entries].map(([id, entry]) => [id, entry.next])), referenceWork);
       // Ordinary no-op commands still protect/check their old memberships.
       for (const command of commands) affected.add(command.id);
-      const originals = new Map();
+      const originals = new Map(), byId = new Map(commands.map(command => [command.id, command]));
       for (const id of affected) {
-        const command = commands.find(entry => entry.id === id);
+        const command = byId.get(id);
         originals.set(id, command ? command.old : await tx.get(sourceKey(tenant, id)));
       }
       const oldContext = await loadPathSources(tx, catalog, tenant, [...originals.values()], referenceWork);
@@ -138,16 +150,17 @@ export async function createMutation(tx, catalog, tenant) {
         if (command.next) await tx.set(key, command.next); else await tx.delete(key);
       }
       const finals = new Map();
-      for (const id of affected) finals.set(id, await tx.get(sourceKey(tenant, id)));
+      for (const id of affected) finals.set(id, byId.has(id) ? byId.get(id).next : originals.get(id));
       const finalContext = await loadPathSources(tx, catalog, tenant, [...finals.values()], referenceWork);
-      const projections = [];
+      const projections = [], additions = new Map();
       for (const [id, record] of finals) {
         const rows = record ? projectRecord(catalog, record, finalContext) : [];
-        await reconcileMemberships(tx, catalog, before.get(id), rows);
+        await reconcileMemberships(tx, catalog, before.get(id), rows, additions);
         const entry = entries.get(id);
         entry.next = record; entry.header ??= record; entry.nextOccurrences = rows;
         projections.push({ sourceId: id, old: before.get(id), next: rows });
       }
+      for (const rows of additions.values()) await insertPartition(tx,catalog,rows);
       state = 'open';
       return { sources: commands.map(command => ({ old: command.old, next: command.next })), projections, oldContext, finalContext };
     } catch (error) { state = 'failed'; throw error; }
@@ -159,8 +172,8 @@ export async function createMutation(tx, catalog, tenant) {
       const touched = [...entries.values()].map(entry => ({
         ...entry,
         changed: entry.old === undefined ? entry.next !== undefined : entry.next === undefined || !equal(entry.old, entry.next),
-        oldRelations: entry.old !== undefined ? relations(catalog, entry.old) : { references: [], claims: [] },
-        nextRelations: entry.next !== undefined ? relations(catalog, entry.next) : { references: [], claims: [] },
+        oldRelations: entry.old !== undefined ? relations(catalog, entry.old) : { references: [], claims: [], indexed: [] },
+        nextRelations: entry.next !== undefined ? relations(catalog, entry.next) : { references: [], claims: [], indexed: [] },
       }));
       // Guard and release every old claim/reference before any acquisition.
       for (const entry of touched) {
@@ -176,11 +189,12 @@ export async function createMutation(tx, catalog, tenant) {
         }
       }
       for (const entry of touched) {
-        for (const ref of entry.nextRelations.references) {
+        for (const ref of [...entry.nextRelations.references, ...entry.nextRelations.indexed]) {
           const target = await tx.get(sourceKey(tenant, ref.targetId));
           if (!target || target.tenant !== tenant || target.id !== ref.targetId || !ref.targets.includes(target.model)) fail('INVALID_REFERENCE', `Invalid final reference ${ref.targetId}`);
-          if (entry.changed) await tx.set(incomingKey(catalog, tenant, ref.targetId, ref), ref);
         }
+        if (entry.changed) for (const ref of entry.nextRelations.references)
+          await tx.set(incomingKey(catalog, tenant, ref.targetId, ref), ref);
         for (const claim of entry.nextRelations.claims) {
           const key = claimKey(catalog, tenant, claim.model, claim.slot, claim.values), stored = await tx.get(key);
           if (stored !== undefined && !equal(stored, claim)) fail('DUPLICATE_CLAIM', `Claim already held: ${claim.slot}`);
@@ -188,7 +202,13 @@ export async function createMutation(tx, catalog, tenant) {
         }
       }
       for (const entry of touched) if (entry.old && !entry.next) {
-        if ((await tx.scan({ prefix: incomingPrefix(catalog, tenant, entry.old.id), limit: 1 })).length) fail('DELETE_RESTRICTED', `Source ${entry.old.id} still referenced`);
+        const { id, model } = entry.old;
+        for (const view of catalog.reverseViews[model] ?? []) {
+          if (await readRoot(tx, catalog, { tenant, view, partition:[id] }))
+            fail('DELETE_RESTRICTED', `Source ${id} still referenced`);
+        }
+        if (catalog.incomingModels.includes(model) && (await tx.scan({ prefix: incomingPrefix(catalog, tenant, id), limit: 1 })).length)
+          fail('DELETE_RESTRICTED', `Source ${id} still referenced`);
       }
       // Validator obligations follow committed old-to-final transitions. A scope
       // visited only by transient stages is not part of the final mutation.
@@ -219,6 +239,7 @@ export async function createMutation(tx, catalog, tenant) {
       }
       // Counts describe committed old-to-final differences, not transient staging work.
       const changedSources = touched.filter(entry => entry.changed).length;
+      if (tx[stagedRoots]) for (const [key, scope] of scopes) tx[stagedRoots].set(key, scope);
       state = 'finished';
       return { changedSources, changedMemberships, trees: [...scopes.values()], metrics: tx.inspect(), referenceWork };
     } catch (error) { state = 'failed'; throw error; }

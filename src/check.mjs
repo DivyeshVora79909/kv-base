@@ -25,7 +25,10 @@ export async function checkStore(store, catalog, tenant) {
     const incoming = await load(allIncomingPrefix(catalog, tenant));
     const claims = await load(allClaimsPrefix(catalog, tenant));
     ensure(roots.size === expected.trees.length, 'Root inventory size');
-    inventory(incoming, new Map(expected.references.map(ref => [incomingKey(catalog, tenant, ref.targetId, ref), ref])), 'Incoming');
+    const sourceModels = new Map(sources.map(({value}) => [value.id, catalog.definition.models[value.model]]));
+    const physical = expected.references.filter(ref => !sourceModels.get(ref.sourceId).references
+      .find(spec => spec.slot === ref.slot).reverseSlot);
+    inventory(incoming, new Map(physical.map(ref => [incomingKey(catalog, tenant, ref.targetId, ref), ref])), 'Incoming');
     inventory(claims, new Map(expected.claims.map(claim => [claimKey(catalog, tenant, claim.model, claim.slot, claim.values), claim])), 'Unique');
     const visited = new Set();
     for (const tree of expected.trees) {
@@ -67,6 +70,6 @@ export async function checkStore(store, catalog, tenant) {
     }
     ensure(visited.size === nodes.size, 'Orphan node inventory');
     await checkReactive(tx, catalog, tenant, sources.map(row => row.value));
-    return { sources: sources.length, trees: roots.size, occurrences: nodes.size, references: incoming.size, claims: claims.size };
+    return { sources: sources.length, trees: roots.size, occurrences: nodes.size, references: expected.references.length, claims: claims.size };
   });
 }

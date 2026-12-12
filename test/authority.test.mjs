@@ -26,7 +26,7 @@ test('hand-drawn owner DAG separates direct group scope, descendants and action 
   assert.deepEqual(sorted(scope.descendants),['child','leaf']);
   for(const owner of ['u','child','leaf','g1','gi']) {
     assert.equal(permits(scope,record(owner),'read'),true,owner);
-    assert.equal(permits(scope,record(owner),'update'),true,owner);
+    assert.equal(permits(scope,record(owner),'update'),['u','child','leaf'].includes(owner),owner);
     assert.equal(permits(scope,record(owner),'create'),false,'grandparent grant must not inherit');
     assert.equal(permits(scope,record(owner),'delete'),false,'inactive parent grant must not inherit');
     assert.equal(permits(scope,record(owner),'use'),false,'User-parent grant must not inherit');
@@ -43,7 +43,7 @@ test('delete excludes group parents, admin preserves owner scope, and Use requir
   for(const owner of ['g1','gi','t','peer']) assert.equal(permits(scope,record(owner),'delete'),false);
   user.grants=grants([],true);
   scope=resolveAuthority(prepareAuthority(catalog,graph),{tenant:'t',actor:'u'});
-  assert.equal(permits(scope,record('g1'),'create'),true);
+  assert.equal(permits(scope,record('g1'),'create'),false);
   assert.equal(permits(scope,record('peer'),'read'),false);
   assert.equal(permits(scope,record(),'use'),false);
   graph.principals.find(p=>p.id==='g1').grants.resources.item.push('use');

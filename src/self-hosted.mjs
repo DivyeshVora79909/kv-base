@@ -11,7 +11,10 @@ import { openFoundationDbStore } from './foundationdb.mjs';
 import { createKeyring } from './keyring.mjs';
 import { createIdentity } from './identity.mjs';
 import { createIdentityProofs } from './identity-proofs.mjs';
-import { createCredentialCustody, createEffectWorker } from './effects.mjs';
+import { createWebhookInbox } from './webhooks.mjs';
+import { createRootScheduler } from './root-scheduler.mjs';
+import { indexId } from './index-declaration.mjs';
+import { createCredentialCustody, createEffectWorker, EFFECT_QUEUE, effectSubscriptions } from './effects.mjs';
 import { openObjectStore } from './objects.mjs';
 import { createService } from './service.mjs';
 import { mutateInTransaction } from './mutate.mjs';
@@ -53,7 +56,7 @@ export async function writeDeployment({ deploymentFile, descriptor } = {}) {
  * routes use this one prepared catalog and operator-enrolled username mapping. */
 export async function openSelfHosted({ descriptor, deploymentFile, definition, catalog: prepared, keys, activeKey, keyring: suppliedKeyring, keyringFile, logins, contacts, channels, providers,
   deliveryActor = 'admin', deliveryContext: suppliedDeliveryContext, publicModels = ['Ledger', 'Entry', 'Object'], objectModel = 'Object', clock = Date.now,
-  passwordPolicy, proofPolicy, objectLimits, objectCheckLimits = {}, engineLimits, serviceLimits = {}, workerLimits = {}, onError = () => {}, applyEffect, onBootstrapPhase = async () => {}, storage: suppliedStorage } = {}) {
+  webhooks, passwordPolicy, proofPolicy, objectLimits, objectCheckLimits = {}, engineLimits, serviceLimits = {}, workerLimits = {}, onError = () => {}, applyEffect, onBootstrapPhase = async () => {}, storage: suppliedStorage } = {}) {
   if (process.platform !== 'linux') fail('INVALID_DEPLOYMENT', 'Selected self-hosted target is Linux');
   fields(serviceLimits, ['maxBodyBytes', 'maxResponseBytes', 'maxActive', 'maxPageSize', 'requestTimeoutMs', 'maxUploadBytes', 'maxDownloadBytes', 'writableModels'], []);
   fields(workerLimits, ['workerId', 'leaseMs'], []);
@@ -67,7 +70,7 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
   const deliveryContext = suppliedDeliveryContext ?? { tenant: descriptor.tenant, actor: deliveryActor }; fields(deliveryContext, ['tenant', 'actor']); if (deliveryContext.tenant !== descriptor.tenant) fail('INVALID_DEPLOYMENT', 'Delivery scope differs');
   const keyring = suppliedKeyring ?? createKeyring({ keys, activeKey }), storage = suppliedStorage ?? await openFoundationDbStore({ clusterFile: descriptor.clusterFile, prefix: descriptor.prefix });
   if (storage.location?.adapter !== 'foundationdb' || storage.location.clusterFile !== descriptor.clusterFile || storage.location.prefix !== descriptor.prefix) { if (!suppliedStorage) await storage.close(); fail('INVALID_DEPLOYMENT', 'Storage must bind the selected FoundationDB target'); }
-  let service, timer, workerPoll, closing = false, closed = false, draining = false, serving = false, starting = false, closePromise, pausePromise, startPromise, quiescePromise, maintenance;
+  let service, scheduler, timer, workerPoll, closing = false, closed = false, draining = false, serving = false, starting = false, closePromise, pausePromise, startPromise, quiescePromise, maintenance;
   const work = new Set(), maintenanceWork = new Set(), token = Symbol('runtime admission');
   function track(callback, mode) {
     const context = { token, mode, active: true }, tasks = mode === 'maintenance' ? maintenanceWork : work;
@@ -92,9 +95,13 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
     if (targetFields.some(key => current[key] !== descriptor[key]) || canonical(current.previousIncarnations ?? []) !== canonical(descriptor.previousIncarnations ?? [])) fail('RESTORE_FENCED', 'Runtime is no longer the selected installation'); return current.incarnation;
   };
   let engine, identity, custody;
-  let objects, proofs, worker;
+  let objects, proofs, worker, inbox;
   try {
     engine = createEngine({ store: storage, catalog, tenant: descriptor.tenant, ...(engineLimits ? { limits: engineLimits } : {}) });
+    if (webhooks) {
+      if (!catalog.indexes[indexId(EFFECT_QUEUE)]) fail('INVALID_DEPLOYMENT','Webhooks need the partitioned effect catalog');
+      inbox=createWebhookInbox({engine,providers:webhooks,clock,checkFence:getRestoreFence});
+    }
     identity = createIdentity({ engine, keyring, getRestoreFence, clock, ...(passwordPolicy ? { passwordPolicy } : {}) });
     custody = createCredentialCustody({ catalog, keyring, getAuthority: tx => identity.getAuthorityInTransaction(tx), getRestoreFence, getPreviousRestoreFence: () => descriptor.previousIncarnations ?? [], clock });
     proofs = createIdentityProofs({ engine, identity, keyring, getRestoreFence, custody, providers, deliveryContext, contacts, channels, clock, ...(proofPolicy ? { proofPolicy } : {}) });
@@ -143,7 +150,7 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
   function stopAdmission() {
     if (!pausePromise) {
       draining = true; if (timer) clearInterval(timer); timer = undefined;
-      pausePromise = (async () => { await startPromise?.catch(() => {}); await service?.close(); serving = false; await settle(work); })();
+      pausePromise = (async () => { await startPromise?.catch(() => {}); await scheduler?.stop(); await service?.close(); serving = false; await settle(work); })();
     }
     return pausePromise;
   }
@@ -157,7 +164,7 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
     if (typeof callback !== 'function' || closed || closing || quiescePromise) return Promise.reject(Object.assign(Error('One trusted quiesced operation required'), { code: 'SERVICE_CLOSED' }));
     quiescePromise = (async () => { await stopAdmission(); try { maintenance = track(callback, 'maintenance'); const result = await maintenance; await settle(maintenanceWork); return result; } finally { await settle(maintenanceWork); await close(); } })(); return quiescePromise;
   }
-  function start({ host = '127.0.0.1', port = 0, workerIntervalMs = 250, maxJobs = 1 } = {}) {
+  function start({ host = '127.0.0.1', port = 0, workerIntervalMs = catalog.indexes[indexId(EFFECT_QUEUE)] ? 60000 : 250, maxJobs = 1 } = {}) {
     if (contexts.getStore()?.token === token && contexts.getStore().active) return Promise.reject(Object.assign(Error('Cannot start inside admitted runtime work'), { code: 'NESTED_RUNTIME' }));
     if (closing || closed || draining || serving || starting) return Promise.reject(Object.assign(Error('Runtime cannot admit another start'), { code: 'SERVICE_CLOSED' }));
     if (!Number.isSafeInteger(workerIntervalMs) || workerIntervalMs < 0 || workerIntervalMs > 2147483647 || !Number.isSafeInteger(maxJobs) || maxJobs < 1) return Promise.reject(Object.assign(Error('Finite worker schedule required'), { code: 'INVALID_DEPLOYMENT' }));
@@ -166,18 +173,31 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
       try {
         await getRestoreFence(); if ((await health()).status !== 'ready') fail('IDENTITY_UNINITIALIZED', 'Bootstrap must complete before service start'); await engine.check(); await objects.checkFiles(objectCheckLimits);
         if (closing || draining || closed) fail('SERVICE_CLOSED', 'Startup lost admission');
-        service = createService({ engine: safeEngine, identity: safeIdentity, objects: safeObjects, logins, publicModels, operations, getHealth: admittedHealth, admitRequest: callback => admit(callback), clock, onError, ...serviceLimits });
-        const address = await service.listen({ host, port }); if (closing || draining || closed) { await service.close(); fail('SERVICE_CLOSED', 'Startup lost admission'); } serving = true;
-        if (workerIntervalMs !== 0) { timer = setInterval(() => {
-          if (!workerPoll && !draining && !closing) {
-            workerPoll = drainEffects({ maxJobs }).catch(error => { try { onError({ code: error.code ?? 'WORKER_ERROR' }); } catch {} }).finally(() => { workerPoll = undefined; });
-          }
-        }, workerIntervalMs); timer.unref(); }
+        service = createService({ engine: safeEngine, inbox, identity: safeIdentity, objects: safeObjects, logins, publicModels, operations, getHealth: admittedHealth, admitRequest: callback => admit(callback), clock, onError, ...serviceLimits });
+        if (workerIntervalMs && catalog.indexes[indexId(EFFECT_QUEUE)]) {
+          const subscriptions = [...effectSubscriptions(engine, { drain:drainEffects }), ...(inbox?.subscriptions() ?? [])];
+          scheduler = createRootScheduler({ subscriptions, clock, onError });
+        }
+        let address;
+        try { address = await service.listen({ host, port }); }
+        catch (error) { await scheduler?.stop(); scheduler = undefined; throw error; }
+        if (closing || draining || closed) { await service.close(); fail('SERVICE_CLOSED', 'Startup lost admission'); }
+        serving = true;
+        if (scheduler) scheduler.start({ reconcileMs:workerIntervalMs, maxJobs });
+        else if (workerIntervalMs) {
+          // Explicit legacy queue catalogs lack nextDue summaries.
+          timer = setInterval(() => {
+            if (!workerPoll && !draining && !closing) {
+              workerPoll = drainEffects({ maxJobs }).catch(error => { try { onError({ code: error.code ?? 'WORKER_ERROR' }); } catch {} }).finally(() => { workerPoll = undefined; });
+            }
+          }, workerIntervalMs);
+          timer.unref();
+        }
         return { ...address, url: 'http://' + (address.host.includes(':') ? '[' + address.host + ']' : address.host) + ':' + address.port };
       } finally { starting = false; }
     }); return startPromise;
   }
   const admittedBootstrap = input => { try { return admit(() => bootstrap(input)); } catch (error) { return Promise.reject(error); } };
   const admittedHealth = () => { if (closed || closing || draining) return Promise.resolve({ status: 'stopped' }); try { return admit(health, true); } catch (error) { return Promise.reject(error); } };
-  return Object.freeze({ descriptor: Object.freeze(descriptor), storage, catalog, engine: safeEngine, identity: safeIdentity, keyring, custody: safeCustody, proofs: safeProofs, objects: safeObjects, worker: safeWorker, bootstrap: admittedBootstrap, health: admittedHealth, start, drainEffects, quiesce, close });
+  return Object.freeze({ descriptor: Object.freeze(descriptor), storage, catalog, engine: safeEngine, identity: safeIdentity, keyring, custody: safeCustody, proofs: safeProofs, objects: safeObjects, worker: safeWorker, ...(inbox?{drainWebhooks:(...args)=>admit(()=>inbox.drain(...args))}:{}), bootstrap: admittedBootstrap, health: admittedHealth, start, drainEffects, quiesce, close });
 }

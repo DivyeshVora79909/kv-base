@@ -6,7 +6,18 @@ This repository contains the Node redesign extracted from Next-Base. Rust is a
 historical contract reference; no native build, Python runtime, SurrealDB dependency
 or custom application CLI is required.
 
-Use Node 24+:
+The [invoice example](examples/dimensions.mjs) shows how to submit one record,
+index it several ways, reuse an exact reverse relation and publish a selected
+total. The [scheduler](docs/api.md#scheduling-from-durable-roots) uses tenant
+queue summaries to choose work across resources. Its global views live in
+memory and are rebuilt from durable roots. [Signed webhook events](docs/api.md#authenticated-webhook-inbox)
+use the same queue machinery.
+
+**Upgrading an existing deployment?** The default effect catalog changed and
+writes now require control of the owner. Read the [upgrade notes](docs/deployment.md#upgrade-from-the-original-state-only-queue)
+before opening an existing store.
+
+Use Node 24 or newer.
 
 ```sh
 npm ci

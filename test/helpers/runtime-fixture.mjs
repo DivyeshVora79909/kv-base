@@ -11,7 +11,7 @@ import { sourceKey } from '../../src/keys.mjs';
 export { openSelfHosted, pipelineDefinition, pipelinePolicy, pipelineSources };
 export const clusterFile = process.env.KV_BASE_FDB_CLUSTER_FILE;
 export async function runtimeFixture(t, options = {}) {
-  const f = { directory: await mkdtemp(join(tmpdir(), 'kv-base-runtime-')), prefix: 'runtime-' + randomUUID(), providerPrefix: 'runtime-provider-' + randomUUID(), time: 1000, keys: { old: Buffer.alloc(32, 17) }, activeKey: 'old', password: 'a long runtime actor password', catalog: prepareCatalog(pipelineDefinition()) };
+  const f = { directory: await mkdtemp(join(tmpdir(), 'kv-base-runtime-')), prefix: 'runtime-' + randomUUID(), providerPrefix: 'runtime-provider-' + randomUUID(), time: 1000, keys: { old: Buffer.alloc(32, 17) }, activeKey: 'old', password: 'a long runtime actor password', catalog: options.catalog ?? prepareCatalog(pipelineDefinition()) };
   f.deploymentFile = join(f.directory, 'deployment.json'); f.keyringFile = join(f.directory, 'keyring.json'); f.objectRoot = join(f.directory, 'object-files');
   f.descriptor = { version: '1', clusterFile, prefix: f.prefix, objectRoot: f.objectRoot, tenant: 't', catalogIdentity: f.catalog.identity, incarnation: 'incarnation-A' };
   await writeDeployment({ deploymentFile: f.deploymentFile, descriptor: f.descriptor }); await writeFile(f.keyringFile, JSON.stringify({ version: '1', activeKey: 'old', keys: { old: f.keys.old.toString('base64') } }), { mode: 0o600 });

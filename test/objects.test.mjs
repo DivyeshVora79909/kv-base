@@ -77,7 +77,7 @@ test('objects primary FDB independent pending owner transfer invalidates origina
 
 test('objects primary FDB independent ready transfers and policy revocation recheck current Read', { skip }, async t => {
   const f = await fixture(t), bytes = Buffer.from('policy'), grant = await f.begin(bytes); await f.objects.upload(f.token, grant.uploadToken, chunks(bytes)); await f.objects.finalize(f.token, { operationId: 'ready', id: 'blob', uploadToken: grant.uploadToken });
-  const policy = graph(); policy.principals.find(n => n.id === 'visible').grants.resources.Object = ['create', 'update', 'delete']; await f.identity.replacePolicy(policy);
+  const policy = graph(); policy.principals.find(n => n.id === 'editors').grants.resources.Object = ['create', 'update', 'delete']; await f.identity.replacePolicy(policy);
   await assert.rejects(f.objects.download(f.token, 'blob'), { code: 'FORBIDDEN' }); const admin = await f.login('admin'); assert.deepEqual(await collect((await f.objects.download(admin, 'blob')).stream), bytes);
   await f.objects.transfer(admin, { operationId: 'transfer-ready', id: 'blob', owner: 'hidden' });
   const other = await f.login('other'); assert.deepEqual(await collect((await f.objects.download(other, 'blob')).stream), bytes); await assert.rejects(f.objects.download(f.token, 'blob'), { code: 'FORBIDDEN' });
@@ -146,7 +146,7 @@ test('objects primary FDB independent mid-upload transfer fences stale completio
 test('objects primary FDB independent original grant recovery enforces issuing session and current update policy', { skip }, async t => {
   const f = await fixture(t), bytes = Buffer.from('recover'), input = { operationId: 'begin', id: 'blob', owner: 'visible', bytes: bytes.length, sha256: digest(bytes) }, grant = await f.objects.begin(f.token, input);
   await assert.rejects(f.objects.begin(await f.login(), input), { code: 'INVALID_OBJECT_GRANT' });
-  const policy = graph(); policy.principals.find(n => n.id === 'visible').grants.resources.Object = ['read', 'create']; await f.identity.replacePolicy(policy);
+  const policy = graph(); policy.principals.find(n => n.id === 'editors').grants.resources.Object = ['read', 'create']; await f.identity.replacePolicy(policy);
   await assert.rejects(f.objects.begin(f.token, input), { code: 'FORBIDDEN' });
   assert.equal(JSON.stringify(await f.engine.read(tx => tx.scan())).includes(grant.uploadToken), false);
 });

@@ -17,12 +17,12 @@ const statuses = { BAD_REQUEST: 400, INVALID_READ: 400, INVALID_MUTATION: 400, I
   FORBIDDEN: 403, WORK_LIMIT: 429, AUTH_WORK_LIMIT: 429, STORAGE_CONFLICT: 409,
   COMMIT_UNKNOWN: 503, SERVICE_CLOSED: 503, RESTORE_FENCED: 401, AUTH_CHANGED: 409, REQUEST_LIMIT: 413 };
 Object.assign(statuses, { STORAGE_LIMIT: 429, INVALID_OBJECT: 400, INVALID_OBJECT_GRANT: 403,
-  OBJECT_EXISTS: 409, OBJECT_BUSY: 409, OBJECT_SIZE: 413, OBJECT_DIGEST: 400,
+  DELETE_RESTRICTED: 409, OBJECT_EXISTS: 409, OBJECT_BUSY: 409, OBJECT_SIZE: 413, OBJECT_DIGEST: 400,
   OBJECT_TIMEOUT: 408, OBJECT_NOT_READY: 409, INVALID_CURSOR: 400, STALE_CURSOR: 409 });
 
 /** Fixed host routes. Caller input never supplies context, policy providers,
  * transport callbacks, secret keys or diagnostic APIs. TLS belongs to the host. */
-export function createService({ engine, identity, logins, publicModels, writableModels, operations = {}, objects,
+export function createService({ engine, identity, logins, publicModels, writableModels, operations = {}, objects, inbox,
   maxBodyBytes = 262144, maxResponseBytes = 4194304, maxActive = 32, maxPageSize = 100,
   requestTimeoutMs = 30000, maxUploadBytes = 16777216, maxDownloadBytes = maxUploadBytes, clock = Date.now, onError = () => {}, getHealth = () => ({ status: 'ok' }), admitRequest = callback => callback() }) {
   if (!engine?.catalog || !identity || identity.tenant !== engine.tenant || !logins || !Array.isArray(publicModels) || writableModels !== undefined && !Array.isArray(writableModels)
@@ -33,6 +33,8 @@ export function createService({ engine, identity, logins, publicModels, writable
   for (const model of writes) if (!models.has(model) || model === objects?.model) fail('INVALID_SERVICE', 'Writable models must be public ordinary authored models');
   if (maxResponseBytes < 128) fail('INVALID_SERVICE', 'Response bound must fit a status');
   for (const model of models) if (!engine.catalog.models[model]?.access || engine.catalog.models[model]?.managed) fail('INVALID_SERVICE', 'Only public authored models may be exposed');
+  if (inbox && (inbox.tenant!==engine.tenant || inbox.targetModels.some(model=>writes.has(model))))
+    fail('INVALID_SERVICE','Webhook targets require protected server writes');
   const extras = new Map(Object.entries(operations));
   for (const [path, operation] of extras) {
     if (!/^\/v1\/[a-z][a-z0-9/-]+$/.test(path)) fail('INVALID_SERVICE', 'Invalid fixed operation');
@@ -52,7 +54,7 @@ export function createService({ engine, identity, logins, publicModels, writable
       while (true) { const next = await Promise.race([iterator.next(), deadline]); if (next.done) break; bytes += next.value.length; if (bytes > maximum) fail('REQUEST_LIMIT', 'Body too large'); yield next.value; }
     } finally { clearTimeout(timer); void iterator.return?.().catch?.(() => {}); }
   }
-  async function json(request) {
+  async function jsonBytes(request) {
     if (request.headers['content-type']?.split(';')[0] !== 'application/json') fail('BAD_REQUEST', 'JSON required');
     const length = request.headers['content-length'];
     if (length !== undefined && (!/^\d+$/.test(length) || Number(length) > maxBodyBytes)) fail('REQUEST_LIMIT', 'Body too large');
@@ -60,7 +62,11 @@ export function createService({ engine, identity, logins, publicModels, writable
     for await (const part of body(request, maxBodyBytes)) {
       size += part.length; if (size > maxBodyBytes) fail('REQUEST_LIMIT', 'Body too large'); parts.push(part);
     }
-    try { const result = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(parts))); assertJson(result); return result; }
+    return Buffer.concat(parts);
+  }
+  async function json(request) {
+    const bytes=await jsonBytes(request);
+    try { const result = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); assertJson(result); return result; }
     catch { fail('BAD_REQUEST', 'Malformed JSON'); }
   }
   function send(response, status, result) {
@@ -149,6 +155,12 @@ export function createService({ engine, identity, logins, publicModels, writable
         try { await pipeline(result.stream, response, { signal }); } catch (cause) { if (signal.aborted) fail('REQUEST_TIMEOUT', 'Download deadline exceeded'); throw cause; } return;
       }
       if (request.method !== 'POST') { send(response, 404, { error: 'NOT_FOUND' }); return; }
+      const webhook = inbox && /^\/v1\/webhooks\/([a-z][a-z0-9-]{0,63})$/.exec(url.pathname);
+      if (webhook) {
+        const result = await inbox.receive(webhook[1], request.headers['x-webhook-signature'], await jsonBytes(request));
+        send(response, 200, result);
+        return;
+      }
       const objectMethod = objects && { '/v1/objects/begin': 'begin', '/v1/objects/finalize': 'finalize', '/v1/objects/remove': 'remove', '/v1/objects/transfer': 'transfer' }[url.pathname];
       if (!['/v1/login', '/v1/logout', '/v1/password', '/v1/mutate', '/v1/query'].includes(url.pathname) && !extras.has(url.pathname) && !objectMethod) { send(response, 404, { error: 'NOT_FOUND' }); return; }
       const anonymous = url.pathname === '/v1/login' || extras.get(url.pathname)?.authenticated === false;

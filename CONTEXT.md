@@ -1,5 +1,32 @@
 # Current context and local handoff
 
+## Current design in brief
+
+- The client writes ordinary records. The catalog binds each record to selected
+  dimension groups. Each order has its own aliases, summaries and validators.
+  [Invoice example](examples/dimensions.mjs) covers grouped orders, an indexed
+  reverse reference, member proof, tenant totals and the write-only field.
+- Keep tenant isolation, stable occurrences, exact ordered folds, path projection,
+  interval routing, final-graph checks and transactions. Build empty partitions
+  bottom-up on bulk inserts. Existing trees use incremental edits.
+- Read or explicitly granted Use can include an immediate group parent. Writes
+  require self or descendants, including both sides of an owner transfer.
+  Full summaries require explicit publication. A visible member can prove
+  access to its exact partition when the declaration permits this.
+- An effect queue belongs to one tenant, operation and state. The server combines
+  root summaries in memory across all registered queues and per resource. Signals
+  follow commits. Startup and reconciliation reread durable roots. Workers
+  enforce leases, grants, owner limits and shared quotas in transactions.
+  Authenticated webhook events use the same scheduler.
+- Fresh verification on 2026-12-12 passed **632 tests**, zero failures, skips or
+  cancellations on Node 24.22.1 and a local FoundationDB 7.3.81 server with a
+  locked installed release. See the [evidence](docs/evidence/2026-12-12-grouped-indexes.json)
+  and [upgrade notes](docs/deployment.md#upgrade-from-the-original-state-only-queue).
+  The new default effect catalog has a different identity. The compatibility
+  option keeps the old queue layout. No automatic catalog migration was run.
+
+## Historical checkpoint baseline
+
 **R1–R5, optional SQLite D1, primary FoundationDB D1F, D2a, D2b, D3, D4, D5 and post-D5 review corrections are accepted.** The implementation baseline is
 `8f337cd` (JS-P4b.2). The [checkpoint roadmap](docs/checkpoints.md) gives the
 R1–R5 sequence, the acceptance tests and the work each gate can reuse.

@@ -20,7 +20,7 @@ export function catalogDefinition() {
 }
 export function graph() {
   const node = (id, kind, parents, resources = {}, admin = false) => ({ id, kind, parents, active: true, grants: { admin, resources } });
-  return { tenant: 't', principals: [node('t', 'tenant', []), node('admin', 'user', ['t'], { Ledger: ['use'] }, true), node('visible', 'group', ['admin'], { Entry: ['read', 'create', 'update', 'delete'], Ledger: ['read', 'use'] }), node('hidden', 'group', ['admin']), node('reader', 'user', ['visible'])] };
+  return { tenant: 't', principals: [node('t', 'tenant', []), node('admin', 'user', ['t'], { Ledger: ['use'] }, true), node('visible', 'group', ['reader']), node('editors', 'group', ['admin'], { Entry: ['read', 'create', 'update', 'delete'], Ledger: ['read', 'use'] }), node('hidden', 'group', ['admin']), node('reader', 'user', ['editors'])] };
 }
 export const record = (id, model, owner, data) => ({ id, tenant: 't', model, owner, createdAt: '0', data });
 export const sources = () => [record('ledger', 'Ledger', 'visible', { name: 'Anchor' }), record('a', 'Entry', 'visible', { anchor: 'ledger', at: '1', amount: '100' }), record('b', 'Entry', 'hidden', { anchor: 'ledger', at: '1', amount: '-80' })];
@@ -184,7 +184,7 @@ export function registerIdentityConformance(name, fixture) {
 
   witness('current graph revocation changes authorization without rewriting sources and final auth failure rolls back application policy and receipt together', async t => {
     const f = await fixture(t), issued = await login(f), before = await rawSources(f), policyKey = `identity/v1/${canonical('t')}/policy`;
-    const next = graph(); next.principals.find(node => node.id === 'visible').grants.resources.Entry = [];
+    const next = graph(); next.principals.find(node => node.id === 'editors').grants.resources.Entry = [];
     await f.identity.replacePolicy(next); await assert.rejects(rows(f, issued.token), { code: 'FORBIDDEN' }); assert.deepEqual(await rawSources(f), before);
     await f.identity.replacePolicy(graph());
     const changed = sources()[1]; changed.data.amount = '200';

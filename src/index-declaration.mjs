@@ -21,6 +21,32 @@ export function normalizeScope(catalog, scope) {
   return scope;
 }
 
+// Expand the common dimensions before validating or hashing. An equivalent
+// explicit list of structural indexes has exactly the same catalog identity.
+function expandGroups(entries, binding) {
+  if (!Array.isArray(entries)) invalid('Expected an array of index declarations or bindings');
+  return entries.flatMap(group => {
+    if (group?.orderings === undefined) return [group];
+    const allowed = binding ? ['declaringModel','partitionFields','partition','onMissing'] : ['partitionFields','roles'];
+    const { partitionFields, roles, orderings } = group;
+    if (!Array.isArray(orderings) || !orderings.length || !Array.isArray(partitionFields)
+      || Object.keys(group).some(key => key !== 'orderings' && !allowed.includes(key))) invalid('Invalid ordering group');
+    if (!binding && (!roles || typeof roles !== 'object' || Array.isArray(roles) || Object.keys(roles).length !== partitionFields.length
+      || partitionFields.some(field => !Object.hasOwn(roles, field)))) invalid('Expected one domain per partition field');
+    return orderings.map(ordering => {
+      if (!ordering || typeof ordering !== 'object' || Array.isArray(ordering)) invalid('Invalid ordering');
+      if (binding) {
+        const { slot, orderFields, order, inputs } = ordering;
+        if (Object.keys(ordering).some(key => !['slot','orderFields','order','inputs'].includes(key))) invalid('Invalid ordering binding');
+        return { slot, index:[group.declaringModel,partitionFields,orderFields], partition:group.partition, order, inputs, onMissing:group.onMissing };
+      }
+      if (Object.hasOwn(ordering, 'partitionFields') || !ordering.roles || typeof ordering.roles !== 'object' || Array.isArray(ordering.roles)
+        || Object.keys(ordering.roles).some(key => partitionFields.includes(key))) invalid('Invalid or overlapping order roles');
+      return { ...ordering, partitionFields, roles:{ ...roles, ...ordering.roles } };
+    });
+  });
+}
+
 /** Lower model-owned declarations once into the engine's compiled contracts.
  * The generated identifier retains both ordered arrays; it is not a public alias.
  */
@@ -29,7 +55,7 @@ export function lowerIndexes(definition) {
   declaration.contracts ??= {}; declaration.views ??= {};
   for (const [modelId, model] of Object.entries(declaration.models ?? {})) {
     if (model.indexes === undefined) continue;
-    if (!Array.isArray(model.indexes)) invalid('Model indexes must be an array');
+    model.indexes = expandGroups(model.indexes, false);
     for (const spec of model.indexes) {
       if (!spec || typeof spec !== 'object' || Array.isArray(spec)
         || Object.keys(spec).some(key => !['version','partitionFields','orderFields','roles','inputs','aggregates','validators','publication'].includes(key))) invalid('Invalid index declaration');
@@ -40,11 +66,13 @@ export function lowerIndexes(definition) {
         || Object.keys(spec.roles).length !== fields.length || fields.some(field => !domains.has(spec.roles[field]))) invalid('Index role domains must match its signature');
       if (spec.publication !== undefined) {
         const publication = spec.publication;
+        const anchor = publication?.anchorPartition;
+        const byAnchor = Number.isSafeInteger(anchor) && anchor >= 0 && anchor < spec.partitionFields.length
+          && spec.roles[spec.partitionFields[anchor]] === 'id';
+        const byMember = typeof publication?.memberModel === 'string' && !!model.access && !!declaration.models[publication.memberModel]?.access;
+        const byTenant = publication?.tenantResource === true && !!model.access && !spec.partitionFields.length;
         if (!publication || typeof publication !== 'object' || Array.isArray(publication)
-          || Object.keys(publication).length !== 2 || Object.keys(publication).some(key => !['anchorPartition', 'aggregates'].includes(key))
-          || !Number.isSafeInteger(publication.anchorPartition) || publication.anchorPartition < 0
-          || publication.anchorPartition >= spec.partitionFields.length
-          || spec.roles[spec.partitionFields[publication.anchorPartition]] !== 'id'
+          || Object.keys(publication).length !== 2 || !(byAnchor || byMember || byTenant)
           || !Array.isArray(publication.aggregates) || !publication.aggregates.length
           || new Set(publication.aggregates).size !== publication.aggregates.length
           || publication.aggregates.some(name => typeof name !== 'string' || !Object.hasOwn(spec.aggregates ?? {}, name))) invalid('Invalid anchor publication');
@@ -58,6 +86,7 @@ export function lowerIndexes(definition) {
     }
   }
   for (const model of Object.values(declaration.models ?? {})) {
+    if (model.memberships !== undefined) model.memberships = expandGroups(model.memberships, true);
     for (const binding of model.memberships ?? []) {
       if (binding.index === undefined) continue;
       if (binding.view !== undefined) invalid('Membership specifies two index identities');
@@ -66,6 +95,10 @@ export function lowerIndexes(definition) {
       if (!Array.isArray(binding.order) || binding.order.length !== indexes[id].orderFields.length) invalid('Wrong order binding arity');
       binding.view = id; delete binding.index;
     }
+  }
+  for (const { view, publication } of Object.values(indexes)) {
+    if (publication?.memberModel && !declaration.models[publication.memberModel].memberships?.some(m => m.view === view))
+      invalid('Published member model must contribute to the index');
   }
   return { declaration, indexes };
 }

@@ -29,6 +29,7 @@ function selector(model, value, expected, modelDefinitions, allowsType) {
   let schema;
   if (own(value, 'field')) {
     name(value.field, 'Selector field');
+    if (value.field === 'redacted') fail('Write-only data cannot be used as an index, reference or claim');
     if (!own(model.schema.properties, value.field)) fail(`Unknown binding field ${value.field}`);
     schema = model.schema.properties[value.field];
   } else if (own(value, 'header')) {
@@ -148,7 +149,8 @@ export function prepareCatalog(definition, { monoids = standardMonoids, validato
     const references = spec.references ?? [], uniqueness = spec.uniqueness ?? [], memberships = spec.memberships ?? [];
     slots(references, 'reference'); slots(uniqueness, 'uniqueness'); slots(memberships, 'membership');
     for (const reference of references) {
-      keysOnly(reference, ['slot','field','targets','many','onDelete'], 'Reference');
+      keysOnly(reference, ['slot','field','targets','many','onDelete','permission','reverseSlot'], 'Reference');
+      if (reference.permission !== undefined && !['read','use'].includes(reference.permission)) fail('Invalid reference permission');
       selector(spec, { field: reference.field });
       if (!Array.isArray(reference.targets) || !reference.targets.length || reference.targets.some(target => !own(declaration.models, target))) fail('Unknown reference target');
       if (typeof reference.many !== 'boolean' || reference.onDelete !== 'reject') fail('Unsupported reference behavior');
@@ -179,6 +181,21 @@ export function prepareCatalog(definition, { monoids = standardMonoids, validato
   for (const [modelId, model] of Object.entries(models)) for (const membership of model.memberships) {
     const entries = viewBindings.get(membership.view) ?? [];
     entries.push({ modelId, membership }); viewBindings.set(membership.view, entries);
+  }
+  // Only a complete, dedicated scalar dimension proves exactly the incoming
+  // relation. Shared/opening rows, path aliases and skipped projections cannot.
+  const reverseViews = Object.create(null), incomingModels = new Set();
+  for (const model of Object.values(models)) for (const ref of model.references) {
+    if (ref.reverseSlot === undefined) {
+      for (const target of ref.targets) incomingModels.add(target);
+      continue;
+    }
+    const binding = model.memberships.find(m => m.slot === ref.reverseSlot);
+    if (ref.many || !binding || binding.onMissing !== 'reject' || !indexes[binding.view]
+      || binding.partition.length !== 1 || binding.partition[0].field !== ref.field || binding.partition[0].path
+      || views[binding.view].contract.partition[0] !== 'id' || viewBindings.get(binding.view).length !== 1)
+      fail('Reverse slot requires a dedicated, complete scalar reference partition');
+    for (const target of ref.targets) (reverseViews[target] ??= []).push(binding.view);
   }
   for (const [modelId, model] of Object.entries(models)) {
     if (model.access === null && !own(declaration.models[modelId], 'access')) continue;
@@ -212,7 +229,7 @@ export function prepareCatalog(definition, { monoids = standardMonoids, validato
   const identity = fingerprint({ representationVersion, declaration, monoids: usedMonoids, validators: usedValidators, ...(Object.keys(usedCalculations).length ? { calculations: usedCalculations } : {}) });
   for (const [id, view] of Object.entries(views)) view.identity = fingerprint({ catalog: identity, view: id });
   for (const index of Object.values(indexes)) index.contract = views[index.view].contract;
-  return freezeDeep({ identity, representationVersion, definition: declaration, contracts, views, models, indexes, hasReferencePaths });
+  return freezeDeep({ identity, representationVersion, definition: declaration, contracts, views, models, indexes, hasReferencePaths, reverseViews, incomingModels:[...incomingModels] });
 }
 
 export function validateRecord(prepared, record) {

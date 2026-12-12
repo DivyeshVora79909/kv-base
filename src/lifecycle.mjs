@@ -1,8 +1,10 @@
 import { randomBytes } from 'node:crypto';
 import { createMemoryStore } from './memory.mjs';
+import { stagedRoots } from './stage.mjs';
 import { mutate } from './mutate.mjs';
 import { mutateAuthorized } from './authorized-mutate.mjs';
 import { readAuthorized, readAuthorizedInTransaction } from './authorized-read.mjs';
+import { publicRecord } from './disclosure.mjs';
 import { checkStore } from './check.mjs';
 import { sourceOracle } from './oracle.mjs';
 import { resolveRequestAuthority, permits } from './authority.mjs';
@@ -92,18 +94,48 @@ export function createEngine(configuration){
       },
     };return Object.freeze(mapped);
   }
+  const subscribers = new Map();
+  function subscribeIndex(index, listener) {
+    const { view } = resolveIndex(catalog, index);
+    if (typeof listener !== 'function') fail('INVALID_ENGINE', 'Index listener must be a function');
+    const listeners = subscribers.get(view) ?? new Set();
+    listeners.add(listener);
+    subscribers.set(view, listeners);
+    return () => {
+      listeners.delete(listener);
+      if (!listeners.size && subscribers.get(view) === listeners) subscribers.delete(view);
+    };
+  }
+  async function transact(callback, options = {}) {
+    const touched = subscribers.size ? new Map() : undefined;
+    const result = await store.transact(async tx => {
+      const current = await state(tx);
+      if (await tx.get(activeKey) === undefined) await tx.set(activeKey, current);
+      const mapped = transaction(tx, current.generation);
+      return callback(touched ? Object.freeze({ ...mapped, [stagedRoots]: touched }) : mapped,
+        { generation:current.generation, catalog, tenant });
+    }, { ...options, ...(options.verifyReplay ? {verifyReplay:async(tx, receipt) => {
+      const current = await state(tx);
+      return options.verifyReplay(transaction(tx, current.generation), receipt);
+    }} : {}) });
+    // Post-commit invalidations only. Observers re-read the committed roots, so
+    // duplicate and out-of-order notifications carry no stale summary values.
+    if (touched) for (const {view, partition} of touched.values()) {
+      const listeners = subscribers.get(view);
+      if (listeners) for (const listener of [...listeners]) {
+        try { Promise.resolve(listener(structuredClone(partition))).catch(() => {}); }
+        catch { /* A lost hint cannot change an already committed result. */ }
+      }
+    }
+    return result;
+  }
   const activeStore=Object.freeze({capabilities:store.capabilities,
     read:callback=>store.read(async tx=>{
       const current=await state(tx),generation=current.generation;readers.set(generation,(readers.get(generation)??0)+1);
       try{return await callback(transaction(tx,generation),{generation,catalog,tenant});}
       finally{const count=readers.get(generation)-1;if(count)readers.set(generation,count);else readers.delete(generation);}
     }),
-    transact:(callback,options={})=>store.transact(async tx=>{
-      const current=await state(tx);if(await tx.get(activeKey)===undefined)await tx.set(activeKey,current);
-      return callback(transaction(tx,current.generation),{generation:current.generation,catalog,tenant});
-    },{...options,...(options.verifyReplay?{verifyReplay:async(tx,receipt)=>{
-      const current=await state(tx);return options.verifyReplay(transaction(tx,current.generation),receipt);
-    }}:{})}),
+    transact,
     ...(typeof store.getReceipt==='function'?{getReceipt:id=>store.getReceipt(id)}:{}),
   });
   async function sources(tx){
@@ -206,7 +238,7 @@ export function createEngine(configuration){
       const narrowed={...query,range:last?{...range,lower:{value:last.order,sourceId:last.sourceId,slot:last.slot,inclusive:false}}:range};
       let readerMetrics;
       const result=await readAuthorizedInTransaction(tx,catalog,context,narrowed,{...readOptions,maxDiscovery:discoveryLimit-initialDiscovery,getAuthority,onMetrics:metrics=>{readerMetrics=metrics;}});
-      if(canonical(result.records)!==canonical(page.map(row=>records.get(row.sourceId))))fail('INTEGRITY','Authorized page differs from source facts');
+      if(canonical(result.records)!==canonical(page.map(row=>publicRecord(records.get(row.sourceId)))))fail('INTEGRITY','Authorized page differs from source facts');
       if(readOptions.onMetrics)await readOptions.onMetrics({...readerMetrics,discovery:readerMetrics.discovery+initialDiscovery,continuationWitness:{authorityDiscovery:initialDiscovery,sources:witness.records.length,sourceBytes:witness.sourceBytes,scannedKeys:witness.scannedKeys}});
       const next=page.length&&remaining.length>page.length?{current:{generation:current.generation},queryHash,dataHash,authorityHash,position:{order:page.at(-1).order,sourceId:page.at(-1).sourceId,slot:page.at(-1).slot}}:null;
       return {next,result:{records:result.records}};
@@ -254,7 +286,7 @@ export function createEngine(configuration){
       return {catalog:catalog.identity,tenant,generation:current.generation,limits:{...caps},sources:witness.records.length,sourceBytes:witness.sourceBytes,derivedKeys:derived.length,derivedBytes:derived.reduce((n,row)=>n+Buffer.byteLength(row.key)+bytes(row.value),0),cursors:cursors.size,readers:[...readers.values()].reduce((a,b)=>a+b,0)-1,metrics:tx.inspect()};
     });
   }
-  return Object.freeze({catalog,tenant,store:activeStore,read:activeStore.read,transact:activeStore.transact,
+  return Object.freeze({catalog,tenant,subscribeIndex,store:activeStore,read:activeStore.read,transact:activeStore.transact,
     ...(activeStore.getReceipt?{getReceipt:activeStore.getReceipt}:{}),
     mutate:(changes,options)=>mutate(activeStore,catalog,tenant,changes,options),
     mutateAuthorized:async(context,changes,options)=>mutateAuthorized(activeStore,catalog,fixedContext(context),changes,options),

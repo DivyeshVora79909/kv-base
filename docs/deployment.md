@@ -54,8 +54,13 @@ After bootstrap, call `start({host:'127.0.0.1',port:8080})`. A service manager c
 an operator-owned ordinary ESM entry module that imports these functions and the
 private configuration; no custom application CLI is needed. Handle SIGTERM/SIGINT
 with `await runtime.close()`. The runtime registers HTTP admission before reading
-JSON or upload bytes, then drains that admitted work before maintenance. Its timer
-tracks an active worker poll separately from foreground requests and uploads.
+JSON or upload bytes, then drains admitted work before maintenance. With the
+partitioned queue, successful commits signal local workers. The timer wakes for
+the next due root or the next reconciliation, by default every 60 seconds.
+Set `workerIntervalMs: 0` to disable automatic dispatch. Periodic repair visits
+the registered roots. The separate startup integrity audit still scans sources
+and files. Optional [signed webhooks](api.md#authenticated-webhook-inbox) use
+the same scheduling and shutdown boundary.
 The runtime stops admission and drains admitted HTTP,
 uploads and registered provider work before closing storage. Health exposes only a
 sanitized status. Keep privileged source/worker/inspection APIs inside that process;
@@ -132,3 +137,20 @@ counters exclude disk amplification, network framing and replication. No larger
 capacity, multi-host writer, server-failure or power-loss guarantee follows from
 these small local fixtures. Online migration, recurrence, frontend and full domain
 suites retain separate gates.
+
+## Upgrade from the original state-only queue
+
+The default `effectModels()` changes the prepared catalog identity. On an
+existing deployment use `effectModels({legacyQueue:true})` or
+`pipelineDefinition({legacyQueue:true})` with the original application
+definition to retain the old storage layout, manual drain and 250 ms polling
+default. Keep the previously enrolled policy and original bootstrap request for
+receipt recovery. Review the new owner rule even when using the old layout.
+Editing a parent group's records now requires changing the ownership graph.
+The [pipeline example](../examples/pipeline.mjs) separates the parent group
+that grants access from the child group that owns writable records.
+
+The partitioned queue, pinned quotas and webhook inbox require a matching new
+catalog. Use a fresh namespace for a new deployment. Existing generation
+rebuilds use the same catalog and cannot convert old data across identities.
+There is no automatic migration. The upgrade never rewrites old namespaces.

@@ -23,8 +23,8 @@ function context(tx, catalog, scope) {
   const identity = () => Object.assign(Object.create(null), Object.fromEntries(Object.entries(contract.aggregates).map(([k,a]) => [k,a.implementation.identity()])));
   const combine = (a,b) => Object.assign(Object.create(null), Object.fromEntries(Object.entries(contract.aggregates).map(([k,v]) => [k,v.implementation.combine(a[k], b[k])])));
   const compare = (a,b) => compareKey(contract.order,a,b);
-  const save = async n => {
-    const [l,r] = await Promise.all([get(n.left),get(n.right)]);
+  const save = async (n, children) => {
+    const [l,r] = children ?? await Promise.all([get(n.left),get(n.right)]);
     n.height = 1 + Math.max(l?.height ?? 0,r?.height ?? 0);
     n.size = 1 + (l?.size ?? 0) + (r?.size ?? 0);
     if (!Number.isSafeInteger(n.size)) fail('COUNT_OVERFLOW', 'Tree size exceeds safe integer');
@@ -88,6 +88,32 @@ export async function treePut(tx,catalog,o) {
   }
   const root = await insert(header?.head ?? null);
   await setHead(tx,catalog,o,header?.head ?? null,occurrenceToken(root));
+}
+/** Staging supplies validated projections for one partition. A new tree
+ * can be built bottom-up without replaying insertions or rotating each path.
+ * Existing trees retain incremental updates and never enumerate other rows. */
+export async function insertPartition(tx,catalog,rows) {
+  const scope=rows[0];
+  if (rows.length===1 || await tx.get(rootKey(catalog,scope))!==undefined) {
+    for (const row of rows) await treePut(tx,catalog,row);
+    return;
+  }
+  const c=context(tx,catalog,scope);
+  const sorted=rows.toSorted(c.compare);
+  for (let i=0;i<sorted.length;i+=128) {
+    const keys=sorted.slice(i,i+128).map(row=>nodeKey(catalog,scope,occurrenceToken(row)));
+    if ((await tx.getMany(keys)).some(node=>node!==undefined)) fail('CORRUPT_STATE','Unexpected node in empty partition');
+  }
+  async function build(start,end) {
+    if (start===end) return;
+    const mid=start+Math.floor((end-start)/2);
+    const {sourceId,slot,order,contributions}=sorted[mid];
+    const left=await build(start,mid), right=await build(mid+1,end);
+    return c.save({sourceId,slot,order,contributions,
+      left:left?occurrenceToken(left):null,right:right?occurrenceToken(right):null},[left,right]);
+  }
+  const root=await build(0,sorted.length);
+  await setHead(tx,catalog,scope,null,occurrenceToken(root));
 }
 export async function treeDelete(tx,catalog,o) {
   const c=context(tx,catalog,o), header=await tx.get(rootKey(catalog,o));

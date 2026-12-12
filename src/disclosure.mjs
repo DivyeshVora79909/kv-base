@@ -6,6 +6,12 @@ import { canonical, fail } from './values.mjs';
 
 const corrupt = () => fail('CORRUPT_STATE', 'Source and discovery identity disagree');
 
+export function publicRecord(record) {
+  if (!Object.hasOwn(record.data, 'redacted')) return record;
+  const { redacted, ...data } = record.data;
+  return { ...record, data };
+}
+
 /** One hydration/disclosure primitive for tree, point and incoming candidates.
  * Validation precedes disclosure. An absent ordinary point is allowed; a dangling
  * occurrence/reference is corruption. fetch is the request's charged batch reader. */
@@ -36,5 +42,5 @@ export async function discloseSource(catalog, scope, id, fetch, { model, occurre
       if (target !== reference.targetId) corrupt();
     }
   } catch { corrupt(); }
-  return permits(scope, record, 'read') ? record : undefined;
+  return permits(scope, record, 'read') ? publicRecord(record) : undefined;
 }

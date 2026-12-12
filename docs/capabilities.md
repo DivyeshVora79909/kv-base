@@ -47,9 +47,9 @@ logarithmic transaction or unlimited capacity claim.
 
 ## Authority and external-service obligations
 
-The predecessor policy and fixture authority are owner-only, superseding historical readers. Read/Create/
-Update require tenant, action and accessible owner: self, strict descendants or
-direct group parents. Delete permits self or strict descendants. Tenant-parent
+The current owner policy checks tenant, action and owner together. Read and
+explicit Use include self, strict descendants and direct group parents.
+Create, update and delete require self or strict descendants. Tenant-parent
 data is excluded from ordinary scope; inherited tenant grants are separate.
 Admin satisfies ordinary action grants except Use and does not widen data scope. Owner creation defaults to actor; transfer checks
 both old and new owner before CAS diagnostics and against the final graph.

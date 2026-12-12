@@ -1,4 +1,5 @@
 import { assertJson, canonical, decodeDomain, fail, selectValue } from './values.mjs';
+import { createOwnerStream } from './owner-stream.mjs';
 import { sourceKey, incomingPrefix, incomingKey } from './keys.mjs';
 
 const own = (value, key) => Object.hasOwn(value, key);
@@ -102,7 +103,7 @@ export async function affectedPathContributors(tx, catalog, tenant, changes, sta
   const result = new Set(changes.map(change => change.id));
   if (!catalog.hasReferencePaths || changes.length === 0) return result;
   const finals = new Map(changes.map(change => [change.id, change.next]));
-  const points = new Map(), incoming = new Map();
+  const points = new Map(), incoming = new Map(), dimensions = new Map();
   async function current(id) {
     if (!points.has(id)) {
       metrics.pathReads = (metrics.pathReads ?? 0) + 1;
@@ -111,13 +112,28 @@ export async function affectedPathContributors(tx, catalog, tenant, changes, sta
     return points.get(id);
   }
   async function reverse(targetId, sourceModel, hop, final) {
-    if (!incoming.has(targetId)) {
+    const model = catalog.models[sourceModel], reference = model.references.find(entry => entry.slot === hop.reference);
+    const ids = new Set();
+    if (reference.reverseSlot) {
+      const view = model.memberships.find(m => m.slot === reference.reverseSlot).view;
+      const key = canonical([view,targetId]);
+      if (!dimensions.has(key)) {
+        const stream = await createOwnerStream(catalog, {tenant,view,partition:[targetId]}, {}, keys => tx.getMany(keys));
+        const children = [];
+        for (let node; (node = await stream.next());) {
+          metrics.reverseVisits = (metrics.reverseVisits ?? 0) + 1;
+          if (node.slot !== reference.reverseSlot) fail('CORRUPT_STATE','Unexpected reverse slot');
+          children.push(node.sourceId);
+        }
+        dimensions.set(key,children);
+      }
+      for (const id of dimensions.get(key)) ids.add(id);
+    } else if (!incoming.has(targetId)) {
       const before = tx.inspect().metrics.scannedKeys;
       incoming.set(targetId, await tx.scan({ prefix: incomingPrefix(catalog, tenant, targetId) }));
       metrics.scannedKeys = (metrics.scannedKeys ?? 0) + tx.inspect().metrics.scannedKeys - before;
     }
-    const ids = new Set();
-    for (const { key, value } of incoming.get(targetId)) {
+    if (!reference.reverseSlot) for (const { key, value } of incoming.get(targetId)) {
       metrics.reverseVisits = (metrics.reverseVisits ?? 0) + 1;
       try {
         const names = ['tenant','sourceId','slot','position','targetId','targets'];
@@ -144,7 +160,6 @@ export async function affectedPathContributors(tx, catalog, tenant, changes, sta
     for (const id of ids) {
       const record = final && finals.has(id) ? finals.get(id) : await current(id);
       if (!record || record.model !== sourceModel) continue;
-      const reference = catalog.models[sourceModel].references.find(entry => entry.slot === hop.reference);
       if (record.data[reference.field] === targetId) found.push(id);
     }
     return found;

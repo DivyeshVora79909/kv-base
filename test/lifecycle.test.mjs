@@ -14,9 +14,9 @@ function definition(){return {name:'lifecycle',version:'1',models:{
   Entry:{schema:schema({group:str,major:integer,minor:integer,amount:integer,label:str}),memberships:[binding('business',business,[field('group')]),binding('owned',owned,[field('group'),{header:'owner'}])],access:{orders:{}}},
 }};}
 function graph(){const principal=(id,kind,parents,resources={},admin=false)=>({id,kind,parents,active:true,grants:{admin,resources}});return {tenant:'t',principals:[principal('t','tenant',[]),principal('admin','user',['t'],{},true),principal('g','group',['t'],{Entry:['read','create','update','delete']}),principal('u','user',['g']),principal('x','user',['g'])]};}
-async function setup(){
+async function setup(policy=graph()){
   const catalog=prepareCatalog(definition()),store=createMemoryStore(),engine=createEngine({store,catalog,tenant:'t'}),records=[row('a','u',1),row('b','g',1),row('c','u',2),row('d','g',3),row('hidden','x',0),row('other','u',0,'elsewhere')];
-  await engine.mutate(records.map(record=>({type:'put',record})));await engine.transact(tx=>tx.set('fixture-policy/t',graph()));
+  await engine.mutate(records.map(record=>({type:'put',record})));await engine.transact(tx=>tx.set('fixture-policy/t',policy));
   const options={getAuthority:async tx=>prepareAuthority(catalog,await tx.get('fixture-policy/t'))};return {catalog,store,engine,records,options};
 }
 const query={index:business,partition:['hot'],range:{lower:{value:['5','1']}},limit:1};
@@ -46,12 +46,14 @@ test('raw cursors reject relevant payload, owner, membership, query and token ch
 });
 
 test('authorized cursors fence transfer and revocation while exposing only permitted rows and opaque handles',async()=>{
-  const {engine,records,options}=await setup(),first=await engine.authorizedPage({tenant:'t',actor:'u'},authorizedQuery,options);
+  const policy=graph();
+  policy.principals.push({id:'sub',kind:'group',parents:['u'],active:true,grants:{admin:false,resources:{}}});
+  const {engine,records,options}=await setup(policy),first=await engine.authorizedPage({tenant:'t',actor:'u'},authorizedQuery,options);
   assert.deepEqual(Object.keys(first).sort(),['cursor','records']);assert.deepEqual(first.records.map(r=>r.id),['a']);
   const resumed=await engine.authorizedPage({tenant:'t',actor:'u'},authorizedQuery,{...options,cursor:first.cursor});assert.deepEqual(resumed.records.map(r=>r.id),['b']);
   await assert.rejects(engine.authorizedPage({tenant:'t',actor:'u'},authorizedQuery,{...options,cursor:first.cursor}),{code:'INVALID_CURSOR'});
   const beforeTransfer=await engine.authorizedPage({tenant:'t',actor:'u'},authorizedQuery,options);
-  records[2].owner='g';await engine.mutateAuthorized({tenant:'t',actor:'u'},[{type:'put',record:records[2]}],options);
+  records[2].owner='sub';await engine.mutateAuthorized({tenant:'t',actor:'u'},[{type:'put',record:records[2]}],options);
   await assert.rejects(engine.authorizedPage({tenant:'t',actor:'u'},authorizedQuery,{...options,cursor:beforeTransfer.cursor}),{code:'STALE_CURSOR'});
   const beforeRevoke=await engine.authorizedPage({tenant:'t',actor:'u'},authorizedQuery,options),beforeSources=await sources(engine);
   await engine.transact(async tx=>{const policy=await tx.get('fixture-policy/t');policy.principals.find(p=>p.id==='g').grants.resources.Entry=[];await tx.set('fixture-policy/t',policy);});

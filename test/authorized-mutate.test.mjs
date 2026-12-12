@@ -51,7 +51,7 @@ test('authorized command matrix uses hand-drawn owners and per-action grants', a
     const existing = record('existing', owner);
     const { store, write, catalog } = await setup(action === 'create' ? [] : [existing], graph([action]));
     const changes = action === 'create' ? [put(existing)] : action === 'delete' ? [del(existing.id)] : [put({ ...existing, data: { label: 'edited' } })];
-    const expected = owner === 'u' || owner === 'child' || (owner === 'group' && action !== 'delete');
+    const expected = owner === 'u' || owner === 'child';
     if (expected) { assert.deepEqual(await write(changes), { applied: 1 }); await checkStore(store, catalog, 't'); }
     else await rejectsAtomic(store, () => write(changes));
   }
@@ -68,7 +68,7 @@ test('missing action grants and private models deny even an administrator', asyn
 });
 
 test('owner transfers require both owners before immutable-header diagnostics', async () => {
-  for (const [from, to, allowed] of [['u', 'child', true], ['child', 'group', true], ['u', 'peer', false], ['peer', 'u', false]]) {
+  for (const [from, to, allowed] of [['u', 'child', true], ['child', 'group', false], ['group', 'u', false], ['u', 'peer', false], ['peer', 'u', false]]) {
     const existing = record('existing', from), { store, write, catalog } = await setup([existing]);
     const next = { ...existing, owner: to };
     if (allowed) { await write([put(next)]); await checkStore(store, catalog, 't'); }
@@ -89,7 +89,7 @@ test('forward reference creation and valid retargets check final state in either
     const { store, write, catalog } = await setup();
     const target = record('target-a', 'child', 'target'), child = record('child-a', 'u', 'item', { label: 'first', target: target.id });
     await write((reverse ? [target, child] : [child, target]).map(put));
-    const second = record('target-b', 'group', 'target');
+    const second = record('target-b', 'u', 'target');
     const next = { ...child, data: { ...child.data, target: second.id } };
     await write((reverse ? [second, next] : [next, second]).map(put));
     assert.equal((await store.read(tx => tx.scan({ prefix: incomingPrefix(catalog, 't', 'target-b') })))[0].value.sourceId, child.id);

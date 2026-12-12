@@ -47,7 +47,7 @@ function references(catalog, record) {
     if (spec.many && !Array.isArray(value)) fail('INVALID_REFERENCE', 'Expected reference array');
     (spec.many ? value : [value]).forEach((targetId, position) => {
       decodeDomain('id', targetId);
-      result.set(JSON.stringify([spec.slot, position]), { targetId, targets: spec.targets });
+      result.set(JSON.stringify([spec.slot, position]), { targetId, targets: spec.targets, permission: spec.permission ?? 'use' });
     });
   }
   return result;
@@ -98,22 +98,26 @@ async function applyAuthorized(tx, catalog, request, commands, getAuthority, set
     const entry = { old, next, action: next ? old ? 'update' : 'create' : 'delete' };
     // Scope precedes immutable-header, reference, uniqueness and business diagnostics.
     authorize(initialScope, entry);
+    // Reading and saving the public representation must not erase a secret.
+    if (old && next?.data && typeof next.data === 'object' && !Array.isArray(next.data)
+      && Object.hasOwn(old.data, 'redacted') && !Object.hasOwn(next.data, 'redacted'))
+      next.data.redacted = cloneData(old.data.redacted);
     if (next) validateRecord(catalog, next);
     entries.set(id, entry);
   }
   for (const entry of entries.values()) {
     const oldReferences = references(catalog, entry.old);
     for (const [position, ref] of references(catalog, entry.next)) {
-      if (oldReferences.get(position)?.targetId === ref.targetId) continue;
+      if (ref.permission === 'use' && oldReferences.get(position)?.targetId === ref.targetId) continue;
       const old = await original(ref.targetId);
       const next = entries.has(ref.targetId) ? entries.get(ref.targetId).next : old;
-      if (old) permit(initialScope, old, 'use');
+      if (old) permit(initialScope, old, ref.permission);
       if (next) {
         if (!ref.targets.includes(next.model)) forbidden();
-        permit(initialScope, next, 'use');
+        permit(initialScope, next, ref.permission);
       } else if (!ref.targetId.startsWith(GENERATED_PREFIX) || entries.has(ref.targetId)) forbidden();
       // A newly generated target can first exist after settlement. Its identity
-      // and Use authorization are checked below before any publication.
+      // and target permission are checked below before any publication.
       uses.push({ ...ref, old });
     }
   }
@@ -125,11 +129,11 @@ async function applyAuthorized(tx, catalog, request, commands, getAuthority, set
     if (next) permit(finalScope, next, entry.action);
   }
   for (const ref of uses) {
-    if (ref.old) permit(finalScope, ref.old, 'use');
+    if (ref.old) permit(finalScope, ref.old, ref.permission);
     const next = await readSource(ref.targetId);
     if (!next || !ref.targets.includes(next.model)) forbidden();
-    permit(initialScope, next, 'use');
-    permit(finalScope, next, 'use');
+    permit(initialScope, next, ref.permission);
+    permit(finalScope, next, ref.permission);
   }
   // Raw mutation results contain privileged derived scopes and guard keys.
   return { applied: commands.length };

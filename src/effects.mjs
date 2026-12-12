@@ -5,7 +5,8 @@ import { sourceKey } from './keys.mjs';
 import { resolveRequestAuthority, permits } from './authority.mjs';
 import { treeAggregate } from './tree.mjs';
 import { treeReadWindow } from './read-window.mjs';
-import { assertJson, canonical, cloneData, decodeDomain, fingerprint, fail } from './values.mjs';
+import { indexId } from './index-declaration.mjs';
+import { assertJson, canonical, cloneData, compareDomain, decodeDomain, fingerprint, fail, freezeDeep } from './values.mjs';
 
 const own=(value,key)=>Object.hasOwn(value,key);
 const integer={type:'string',pattern:'^(0|-?[1-9][0-9]*)$'},string={type:'string',minLength:1};
@@ -16,12 +17,33 @@ const forbidden=()=>fail('FORBIDDEN','Credential operation is not permitted');
 const same=(a,b)=>canonical(a)===canonical(b);
 const proofMatches=(a,b)=>{const left=Buffer.from(a),right=Buffer.from(b);return left.length===right.length&&timingSafeEqual(left,right);};
 const positive=value=>Number.isSafeInteger(value)&&value>0;
+function checkRate(rate) {
+  if (!positive(rate?.limit) || !positive(rate?.windowMs)
+    || rate.ownerLimit!==undefined && (!positive(rate.ownerLimit)||rate.ownerLimit>rate.limit))
+    fail('INVALID_EFFECT','Expected a positive window and an owner limit within the shared limit');
+}
 const time=clock=>{const value=clock();if(typeof value==='bigint'&&value>=0n)return value;if(Number.isSafeInteger(value)&&value>=0)return BigInt(value);fail('INVALID_EFFECT','Clock must return nonnegative integer milliseconds');};
 const envelope=schema({version:string,keyId:string,nonce:string,ciphertext:string,tag:string});
 const emailRequest=schema({from:string,to:{type:'array',items:string,minItems:1},subject:string,text:{type:'string'}});
 const smsRequest=schema({to:{type:'string',pattern:'^\\+[1-9][0-9]{7,14}$'},text:{type:'string',minLength:1}});
 const grantBody=schema({tenant:string,actor:string,effectId:string,credentialId:string,revision:integer,provider:string,requestDigest:string,expiresAt:integer});
-export const EFFECT_QUEUE=['Effect',['state'],['dueAt']];
+const legacyQueue=['Effect',['state'],['dueAt']];
+const activeStates=['pending','leased','started','unknown','succeeded'];
+const operations=['email.send','sms.send'];
+export const EFFECT_QUEUE=freezeDeep(['Effect',['operation','state'],['dueAt','priority']]);
+export const EFFECT_OWNER_STARTS=freezeDeep(['CredentialRevision',['credentialId','revision','owner'],['startedAt']]);
+const splitQueue=catalog=>Object.hasOwn(catalog.indexes,indexId(EFFECT_QUEUE));
+const queuePartitions=catalog=>splitQueue(catalog)
+  ? operations.flatMap(op=>activeStates.map(state=>[op,state])) : activeStates.map(state=>[state]);
+
+/** One registration per durable root. Use the same dispatcher for custom models. */
+export function effectSubscriptions(engine, worker) {
+  if (!splitQueue(engine.catalog)) fail('INVALID_EFFECT','Root scheduling requires the partitioned effect catalog');
+  return queuePartitions(engine.catalog).map(partition=>({
+    engine, index:EFFECT_QUEUE, partition, resource:partition[0],
+    run:({maxJobs})=>worker.drain({partition,maxJobs}),
+  }));
+}
 export const EFFECT_STARTS=['CredentialRevision',['credentialId','revision'],['startedAt']];
 export const effectRevisionId=(id,revision)=>`@system/credential/${fingerprint([id,String(revision)])}`;
 const attemptId=(id,epoch)=>`@system/attempt/${fingerprint([id,epoch])}`;
@@ -33,13 +55,33 @@ function ordinary(value,allowed,required=allowed){
 }
 
 /** Ordinary model declarations, merged into the application's one prepared catalog. */
-export function effectModels(){const models={
+export function effectModels({legacyQueue:legacy=false}={}){const models={
   Credential:{access:{orders:{}},schema:schema({provider:string,activeRevision:integer,status:{enum:['active','revoked']}})},
   CredentialRevision:{schema:schema({credentialId:string,revision:integer,provider:string,status:{enum:['active','revoked']},envelope}),references:[reference('credential','credentialId','Credential')],indexes:[{version:'1',partitionFields:['credentialId','revision'],orderFields:['startedAt'],roles:{credentialId:'id',revision:'integer',startedAt:'integer'},inputs:{one:'integer'},aggregates:{starts:{monoid:'sum',input:'one'}}}]},
-  Effect:{schema:schema({provider:string,protocolVersion:string,operation:{enum:['email.send','sms.send']},credentialId:string,credentialRevision:integer,revisionId:string,request:{oneOf:[emailRequest,smsRequest]},requestDigest:string,providerOperationId:string,grant:schema({body:grantBody,proof:string}),state:{enum:['pending','leased','started','unknown','succeeded','rejected','applied','isolated','cancelled']},cancelRequested:{type:'boolean'},incarnation:string,dispatchIncarnation:string,dispatchFence:integer,leaseIncarnation:string,dueAt:integer,epoch:integer,rate:schema({limit:{type:'integer',minimum:1},windowMs:{type:'integer',minimum:1}}),leaseOwner:string,leaseUntil:integer,attemptId:string,lastFactId:string,reason:string},['provider','protocolVersion','operation','credentialId','credentialRevision','revisionId','request','requestDigest','providerOperationId','grant','state','dueAt','epoch','rate']),references:[reference('credential','credentialId','Credential'),reference('revision','revisionId','CredentialRevision'),reference('attempt','attemptId','EffectAttempt'),reference('fact','lastFactId','EffectFact')],indexes:[{version:'1',partitionFields:['state'],orderFields:['dueAt'],roles:{state:'string',dueAt:'integer'},inputs:{one:'integer'},aggregates:{count:{monoid:'sum',input:'one'}}}],memberships:[{slot:'queue',index:EFFECT_QUEUE,partition:[{field:'state'}],order:[{field:'dueAt'}],inputs:{one:{constant:'1'}},onMissing:'reject'}]},
+  Effect:{schema:schema({provider:string,protocolVersion:string,operation:{enum:[...operations]},credentialId:string,credentialRevision:integer,revisionId:string,request:{oneOf:[emailRequest,smsRequest]},requestDigest:string,providerOperationId:string,grant:schema({body:grantBody,proof:string}),state:{enum:['pending','leased','started','unknown','succeeded','rejected','applied','isolated','cancelled']},cancelRequested:{type:'boolean'},incarnation:string,dispatchIncarnation:string,dispatchFence:integer,leaseIncarnation:string,dueAt:integer,epoch:integer,rate:schema({limit:{type:'integer',minimum:1},windowMs:{type:'integer',minimum:1}}),leaseOwner:string,leaseUntil:integer,attemptId:string,lastFactId:string,reason:string},['provider','protocolVersion','operation','credentialId','credentialRevision','revisionId','request','requestDigest','providerOperationId','grant','state','dueAt','epoch','rate']),references:[reference('credential','credentialId','Credential'),reference('revision','revisionId','CredentialRevision'),reference('attempt','attemptId','EffectAttempt'),reference('fact','lastFactId','EffectFact')],indexes:[{version:'1',partitionFields:['state'],orderFields:['dueAt'],roles:{state:'string',dueAt:'integer'},inputs:{one:'integer'},aggregates:{count:{monoid:'sum',input:'one'}}}],memberships:[{slot:'queue',index:legacyQueue,partition:[{field:'state'}],order:[{field:'dueAt'}],inputs:{one:{constant:'1'}},onMissing:'reject'}]},
   EffectAttempt:{schema:schema({effectId:string,credentialId:string,revision:integer,revisionId:string,providerOperationId:string,requestDigest:string,epoch:integer,worker:string,incarnation:string,startedAt:integer,state:{enum:['started','unknown','known']}},['effectId','credentialId','revision','revisionId','providerOperationId','requestDigest','epoch','worker','startedAt','state']),references:[reference('effect','effectId','Effect'),reference('revision','revisionId','CredentialRevision')],memberships:[{slot:'charged-start',index:EFFECT_STARTS,partition:[{field:'credentialId'},{field:'revision'}],order:[{field:'startedAt'}],inputs:{one:{constant:'1'}},onMissing:'reject'}]},
   EffectFact:{schema:schema({effectId:string,attemptId:string,providerOperationId:string,observedAt:integer,observerEpoch:integer,observerIncarnation:string,result:schema({status:{enum:['accepted','rejected','unknown','absent']},providerId:string,reason:string,fence:integer,incarnation:string,reserved:{type:'boolean'}},['status'])},['effectId','attemptId','providerOperationId','observedAt','observerEpoch','result']),references:[reference('effect','effectId','Effect'),reference('attempt','attemptId','EffectAttempt')]},
 };
+  if (!legacy) {
+    const { Effect, CredentialRevision, EffectAttempt } = models;
+    Effect.schema.properties.priority={type:'string',pattern:'^[0-9]$'};
+    Effect.schema.required.push('priority');
+    Effect.schema.properties.rate.properties.ownerLimit={type:'integer',minimum:1};
+    CredentialRevision.schema.properties.rate=Effect.schema.properties.rate;
+    Effect.indexes=[{
+      version:'2', partitionFields:EFFECT_QUEUE[1], orderFields:EFFECT_QUEUE[2],
+      roles:{operation:'string',state:'string',dueAt:'integer',priority:'integer'},
+      inputs:{one:'integer',due:'integer'},
+      aggregates:{count:{monoid:'sum',input:'one'},nextDue:{monoid:'min',input:'due'}},
+    }];
+    Effect.memberships=[{
+      slot:'queue',index:EFFECT_QUEUE,partition:[{field:'operation'},{field:'state'}],
+      order:[{field:'dueAt'},{field:'priority'}],inputs:{one:{constant:'1'},due:{field:'dueAt'}},onMissing:'reject',
+    }];
+    const starts=CredentialRevision.indexes[0], charged=EffectAttempt.memberships[0];
+    CredentialRevision.indexes.push({...starts,partitionFields:EFFECT_OWNER_STARTS[1],roles:{...starts.roles,owner:'id'}});
+    EffectAttempt.memberships.push({...charged,slot:'owner-start',index:EFFECT_OWNER_STARTS,partition:[...charged.partition,{header:'owner'}]});
+  }
   grantBody.properties.incarnation=string;
   models.Effect.schema.properties.requestEnvelope=envelope;
   models.Effect.schema.required=models.Effect.schema.required.filter(name=>name!=='request');
@@ -64,7 +106,8 @@ export function createCredentialCustody({catalog,keyring,getAuthority,clock=Date
   const restoreFence=async()=>getRestoreFence===undefined?undefined:decodeDomain('id',await getRestoreFence());
   const previousRestoreFence=async()=>{if(getPreviousRestoreFence===undefined)return[];const value=await getPreviousRestoreFence();return(value===undefined?[]:Array.isArray(value)?value:[value]).map(value=>decodeDomain('id',value));};
   async function storeRevision(tx,context,input){
-    input=ordinary(input,['id','owner','provider','secret'],['id','provider','secret']);assertJson(context);context=cloneData(context);
+    input=ordinary(input,['id','owner','provider','secret','rate'],['id','provider','secret']);assertJson(context);context=cloneData(context);
+    if(input.rate!==undefined)checkRate(input.rate);
     if(typeof input.secret!=='string'||!input.secret.length)fail('INVALID_CREDENTIAL','Provider secret must be nonempty text');
     const now=time(clock),authority=await scope(tx,context),old=await load(tx,catalog,context.tenant,input.id,'Credential');
     const owner=input.owner??old?.owner??context.actor,revision=old?BigInt(old.data.activeRevision)+1n:1n;
@@ -72,7 +115,7 @@ export function createCredentialCustody({catalog,keyring,getAuthority,clock=Date
     if(old&&!permits(authority,old,'update')||!permits(authority,credential,old?'update':'create'))forbidden();
     if(old&&old.data.provider!==input.provider)fail('INVALID_CREDENTIAL','Provider is immutable');
     const secretEnvelope=keyring.seal({secret:input.secret},binding(context.tenant,'provider-credential',input.id,revision));
-    const version=row(context.tenant,effectRevisionId(input.id,revision),owner,'CredentialRevision',now,{credentialId:input.id,revision:String(revision),provider:input.provider,status:'active',envelope:secretEnvelope});
+    const version=row(context.tenant,effectRevisionId(input.id,revision),owner,'CredentialRevision',now,{credentialId:input.id,revision:String(revision),provider:input.provider,status:'active',envelope:secretEnvelope,...(input.rate?{rate:input.rate}:{})});
     await mutateInTransaction(tx,catalog,context.tenant,[put(credential),put(version)]);
     const finalAuthority=await scope(tx,context);if(old&&!permits(finalAuthority,old,'update')||!permits(finalAuthority,credential,old?'update':'create'))forbidden();
     return {id:input.id,revision:String(revision)};
@@ -96,6 +139,8 @@ export function createCredentialCustody({catalog,keyring,getAuthority,clock=Date
     if(!same(body,expected)||!proofMatches(proof,keyring.digest(body,binding(effect.tenant,'credential-use-grant',effect.id,body.revision),proof.split(':')[0]))||BigInt(body.expiresAt)<=time(clock))forbidden();
     const authority=await scope(tx,{tenant:effect.tenant,actor:body.actor}),credential=await load(tx,catalog,effect.tenant,body.credentialId,'Credential'),version=await load(tx,catalog,effect.tenant,effect.data.revisionId,'CredentialRevision');
     if(!credential||!version||credential.data.status!=='active'||version.data.status!=='active'||version.data.provider!==body.provider||version.data.credentialId!==credential.id||version.data.revision!==body.revision||!permits(authority,credential,'use')||!permits(authority,{...credential,owner:version.owner},'use'))forbidden();
+    if (effect.owner!==authority.actor && !authority.descendants.includes(effect.owner)) forbidden();
+    if (version.data.rate && !same(version.data.rate,effect.data.rate)) forbidden();
     const sealed={envelope:version.data.envelope,binding:binding(effect.tenant,'provider-credential',credential.id,body.revision)};
     const checked=keyring.open(sealed.envelope,sealed.binding);if(typeof checked.secret!=='string')fail('INVALID_CREDENTIAL','Provider secret must be text');
     return sealed;
@@ -117,13 +162,24 @@ export function createCredentialCustody({catalog,keyring,getAuthority,clock=Date
 /** Host composition point: accept alongside domain changes and the original receipt. */
 export async function acceptEffectInTransaction(tx,catalog,context,input,{custody,providers,clock=Date.now}={}){
   assertJson(context);context=cloneData(context);
-  input=ordinary(input,['id','owner','provider','protocolVersion','operation','credentialId','credentialRevision','request','rate'],['id','provider','protocolVersion','operation','credentialId','credentialRevision','request','rate']);
-  if(!positive(input.rate?.limit)||!positive(input.rate?.windowMs))fail('INVALID_EFFECT','Effect admission requires finite positive rate limits');
+  input=ordinary(input,['id','owner','provider','protocolVersion','operation','credentialId','credentialRevision','request','rate','dueAt','priority'],['id','provider','protocolVersion','operation','credentialId','credentialRevision','request']);
   const provider=configured(providers,input);if(!provider)fail('UNSUPPORTED_EFFECT','Provider protocol or operation is unsupported');provider.validate(input.request);
   const existing=await load(tx,catalog,context.tenant,input.id,'Effect');if(existing)fail('DUPLICATE_EFFECT','Effect identity is already accepted');
   const incarnation=await custody.restoreFence();if(incarnation!==undefined)input.incarnation=incarnation;
   const now=time(clock),requestDigest=custody.requestDigest(context,input),grant=await custody.grant(tx,context,{...input,requestDigest});
-  const effect=row(context.tenant,input.id,input.owner??context.actor,'Effect',now,{...input,requestDigest,providerOperationId:fingerprint(['external-effect',context.tenant,input.id]),revisionId:effectRevisionId(input.credentialId,input.credentialRevision),grant,state:'pending',dueAt:String(now),epoch:'0'});delete effect.data.id;delete effect.data.owner;
+  const revisionId=effectRevisionId(input.credentialId,input.credentialRevision);
+  if (splitQueue(catalog)) {
+    const revision=await load(tx,catalog,context.tenant,revisionId,'CredentialRevision');
+    if (revision?.data.rate) {
+      if (input.rate!==undefined && !same(input.rate,revision.data.rate)) fail('INVALID_EFFECT','Rate differs from the pinned credential policy');
+      input.rate=revision.data.rate;
+    }
+    if (input.priority===undefined) input.priority='5';
+  }
+  checkRate(input.rate);
+  const dueAt=input.dueAt===undefined?now:decodeDomain('integer',input.dueAt);
+  if(dueAt<0n||dueAt>=BigInt(grant.body.expiresAt))fail('INVALID_EFFECT','Scheduled time must precede credential grant expiry');
+  const effect=row(context.tenant,input.id,input.owner??context.actor,'Effect',now,{...input,requestDigest,providerOperationId:fingerprint(['external-effect',context.tenant,input.id]),revisionId,grant,state:'pending',dueAt:String(dueAt),epoch:'0'});delete effect.data.id;delete effect.data.owner;
   validateRecord(catalog,effect);
   effect.data.requestEnvelope=custody.sealRequest(context.tenant,effect.id,effect.data.credentialRevision,effect.data.request);delete effect.data.request;
   await mutateInTransaction(tx,catalog,context.tenant,[put(effect)]);await custody.resolveForStart(tx,effect);return {effectId:effect.id,providerOperationId:effect.data.providerOperationId};
@@ -141,10 +197,13 @@ export function createEffectWorker({engine,custody,providers,workerId='worker',c
   const needsReservation=(effect,incarnation)=>effect.data.incarnation!==undefined&&effect.data.incarnation!==incarnation&&effect.data.dispatchIncarnation!==incarnation;
   const qualified=provider=>provider?.capabilities?.restoreFence&&typeof provider.reserveRestore==='function';
   const predecessors=async effect=>[...new Set([effect.data.incarnation,effect.data.dispatchIncarnation,...await custody.previousRestoreFence()].filter(value=>value!==undefined))];
-  async function claim(id,recovery=false){return transaction(async(tx,incarnation)=>{
+  const matches=(data,candidate,now)=>!candidate||data.state===candidate.state
+    && (candidate.operation===undefined||data.operation===candidate.operation)
+    && BigInt(data.dueAt)===candidate.order[0] && candidate.order[0]<=now;
+  async function claim(id,recovery=false,candidate){return transaction(async(tx,incarnation)=>{
     const effect=await get(tx,id);if(!effect)return {claimed:false};const now=time(clock),data=effect.data;if(data.incarnation!==undefined&&incarnation===undefined)fail('RESTORE_FENCED','Required external incarnation unavailable');const restoredLease=data.leaseIncarnation!==undefined&&data.leaseIncarnation!==incarnation;
     const allowed=recovery?['started','unknown'].includes(data.state)&&(data.leaseOwner===workerId||BigInt(data.leaseUntil)<=now||restoredLease):data.state==='pending'&&BigInt(data.dueAt)<=now||data.state==='leased'&&(BigInt(data.leaseUntil)<=now||restoredLease);
-    if(!allowed)return {claimed:false};
+    if(!allowed||!matches(data,candidate,now))return {claimed:false};
     if(!configured(providers,effect)){await save(tx,[{...effect,data:{...data,state:'isolated',reason:'unsupported provider configuration'}}]);return {claimed:false,isolated:true};}
     const epoch=String(BigInt(data.epoch)+1n),next={...effect,data:{...data,epoch,leaseOwner:workerId,leaseUntil:String(now+BigInt(leaseMs)),dueAt:String(now+BigInt(leaseMs)),...(incarnation===undefined?{}:{leaseIncarnation:incarnation}),state:recovery?'unknown':'leased'}};
     await save(tx,[next]);return {claimed:true,effectId:id,epoch,workerId,recovery,...(incarnation===undefined?{}:{incarnation})};
@@ -159,8 +218,13 @@ export function createEffectWorker({engine,custody,providers,workerId='worker',c
     const restored=data.incarnation!==undefined&&data.incarnation!==incarnation;
     if(restored&&!qualified(provider))fail('RESTORED_EFFECT_UNSAFE','Restored operation requires safe original-key status');
     const credential=await custody.resolveForStart(tx,effect),lower=now-BigInt(data.rate.windowMs);
-    const charged=(await treeAggregate(tx,catalog,{tenant,index:EFFECT_STARTS,partition:[data.credentialId,data.credentialRevision]},{...(lower<0n?{}:{lower:{value:[lower],inclusive:false}}),upper:{value:[now],inclusive:true}})).starts;
-    if(charged>=BigInt(data.rate.limit))fail('RATE_LIMIT','Physical start quota exhausted');
+    const window={...(lower<0n?{}:{lower:{value:[lower],inclusive:false}}),upper:{value:[now],inclusive:true}};
+    const partition=[data.credentialId,data.credentialRevision];
+    const charge=(index,partition)=>treeAggregate(tx,catalog,{tenant,index,partition},window);
+    const [total,owner]=await Promise.all([charge(EFFECT_STARTS,partition),
+      data.rate.ownerLimit===undefined?undefined:charge(EFFECT_OWNER_STARTS,[...partition,effect.owner])]);
+    if(total.starts>=BigInt(data.rate.limit)||owner&&owner.starts>=BigInt(data.rate.ownerLimit))
+      fail('RATE_LIMIT','Physical start quota exhausted');
     const attempt=row(tenant,aid,effect.owner,'EffectAttempt',now,{effectId:effect.id,credentialId:data.credentialId,revision:data.credentialRevision,revisionId:data.revisionId,providerOperationId:data.providerOperationId,requestDigest:data.requestDigest,epoch:token.epoch,worker:token.workerId,...(incarnation===undefined?{}:{incarnation}),startedAt:String(now),state:'started'});
     const next={...effect,data:{...data,state:'started',attemptId:aid}};await save(tx,[attempt,next]);await custody.resolveForStart(tx,next);return {effect:next,attemptId:aid,credential,request,replayed:false};
   });}
@@ -176,14 +240,14 @@ export function createEffectWorker({engine,custody,providers,workerId='worker',c
     if(current){if(result.reserved&&(!result.fence||result.incarnation!==incarnation||BigInt(result.fence)<=BigInt(token.epoch)))fail('INVALID_EFFECT','Restore reservation proof differs');const state=observedState,epoch=result.fence!==undefined&&BigInt(result.fence)>BigInt(effect.data.epoch)?result.fence:effect.data.epoch;records.push({...effect,data:{...effect.data,epoch,...(result.reserved?{dispatchIncarnation:incarnation,dispatchFence:result.fence}:{}),state,lastFactId:fid,dueAt:result.status==='unknown'?effect.data.leaseUntil:String(now)}});}
     if(records.length)await save(tx,records);return {current,state:current?observedState:effect.data.state,factId:fid};
   });}
-  async function applyResult(id){return transaction(async(tx,incarnation)=>{
-    const effect=await get(tx,id);if(!effect||effect.data.state==='applied')return {applied:false};if(effect.data.state!=='succeeded')return {applied:false};
+  async function applyResult(id,candidate){return transaction(async(tx,incarnation)=>{
+    const effect=await get(tx,id);if(!effect||effect.data.state==='applied')return {applied:false};if(effect.data.state!=='succeeded'||candidate&&!matches(effect.data,candidate,time(clock)))return {applied:false};
     const fact=await get(tx,effect.data.lastFactId,'EffectFact');if(!fact||fact.data.effectId!==id||fact.data.result.status!=='accepted')fail('CORRUPT_STATE','Application has no accepted fact');
     const changes=apply?await apply(tx,{effect:cloneData(effect),fact:cloneData(fact)}):[];if(!Array.isArray(changes))fail('INVALID_EFFECT','Application planner must return source commands');
     await mutateInTransaction(tx,catalog,tenant,[...changes,put({...effect,data:{...effect.data,state:'applied'}})]);return {applied:true};
   });}
-  async function runOne(id){
-    const token=await claim(id);if(!token.claimed)return {...token,...await applyResult(id)};
+  async function runOne(id,candidate){
+    const token=await claim(id,false,candidate);if(!token.claimed)return {...token,...await applyResult(id,candidate)};
     let started;
     try{started=await start(token);}catch(error){
       if(error.code==='RESTORE_FENCED')return {effectId:id,error:error.code,restorationRequired:true};
@@ -210,8 +274,8 @@ export function createEffectWorker({engine,custody,providers,workerId='worker',c
       const recorded=await recordResult(token,started.attemptId,result);if(recorded.current&&recorded.state==='succeeded')await applyResult(id);return {effectId:id,...recorded};
     }catch(error){throw rememberFailure(error,token);}finally{secret?.fill(0);}
   }
-  async function reconcile(id){
-    const token=await claim(id,true);if(!token.claimed)return token;
+  async function reconcile(id,candidate){
+    const token=await claim(id,true,candidate);if(!token.claimed)return token;
     let secret;
     try{
       const effect=await engine.read(tx=>get(tx,id));if(!effect)fail('CORRUPT_STATE','Recovery effect disappeared');const provider=configured(providers,effect);if(!provider)fail('UNSUPPORTED_EFFECT','Recovery provider configuration changed');
@@ -236,14 +300,33 @@ export function createEffectWorker({engine,custody,providers,workerId='worker',c
       return {effectId:id,error:code};
     });
   }
-  async function drain({maxJobs=100,limits={maxNodes:1000,maxBatches:1000,maxBytes:4*1024*1024,maxOutput:1,batchKeys:32}}={}){
-    if(!Number.isSafeInteger(maxJobs)||maxJobs<0)fail('INVALID_EFFECT','Invalid worker budget');const outcomes=[];
-    for(let n=0;n<maxJobs;n++){
-      const candidates=await engine.read(async tx=>{const found=[];for(const state of ['pending','leased','started','unknown','succeeded']){const page=await treeReadWindow(tx,catalog,{tenant,index:EFFECT_QUEUE,partition:[state]},{ranks:{start:0,end:1},range:{upper:{value:[time(clock)]}},limits});if(page.occurrences[0])found.push({state,...page.occurrences[0]});}return found.sort((a,b)=>a.order[0]<b.order[0]?-1:a.order[0]>b.order[0]?1:a.sourceId.localeCompare(b.sourceId))[0];});
-      if(!candidates)break;
-      try{outcomes.push(await (['started','unknown'].includes(candidates.state)?reconcile(candidates.sourceId):runOne(candidates.sourceId)));}
-      catch(error){outcomes.push(await deferJobFailure(candidates.sourceId,error));}
-    }return {outcomes};
+  async function drain({maxJobs=100,partition,limits={maxNodes:1000,maxBatches:1000,maxBytes:4*1024*1024,maxOutput:32,batchKeys:32}}={}){
+    if(!Number.isSafeInteger(maxJobs)||maxJobs<0||!positive(limits?.maxOutput))fail('INVALID_EFFECT','Invalid worker budget');
+    const split=splitQueue(catalog), index=split?EFFECT_QUEUE:legacyQueue, outcomes=[];
+    const queues=queuePartitions(catalog).filter(p=>partition===undefined||same(p,partition));
+    if(!queues.length)fail('INVALID_EFFECT','Unknown worker partition');
+    while(outcomes.length<maxJobs){
+      const now=time(clock), end=queues.length===1?Math.min(limits.maxOutput,maxJobs-outcomes.length):1;
+      const candidates=await engine.read(async tx=>{
+        const pages=await Promise.all(queues.map(async partition=>{
+          const range={upper:{value:split?[now,9n]:[now]}};
+          const page=await treeReadWindow(tx,catalog,{tenant,index,partition},{ranks:{start:0,end},range,limits});
+          return page.occurrences.map(row=>({...row,state:partition.at(-1),operation:split?partition[0]:undefined}));
+        }));
+        if(pages.length===1)return pages[0];
+        const domain=catalog.indexes[indexId(index)].contract.order;
+        return pages.flat().sort((a,b)=>compareDomain(domain,a.order,b.order)||compareDomain('id',a.sourceId,b.sourceId)).slice(0,1);
+      });
+      if(!candidates.length)break;
+      for(const candidate of candidates){
+        const {state,sourceId}=candidate;
+        try{
+          const handle=state==='succeeded'?applyResult:['started','unknown'].includes(state)?reconcile:runOne;
+          outcomes.push(await handle(sourceId,candidate));
+        }catch(error){outcomes.push(await deferJobFailure(sourceId,error));}
+      }
+    }
+    return {outcomes};
   }
   async function cancel(id){return transaction(async(tx,incarnation)=>{
     const effect=await get(tx,id);if(!effect)return {cancelled:false};

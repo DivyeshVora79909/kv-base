@@ -1,0 +1,116 @@
+{
+  "checkpoint": "Grouped AVL indexes, owner scope, scheduling and webhook inbox",
+  "date": "2026-12-12",
+  "baseRevision": "7159372c36290181be242053003291420d312019",
+  "runtime": {
+    "node": "v24.22.1",
+    "npm": "11.9.0",
+    "platform": "linux",
+    "arch": "x64"
+  },
+  "sourceIdentity": {
+    "revision": "7159372c36290181be242053003291420d312019+verified-worktree",
+    "sourceHash": "ffa92a1273db36a8192e4e13dddd34eeb3b0b4aedbf6ca058ed90c46908727ef",
+    "lockHash": "d12b9b2e3c0f04faf380c321a41c8e10a189f1f1fe8411d4c7bb92899cce4599",
+    "catalogIdentity": "6d9273b6d4b78f0abaaed96e0d1b0e512e15e6e2c81d4c4610e987651202fc55"
+  },
+  "commands": [
+    "npm ci --ignore-scripts --no-fund --prefer-offline --no-audit",
+    "node test/helpers/verified-environment.mjs",
+    "npm test -- --test-reporter=spec (run by the helper on an owned local FoundationDB cluster with the locked installed release)",
+    "git diff --cached --check"
+  ],
+  "tests": {
+    "total": 632,
+    "passed": 632,
+    "failed": 0,
+    "skipped": 0,
+    "cancelled": 0,
+    "newCases": 26,
+    "durationMs": 52611.861196,
+    "fullLogSha256": "153d177f15786b860601b0a143eb7f8477ca3aef908d59a27d1af98fa1370216",
+    "additions": {
+      "test/dimensions.test.mjs": "82ba82f44c7d143fc2d89bafc861f3cd022adf34587842745b074f1e0fff9690",
+      "test/root-scheduler.test.mjs": "1d211495f0e32aa2dd7fa2f022273b7d74cabe1ac7df34a2951abaa30ed10c30",
+      "test/webhooks.test.mjs": "063353257c579c588900a4eb67154f1bcf93a77d148f027fc26be51d5c24095f"
+    }
+  },
+  "native": {
+    "server": "FoundationDB 7.3 (v7.3.81)\nsource version d40f65d20e4ac102c788e9bdec4160c1c1306dd3\nprotocol fdb00b073000000",
+    "cli": "FoundationDB CLI 7.3 (v7.3.81)\nsource version d40f65d20e4ac102c788e9bdec4160c1c1306dd3\nprotocol fdb00b073000000"
+  },
+  "verificationArchiveSha256": "547bfcb3ee3fbd2c3e482ccbb1b5bbc95d259b46fe8eb5521909f05fb3cad8c8",
+  "measurements": {
+    "bulkLoad": {
+      "fixture": "One createEngine.mutate on a fresh memory store, 1024 Entry sources, one group, one integer order and one ordered prefix monoid. For i from 0 through 1023 the string ID is i, order is (149*i)%131 and amount is i%17-8. Compared with git archive 7159372 src on the same runtime. Independently sorted by integer order then UTF-8 ID and checked sum, minPrefix, tree size and engine.check().",
+      "results": [
+        {
+          "version": "7159372",
+          "catalog": "b7c6b5da852434679d4c3964236557efc71ac028ed26242a452afc56c9f5d122",
+          "work": {
+            "gets": 49069,
+            "getMany": 1,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 12339,
+            "touchedEntries": 2051
+          },
+          "check": {
+            "sources": 1024,
+            "trees": 1,
+            "occurrences": 1024,
+            "references": 0,
+            "claims": 0
+          },
+          "height": 11,
+          "sum": "-26",
+          "minPrefix": "-129"
+        },
+        {
+          "version": "candidate",
+          "catalog": "b7c6b5da852434679d4c3964236557efc71ac028ed26242a452afc56c9f5d122",
+          "work": {
+            "gets": 5,
+            "getMany": 17,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 2051,
+            "touchedEntries": 2051
+          },
+          "check": {
+            "sources": 1024,
+            "trees": 1,
+            "occurrences": 1024,
+            "references": 0,
+            "claims": 0
+          },
+          "height": 11,
+          "sum": "-26",
+          "minPrefix": "-129"
+        }
+      ],
+      "interpretation": "Logical adapter calls and staged writes. getMany is a batch call. The two runs touch the same number of distinct keys. No disk-write reduction or throughput factor is inferred."
+    },
+    "schedulerRead": {
+      "registeredRoots": 10,
+      "nonempty": 2,
+      "queuedRecords": 3,
+      "headerReads": 10,
+      "headReads": 2,
+      "taskReads": 0,
+      "scans": 0,
+      "persistentWrites": 0,
+      "views": [
+        "global",
+        "resource"
+      ],
+      "fixture": "test/root-scheduler.test.mjs, instrumented memory engine at the logical read boundary"
+    }
+  },
+  "limits": [
+    "A single local FoundationDB 7.3.81 server and local SQLite. No replicated failure, power loss, hosted CI or capacity claim.",
+    "Providers are local fixtures. Webhook tests use synthetic signed JSON. Live provider credentials, delivery and vendor-specific event semantics were not tested.",
+    "The default effect layout requires a matching catalog. Explicit legacyQueue preserves the previous state-only layout. No existing data was migrated.",
+    "The release digest describes the test archive before adding this evidence and the final handoff. Source and example digests refer to the verified worktree."
+  ]
+}

@@ -2,9 +2,10 @@ import { resolveRequestAuthority, permits } from './authority.mjs';
 import { discloseSource } from './disclosure.mjs';
 import { createOwnerStream } from './owner-stream.mjs';
 import { catalogKey, incomingPrefix, incomingKey, sourceKey } from './keys.mjs';
-import { validateRecord } from './catalog.mjs';
+import { loadPathSources } from './reference-path.mjs';
+import { validateRecord, projectRecord } from './catalog.mjs';
 import { resolveIndex } from './index-declaration.mjs';
-import { treeAggregate } from './tree.mjs';
+import { treeAggregate, treeGet } from './tree.mjs';
 import { normalizeRange, compareKey } from './range.mjs';
 import { assertJson, canonical, compareDomain, decodeDomain, fail } from './values.mjs';
 
@@ -119,24 +120,45 @@ export async function readPointAuthorized(store, catalog, context, query, option
 /** Explicit publication reads the complete anchor partition. Only declared
  * aggregate fields are returned; membership counts and identities stay internal. */
 export async function readAnchorSummaryAuthorized(store, catalog, context, query, options = {}) {
-  const fixed = prepare(context, query, options, ['index', 'partition', 'anchorId']);
+  const fixed = prepare(context, query, options, ['index', 'partition', 'anchorId', 'memberId']);
   return store.read(tx => readAnchorSummaryAuthorizedInTransaction(tx, catalog, fixed.context, fixed.query, fixed.limits));
 }
 
 export async function readAnchorSummaryAuthorizedInTransaction(tx, catalog, requestContext, requestQuery, options = {}) {
-  const fixed = prepare(requestContext, requestQuery, options, ['index', 'partition', 'anchorId']);
+  const fixed = prepare(requestContext, requestQuery, options, ['index', 'partition', 'anchorId', 'memberId']);
   const index = resolveIndex(catalog, fixed.query.index), publication = index.publication;
   if (!publication || !Array.isArray(fixed.query.partition) || fixed.query.partition.length !== index.contract.partition.length) invalid();
   const partition = fixed.query.partition.map((value, position) => decodeDomain(index.contract.partition[position], value));
-  const anchorId = partition[publication.anchorPartition];
-  if (fixed.query.anchorId !== undefined && fixed.query.anchorId !== anchorId) invalid();
-  const { context, limits } = fixed, meter = work(tx, limits);
+  const { context, limits, query } = fixed, meter = work(tx, limits);
   const scope = await authority(tx, catalog, context, limits, meter);
-  meter.charge('candidates');
-  const anchor = await discloseSource(catalog, scope, anchorId, meter.fetch, { model: index.signature[0] });
-  if (!anchor) forbidden();
   const readTx = { get: async key => (await meter.fetch([key], key.startsWith('node/')))[0] };
-  const full = await treeAggregate(readTx, catalog, { tenant: scope.tenant, index: index.signature, partition });
+  const target = { tenant: scope.tenant, index: index.signature, partition };
+  if (publication.memberModel) {
+    if (query.anchorId !== undefined || typeof query.memberId !== 'string') invalid();
+    resource(catalog, scope, index.signature[0]);
+    meter.charge('candidates');
+    const id = decodeDomain('id', query.memberId);
+    const stored = await readTx.get(sourceKey(scope.tenant, id));
+    if (!stored || stored.model !== publication.memberModel || !permits(scope, stored, 'read')) forbidden();
+    const record = validateRecord(catalog, stored);
+    if (record.id !== id) corrupt();
+    const sources = await loadPathSources(readTx, catalog, scope.tenant, [record]);
+    const proof = projectRecord(catalog, record, sources).find(row =>
+      row.view === index.view && canonical(row.partition) === canonical(partition));
+    if (!proof) forbidden();
+    const node = await treeGet(readTx, catalog, target, proof);
+    if (!node || canonical(node.contributions) !== canonical(proof.contributions)) corrupt();
+  } else if (publication.tenantResource) {
+    if (query.anchorId !== undefined || query.memberId !== undefined) invalid();
+    resource(catalog, scope, index.signature[0]);
+  } else {
+    const anchorId = partition[publication.anchorPartition];
+    if (query.memberId !== undefined || query.anchorId !== undefined && query.anchorId !== anchorId) invalid();
+    meter.charge('candidates');
+    const anchor = await discloseSource(catalog, scope, anchorId, meter.fetch, { model: index.signature[0] });
+    if (!anchor) forbidden();
+  }
+  const full = await treeAggregate(readTx, catalog, target);
   const summary = Object.fromEntries(publication.aggregates.map(name => [name, full[name]]));
   meter.output(summary);
   if (limits.onMetrics) await limits.onMetrics(structuredClone(meter.metrics));
@@ -212,11 +234,18 @@ export async function readAuthorizedInTransaction(tx, catalog, requestContext, r
     }
   }
   if (query.limit > 0) {
-    for (const owner of scope.accessible) {
-      meter.charge('discovery'); meter.charge('streams');
-      const streamPartition = [...partition]; streamPartition[plan.ownerPartition] = owner;
-      const stream = await createOwnerStream(catalog, { tenant: scope.tenant, view: plan.view, partition: streamPartition }, range, meter.fetch);
-      await advance({ stream, partition: streamPartition }, false);
+    // Independent heads may descend concurrently in the same snapshot. Drain
+    // every outstanding read before returning an error to the transaction owner.
+    for (let start = 0; start < scope.accessible.length; start += limits.batchSize) {
+      const owners = scope.accessible.slice(start, start + limits.batchSize);
+      meter.charge('discovery', owners.length); meter.charge('streams', owners.length);
+      const heads = await Promise.allSettled(owners.map(async owner => {
+        const streamPartition = [...partition]; streamPartition[plan.ownerPartition] = owner;
+        const stream = await createOwnerStream(catalog, { tenant: scope.tenant, view: plan.view, partition: streamPartition }, range, meter.fetch);
+        await advance({ stream, partition: streamPartition }, false);
+      }));
+      const failure = heads.find(head => head.status === 'rejected');
+      if (failure) throw failure.reason;
     }
     while (heap.length && records.length < query.limit) {
       const item = pop(); meter.output(item.record); records.push(item.record);
@@ -246,7 +275,19 @@ export async function readIncomingAuthorized(store, catalog, context, query, opt
     } catch { corrupt(); }
     if (!spec.targets.includes(target.model)) invalid();
     const records = new Map();
-    if (query.limit > 0) {
+    if (query.limit > 0 && spec.reverseSlot) {
+      const view = model.memberships.find(m => m.slot === spec.reverseSlot).view, partition = [target.id];
+      meter.charge('streams');
+      const stream = await createOwnerStream(catalog, { tenant:scope.tenant, view, partition }, {}, meter.fetch);
+      for (let node; (node = await stream.next());) {
+        meter.charge('discovery'); meter.charge('candidates');
+        if (node.slot !== spec.reverseSlot) corrupt();
+        const reference = { tenant:scope.tenant, sourceId:node.sourceId, slot:spec.slot, targetId:target.id, targets:spec.targets, position:0 };
+        const record = await discloseSource(catalog, scope, node.sourceId, meter.fetch,
+          { model:query.model, occurrence:{ ...node, view, partition }, reference });
+        if (record) records.set(record.id, record);
+      }
+    } else if (query.limit > 0) {
       // Read one beyond the remaining discovery budget to detect truncation.
       const before = tx.inspect().metrics.scannedKeys;
       const entries = await tx.scan({ prefix: incomingPrefix(catalog, scope.tenant, target.id), limit: limits.maxDiscovery - meter.metrics.discovery + 1 });

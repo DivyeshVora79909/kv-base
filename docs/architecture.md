@@ -42,6 +42,24 @@ an invoice-wide opening contribution. A partition key identifies a complete tupl
 Queries spanning several partitions must discover the applicable tuples and merge
 streams whose order is compatible with the requested order.
 
+### Multiple orderings for one group
+
+The source record is the only client write. The catalog expands shared dimension
+declarations into the same ordered structural signatures used by path projection,
+validation, interval routing, publication, generation rebuilds and checking.
+Dimensions determine where an occurrence belongs. An ordering determines how to
+traverse and combine that group's contributions. Aliases, stable slots, inputs,
+monoids and validation rules belong to each ordering. Each populated order uses
+a sparse root and external AVL nodes. This keeps rotations independent of record
+payload size. It costs one node per occurrence and adds work for each ordering.
+
+Staging reads original commands in batches and collects additions by partition.
+For an empty tree with `b` additions it checks the header and node absences,
+sorts in `O(b log b)`, builds in `O(b)` and stages each node once. All other
+trees use point edits. The root and member reads stay in the same guarded
+transaction as the source update. Selection, dependency fan-out, validation,
+arithmetic, byte costs, collisions and retries remain separate costs.
+
 ## 2. Occurrences, tree structure and arithmetic
 
 R1–R2 retain generation-scoped membership and tree identities while changing the
@@ -232,10 +250,12 @@ remain costs. A batch is not necessarily one wire RTT. Do not call select separa
 for every rank. Residual filters can inspect many candidates for little output;
 raw occurrence ranks are not visible, filtered or distinct-record ranks.
 
-Owner-only baseline: same tenant and action; Read/Create/Update scope is self, strict
-descendants and direct Group parents; Delete is self/strict descendants. Direct Tenant
-parent is not ordinary data scope; tenant-grant inheritance is separate. Admin satisfies ordinary action grants except Use, and does not widen ordinary data scope. Create checks requested owner; update checks both
-old and new owners before CAS diagnostics and against final authority. Keep engine
+The tenant and action must match. Read and explicitly granted Use cover self,
+strict descendants and immediate Group parents. Writes require self or strict
+descendants. A direct Tenant parent's data stays outside ordinary scope.
+Grant inheritance is separate. Admin satisfies ordinary actions except Use
+and cannot widen owner scope. Create checks the requested owner. Update checks
+both owners before business diagnostics and against final authority. Keep engine
 repairs privileged while authorizing client commands and retargeted references.
 Owner scope comes from an acyclic, same-tenant principal DAG.
 Prototype uses explicit fixture authority; this is not a production authentication API.
@@ -288,6 +308,35 @@ R5 cursors bind the structural query, catalog, authority and relevant data state
 including payload edits and owner transfers. Changed dependencies reject the cursor
 or trigger an explicit restart. Scope-local fencing allows unrelated writes to proceed
 without updating a global revision counter.
+
+### Durable work and the runtime index of indexes
+
+An effect is a private typed source. A change of state or due time moves its
+ordinary membership. The tenant namespace, operation and state identify its
+durable queue. Queue count and earliest due time are enough to decide which
+queue to inspect. Starts, results, credential revisions, quota admission and
+leases stay transactional. Dispatch orders a bounded page by time and priority,
+then rechecks the source in the lease or application transaction. Unknown
+provider outcomes continue through the existing recovery protocol.
+
+The host supplies a finite directory of registered partitions. Each dispatcher
+maintains two volatile AVL memberships per populated root, one global and one
+per resource. They use the same tree and monoid routines as durable indexes.
+No durable cross-tenant root or per-task memory copy is maintained. A commit
+emits only invalidations. A serialized refresh consumes a snapshot of the dirty
+set before reading. Concurrent signals remain pending, so out-of-order
+notifications cannot install older values. Empty roots are removed. Startup
+and periodic reconciliation repair missed signals and include expired leases.
+An unavailable tenant drops out until refreshed. The view can be incomplete.
+
+With `g` active groups and `d` changed summaries, a full pass inspects all
+registered roots and performs `O(d log(g+1))` logical AVL work. An initial build
+inserts all active groups. Reading both the header and head of a nonempty
+durable root supplies both volatile memberships. Per-resource and global
+summaries combine counts by addition and due times by minimum. Only the worker
+decides eligibility. A webhook uses the same pattern in the opposite direction.
+It authenticates and persists a typed private event, then commits its local
+domain transition and processed marker together. See the [API](api.md#scheduling-from-durable-roots).
 
 ## 6. Storage, index lifecycle and limits
 

@@ -33,7 +33,7 @@ distinct readable source records sorted by UTF-8 ID, with no raw counts or summa
 Repeated array positions are deduplicated. Work metrics go only to a trusted host
 callback; see [the API contract](api.md#js-p4b2-authorized-request-composition).
 
-Authorized mutations require explicit Use for new/retargeted reference positions,
+By default authorized mutations require explicit Use for new/retargeted reference positions,
 including original/proposed/final target owners and final authority. Existing
 references and engine-managed repairs retain their separate integrity obligations.
 The independent [authorized read](../test/authorized-read.test.mjs) and
@@ -50,6 +50,29 @@ See [path examples](../examples/reference-path.mjs) and the
 [checkpoint roadmap](checkpoints.md) for independent move/rollback/visibility evidence.
 R5 generations retain one shared source authority and rotate derived reverse/claim
 state with the checked candidate. Raw incoming scans remain privileged.
+
+## Reuse a scalar dimension
+
+Set `reverseSlot: 'post'` on a scalar reference to use that model's existing
+`post` membership as the reverse relation. The reference field must be the only
+partition selector, bound directly to an ID role. The structural index must have
+exactly one membership binding and that binding must reject missing projections.
+These checks exclude shared opening rows, unrelated contributors, multi-role
+partitions, indirect paths and projections that could omit children.
+
+The engine still checks every final target. It stores no separate incoming key
+for this slot. Delete checks the final root, including protected absence, and
+still checks any ordinary incoming references. Path discovery traverses the
+same tree and accounts for staged changes. Authorized reverse reads validate
+each occurrence against the source and apply ordinary disclosure. They still
+enumerate that dimension to return distinct records sorted by ID. An existence
+check only requires the root. The independent checker counts logical references
+and verifies the exact physical representation. Array and other nonqualifying
+references retain separate incoming entries.
+
+The optional `permission: 'read'` relationship requires the target to be readable
+on every authored replacement, including a retained ID. Credential execution
+continues to require explicit Use. See [the example](../examples/dimensions.mjs).
 
 ## Performance and adapter boundary
 

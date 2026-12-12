@@ -75,6 +75,42 @@ caller-established catalog identity. R5 supplies explicit lifecycle opening/rebu
 The older named-view scalar fixtures remain regression witnesses. Reference paths,
 structural owner publication and the lifecycle are described in the accepted R3–R5 contracts.
 
+### Grouped orderings and bulk writes
+
+[The invoice example](../examples/dimensions.mjs) declares a group once and gives
+each ordering its own inputs, monoids, validators and publication. For example,
+one order can maintain effective balance and minimum prefix while another counts
+arrivals. Use the following forms in `indexes` and `memberships` respectively.
+
+```js
+const indexGroup = {
+  partitionFields: ['invoice'], roles: { invoice: 'id' },
+  orderings: [{
+    version: '1', orderFields: ['effective'], roles: { effective: 'integer' },
+    inputs: { delta: 'integer' }, aggregates: { balance: { monoid: 'sum', input: 'delta' } },
+  }],
+};
+const bindingGroup = {
+  declaringModel: 'Invoice', partitionFields: ['invoice'],
+  partition: [{ field: 'invoiceId' }], onMissing: 'reject',
+  orderings: [{
+    slot: 'post', orderFields: ['effective'], order: [{ field: 'posted' }],
+    inputs: { delta: { field: 'cents' } },
+  }],
+};
+```
+
+Append further orderings to either array. Every binding needs a unique slot in
+its contributing model. Group expansion precedes validation and fingerprinting.
+The equivalent flat declarations have the same identity. Ordered role lists
+remain significant. Each ordering has an independent sparse AVL root and one
+node per actual occurrence. There is no durable directory shared by tenants.
+
+Pass all source commands to a single `mutate` or `mutateAuthorized` call.
+Staging batches previous source reads and builds new partitions bottom-up,
+sorting by the complete occurrence key. Existing partitions use incremental
+AVL edits. The same validation and transaction boundaries cover both paths.
+
 ## Reference-path participation (R3)
 
 A membership selector may use `{path:[{reference:'issue',target:'Issue'},
@@ -488,8 +524,9 @@ may use arbitrary supported typed roles; do not assume a fixed two-role layout.
 Unknown options, ambiguous views/slots, body-field owner substitutes and malformed
 owner positions reject at preparation.
 
-Read/Create/Update/Use owners are self, strict descendants and immediate Group
-parents; Delete owners are self/strict descendants. Immediate Tenant parents are
+Read and explicitly granted Use include self, strict descendants and immediate
+Group parents. Create, Update and Delete require self or strict descendants.
+Both owners must qualify for a transfer. Immediate Tenant parents are
 excluded from ordinary owner scope. Only Users inherit raw grants from active
 immediate Group/Tenant parents; grants do not transitively propagate. Admin satisfies
 ordinary action checks except Use, without widening owners. Both-owner update checks
@@ -612,13 +649,25 @@ put/delete commands as `mutate`, with required `getAuthority` plus the existing
 settlement caps and optional `beforeCommit` fault hook. It authorizes existing and
 requested owners before immutable-header, reference, uniqueness and business checks.
 Create requires Create on the requested owner, update requires Update on both owners,
-and delete requires the narrower Delete scope. Missing and inaccessible deletes both
+and delete requires Delete on the existing owner. Missing and inaccessible deletes both
 reject with `FORBIDDEN`. No CAS protocol is introduced by this gate.
 
-New/retargeted reference positions require explicit Use on the target; Admin does not
-substitute for Use. Check original and proposed target owners, then settled final
+By default new or retargeted reference positions require explicit Use on the
+target. Admin cannot substitute for Use. Check original and proposed target owners, then settled final
 targets. A fresh generated target may first appear during settlement and is checked
-before publication. Unchanged reference positions do not acquire new caller checks.
+before publication. Unchanged positions under this policy keep their prior grant.
+For ordinary relationships the developer can declare `permission: 'read'` on the
+reference. All supplied positions then require Read on the target, including
+unchanged ones. This permission never authorizes credential execution.
+See [reverse index reuse](relations.md#reuse-a-scalar-dimension).
+
+The entire top-level `record.data.redacted` property is write-only on authorized
+point, index, page and incoming reads. Replacing a record without this property
+preserves the previous value. Supply a replacement explicitly to change it.
+A schema can permit explicit null for clearing. Index, uniqueness and reference
+selectors cannot select it. Trusted code, storage, backups and raw APIs can see
+it. Use encrypted custody for secrets and avoid copying sensitive values into
+other fields through trusted calculations.
 Managed repairs remain privileged; direct managed/reserved-identity commands reject.
 After settlement, reload authority through the **same** transaction and recheck the
 original/requested/final owners and changed reference targets. Denial, settlement
@@ -701,6 +750,26 @@ read-only transaction lifetime; each operation still loads current fixture
 authority through that transaction and applies all disclosure checks. This permits
 public rows, a declared full summary and independent source-derived inspection to
 be checked in one snapshot.
+
+### Other explicit publication policies
+
+The same summary API and HTTP query accept two additional declarations. Choose
+exactly one proof type per index. Every mode publishes only the listed fields
+of the entire partition. No declaration means no authorized summary.
+
+- `publication: { memberModel: 'Line', aggregates: ['balance'] }` requires a
+  query `memberId`. The actor needs Read on the declaring resource and the
+  specific contributor. The engine projects the source through its current
+  paths and verifies an actual occurrence in this exact partition. A readable
+  line for another invoice cannot unlock this invoice.
+- `publication: { tenantResource: true, aggregates: ['balance'] }` is restricted
+  to `partitionFields: []`. Query with `partition: []`. The declaring resource's
+  Read grant is sufficient within the current tenant. This can reveal totals
+  across owners, so publish only values safe for every such reader.
+
+Independent owner streams start in waves of up to `batchSize` within one
+snapshot. Their hydrated heads are merged in exact order. The cursor witness
+described below still reconstructs from sources.
 
 ## Continuations, generations and developer tools (R5)
 
@@ -887,7 +956,7 @@ signatures with tuple order bounds. Explicit Credential Use is required; Admin
 does not grant Use. Retained revisions keep their original owners and encryption keys.
 
 `createCredentialCustody({catalog,keyring,getAuthority,clock,grantMs})` supplies
-privileged `storeRevision(tx,context,{id,owner?,provider,secret})`,
+privileged `storeRevision(tx,context,{id,owner?,provider,secret,rate?})`,
 `revoke(tx,context,{id,revision?})` and request-bound grants. Revision secrets and
 accepted requests persist as authenticated ciphertext. Request identity uses keyed
 HMAC bound to tenant, effect and credential revision, protecting low-entropy proof
@@ -896,7 +965,18 @@ checks include both current and retained-revision owner scope.
 
 `acceptEffectInTransaction(tx,catalog,context,intent,{custody,providers,clock})`
 accepts `{id,owner?,provider,protocolVersion:'1',operation,credentialId,
-credentialRevision,request,rate:{limit,windowMs}}`. Email requests are
+credentialRevision,request,dueAt?,priority?,rate?:{limit,windowMs,ownerLimit?}}`.
+`dueAt` is a canonical nonnegative millisecond string before the grant expires.
+The default is now. Priority is a digit string from `'0'` (first) to `'9'`
+(last), default `'5'`, for ties within a queue. The owner must be the actor or
+a descendant at acceptance and start. A rate pinned at credential enrollment
+applies to that revision. Omit the intent rate or supply the identical policy.
+An unpinned revision requires a trusted host-supplied rate per intent. The
+optional positive `ownerLimit` cannot exceed `limit`. Every physical start
+participates in both `EFFECT_STARTS` and `EFFECT_OWNER_STARTS` for that exact
+credential revision. Both configured limits are checked before dispatch.
+
+Email requests are
 `{from,to:[email],subject,text}`; SMS requests are `{to:E164,text}`. Unsupported
 protocol/operation/schema/byte limits reject before acceptance. Compose this call
 with domain mutations and the original operation receipt in one `engine.transact`.
@@ -944,6 +1024,53 @@ JavaScript secret strings are not memory-erasure evidence.
 `identity.inspectActorInTransaction(tx,actor)` are privileged host composition
 helpers. The latter requires an active enrolled User and authenticates stored
 credential integrity, returning `{tenant,actor,credentialRevision}` without a secret.
+
+### Scheduling from durable roots
+
+`EFFECT_QUEUE` partitions by operation and state within the engine tenant,
+orders by due time and priority, and maintains count and minimum due time.
+Only pending, leased, started, unknown and succeeded roots need worker attention.
+`worker.drain({ partition: ['email.send','pending'], maxJobs: 10 })` reads a
+bounded due page from that partition. Omitting the partition compares the heads
+of all eligible queues. Eligibility is checked again in the worker transaction.
+
+```js
+const scheduler = createRootScheduler({
+  subscriptions: [...effectSubscriptions(engineA, workerA), ...effectSubscriptions(engineB, workerB)],
+  concurrency: 4,
+});
+await scheduler.reconcile();
+await scheduler.summary();              // all registered tenants and operations
+await scheduler.summary('email.send');
+await scheduler.peek({ limit: 5 });
+await scheduler.dispatch({ maxJobs: 20 });
+scheduler.start({ reconcileMs: 60000, maxJobs: 20 });
+// At shutdown, before closing the engines
+await scheduler.stop();
+```
+
+These are trusted host functions. Register each tenant, index and partition once.
+A custom subscription supplies `{engine,index,partition,resource,run,priority?,due?}`.
+The index needs a minimum integer aggregate named by `due` (default `nextDue`).
+Use distinct nonempty resource names. A smaller integer subscription priority
+breaks ties in wake times. Equal groups take turns. `run({maxJobs})` must limit
+its work, recheck the source transactionally, and return `{outcomes}`. Handlers
+share the total job budget across at most `concurrency` ready roots. A synchronous
+optional `capacity({groups,count,nextDue,wake,now,resource,maxJobs})` may return
+a smaller integer budget down to zero. Empty or failed work backs off for
+`retryMs` (default 1000). `onError` receives a code. The host bounds callback I/O.
+
+`engine.subscribeIndex(signature, listener)` returns an unsubscribe function.
+A successful local transaction signals each affected partition once. Signals
+carry the tuple only. A rollback sends none. A lost acknowledgment, another
+writer or a restart can leave the cache stale. `flush()` rereads dirty roots,
+`reconcile()` covers all registered roots and removes empty ones. Both return
+`{roots,failed}`. A read failure temporarily removes affected entries until a
+successful refresh. `start()` performs an initial reconciliation, handles
+signals and schedules the nearest wake or periodic repair. `summary()` and
+`peek()` inspect the in-memory snapshot. Count includes future tasks and
+in-flight leases. `nextDue` comes from storage and `wake` includes local backoff.
+No global runtime summary grants permission, reserves a task or admits a quota.
 
 ## Delivered email and phone proofs (D2b)
 
@@ -1084,6 +1211,55 @@ are not wire fields. `listen({host,port})` defaults loopback/ephemeral and `clos
 stops admission and drains admitted requests. TLS/proxy and browser integration are
 operator deployment choices. Logical byte limits do not prove a heap/capacity bound.
 
+### Authenticated webhook inbox
+
+Use `Webhook: webhookModel({targets:['Payment'],payload:payloadSchema})` in
+the catalog. The model is private. Configure `openSelfHosted({webhooks,...})`
+or pass `inbox = createWebhookInbox({engine, providers:webhooks})` to
+`createService`. Each domain handler is trusted and synchronous.
+
+```js
+const webhooks = {
+  gateway: {
+    key: signingKeyBuffer,
+    targetModel: 'Payment',
+    sequenceField: 'revision',
+    parse: input => ({ eventId:input.id, sequence:input.sequence,
+      targetId:input.context.payment, payload:input.payload }),
+    matches: (row,event) => row.data.account === event.payload.account
+      && row.data.amount === event.payload.amount,
+    apply: (row,event) => ({ ...row.data, status:event.payload.status }),
+  },
+};
+```
+
+The example assumes a signed event with a per-target increasing sequence and
+a host-chosen target ID. Validate all provider-specific identifiers, amounts,
+currency and legal transitions in your own functions. Reserve the revision
+field for this stream. Use a different signing key for every provider and
+tenant, at least 32 bytes. The built-in protocol accepts JSON at
+`POST /v1/webhooks/<provider>` with hex HMAC-SHA256 over the raw body in
+`x-webhook-signature`. No browser origin, domain or bearer token authenticates a
+provider. The configured route selects the verification key. This is an
+explicit protocol, without automatic compatibility with third-party formats.
+
+Event IDs and target IDs are nonempty strings. Sequence is a canonical
+nonnegative integer string. The provider and signed event ID deduplicate the
+parsed event within a tenant. Changed content for the same identity returns
+409. Successful acknowledgment follows durable commit. Processing rechecks
+the target and applies only a newer sequence. The new target data, revision
+and event status commit together. Stale events receive a terminal marker.
+Invalid transitions are isolated. Transient storage failures leave work for
+retry. Keep handlers free of external side effects. The persistent event and
+its typed reference are retained, so target deletion requires retiring references.
+Event payloads are stored as supplied. Store only required fields.
+
+`inbox.subscriptions()` plugs into the same scheduler. With automatic scheduling
+disabled use `runtime.drainWebhooks(provider,{maxJobs})` or
+`inbox.drain(provider,{maxJobs})`. The inbox requires durable storage.
+The service rejects generic writable target models. See the
+[HTTP and restart tests](../test/webhooks.test.mjs).
+
 ## Linux runtime, recovery and release (D5)
 
 The [deployment guide](deployment.md) owns operator recipes. `readDeployment(path)`
@@ -1122,9 +1298,11 @@ cannot take over the namespace. Bootstrap and current complete source/file check
 must pass before ingress. Credentials and provider secrets never persist as plaintext.
 
 `runtime.start({host?,port?,workerIntervalMs?,maxJobs?})` owns one listener and a
-bounded worker schedule. Defaults are loopback, ephemeral port,250ms interval and
-one job per tick; zero interval disables automatic worker admission. The periodic
-poll has its own busy flag and can progress alongside unrelated requests/uploads.
+bounded worker schedule. Defaults are loopback, ephemeral port, a 60-second
+repair interval and one job per dispatch. Local commits wake the dispatcher
+immediately. Zero interval disables automatic worker admission. Explicit legacy
+queue catalogs use the previous 250 ms polling default. Workers can progress
+alongside unrelated requests and uploads.
 HTTP health
 uses runtime readiness:200 for ready/ok,503 for unavailable/stopped/uninitialized.
 It contains no target, secret or diagnostic fields. `runtime.health()` is also an

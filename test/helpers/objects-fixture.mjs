@@ -16,7 +16,7 @@ export const definition = { name: 'objects-witness', version: '1', models: {
 } };
 export function graph() {
   const n = (id, kind, parents, resources = {}, admin = false) => ({ id, kind, parents, active: true, grants: { admin, resources } });
-  return { tenant: 't', principals: [n('t', 'tenant', []), n('admin', 'user', ['t'], {}, true), n('visible', 'group', ['admin'], { Object: ['read', 'create', 'update', 'delete'] }), n('hidden', 'group', ['admin'], { Object: ['read', 'create', 'update', 'delete'] }), n('reader', 'user', ['visible']), n('other', 'user', ['hidden'])] };
+  return { tenant: 't', principals: [n('t', 'tenant', []), n('admin', 'user', ['t'], {}, true), n('visible', 'group', ['reader']), n('editors', 'group', ['admin'], { Object: ['read', 'create', 'update', 'delete'] }), n('hidden', 'group', ['other']), n('other-editors', 'group', ['admin'], { Object: ['read', 'create', 'update', 'delete'] }), n('reader', 'user', ['editors']), n('other', 'user', ['other-editors'])] };
 }
 export const password = 'a sufficiently long password';
 export const digest = bytes => createHash('sha256').update(bytes).digest('hex');

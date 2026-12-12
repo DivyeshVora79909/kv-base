@@ -11,6 +11,32 @@ single-order-field and dedicated-access-view plan. Accept a gate only after its
 witnesses run against the implementation. The [API guide](api.md) records executable
 contracts and the [handoff](../CONTEXT.md) records the last accepted revision.
 
+## Grouped indexes and runtime scheduling
+
+**Accepted 2026-12-12.** The [verified worktree](evidence/2026-12-12-grouped-indexes.json)
+based on `7159372` passed 632 tests with zero failures, cancellations or skips on
+Node 24.22.1, local FoundationDB 7.3.81 and the extracted locked release.
+Twenty-six added tests cover the following changes.
+
+- Multiple orderings expand into existing structural signatures. A complete
+  scalar dimension can supply reverse discovery, path maintenance and
+  deletion protection. A bulk load into an empty tree builds it bottom-up.
+- Immediate parent groups remain readable with the right grants. Writes
+  require self or descendant ownership. Independent owner heads can start
+  concurrently. Authorized reads omit write-only data. Member and tenant
+  publications require explicit declarations.
+- Durable operation queues feed global and per-resource in-memory AVL views.
+  Commit notifications, missed signals, stale and expired leases, reconciliation
+  races, fairness, quota admission and failing tenants have independent tests.
+- A signed HTTP event commits before acknowledgment. Duplicate, conflicting,
+  stale and invalid events, restart and automatic dispatch through a running
+  FoundationDB service are exercised with synthetic providers.
+
+The [upgrade guide](deployment.md#upgrade-from-the-original-state-only-queue)
+covers existing deployments. Live delivery, alternate signature formats,
+replication, power loss, large-scale measurements and cross-catalog migration
+remain outside these results.
+
 ## Baseline
 
 | Historical gate | Verified capability to carry forward |

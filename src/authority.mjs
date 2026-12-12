@@ -151,5 +151,6 @@ export function permits(scope, record, action) {
     || record.tenant !== scope.tenant || !own(data.catalog.models, record.model)) return false;
   if (!data.catalog.models[record.model].access) return false;
   if (!(scope.grants.admin && action !== 'use') && !(own(scope.grants.resources, record.model) && scope.grants.resources[record.model].includes(action))) return false;
-  return action === 'delete' ? record.owner === scope.actor || data.descendants.has(record.owner) : data.accessible.has(record.owner);
+  if (action === 'read' || action === 'use') return data.accessible.has(record.owner);
+  return record.owner === scope.actor || data.descendants.has(record.owner);
 }
