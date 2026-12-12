@@ -2,6 +2,8 @@ import { canonical, decodeDomain, fail } from './values.mjs';
 import { normalizeScope } from './index-declaration.mjs';
 
 export const catalogKey = tenant => `catalog/${canonical(tenant)}`;
+export const activeGenerationKey = (catalog, tenant) => `engine/v1/${canonical(tenant)}/${catalog.identity}/active`;
+export const initialGeneration = catalog => ({catalog: catalog.identity, generation: 0, retired: []});
 export const sourcePrefix = tenant => `source/${canonical(tenant)}/`;
 export const sourceKey = (tenant, id) => `${sourcePrefix(tenant)}${canonical(id)}`;
 const space = (kind, catalog, tenant) => `${kind}/${canonical(tenant)}/${catalog.identity}/`;

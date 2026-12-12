@@ -27,24 +27,21 @@ const envelope=schema({version:string,keyId:string,nonce:string,ciphertext:strin
 const emailRequest=schema({from:string,to:{type:'array',items:string,minItems:1},subject:string,text:{type:'string'}});
 const smsRequest=schema({to:{type:'string',pattern:'^\\+[1-9][0-9]{7,14}$'},text:{type:'string',minLength:1}});
 const grantBody=schema({tenant:string,actor:string,effectId:string,credentialId:string,revision:integer,provider:string,requestDigest:string,expiresAt:integer});
-const legacyQueue=['Effect',['state'],['dueAt']];
+grantBody.properties.incarnation=string;
 const activeStates=['pending','leased','started','unknown','succeeded'];
 const operations=['email.send','sms.send'];
 export const EFFECT_QUEUE=freezeDeep(['Effect',['operation','state'],['dueAt','priority']]);
 export const EFFECT_OWNER_STARTS=freezeDeep(['CredentialRevision',['credentialId','revision','owner'],['startedAt']]);
-const splitQueue=catalog=>Object.hasOwn(catalog.indexes,indexId(EFFECT_QUEUE));
-const queuePartitions=catalog=>splitQueue(catalog)
-  ? operations.flatMap(op=>activeStates.map(state=>[op,state])) : activeStates.map(state=>[state]);
+const queuePartitions=freezeDeep(operations.flatMap(op=>activeStates.map(state=>[op,state])));
 
 /** One registration per durable root. Use the same dispatcher for custom models. */
 export function effectSubscriptions(engine, worker) {
-  if (!splitQueue(engine.catalog)) fail('INVALID_EFFECT','Root scheduling requires the partitioned effect catalog');
-  return queuePartitions(engine.catalog).map(partition=>({
+  return queuePartitions.map(partition=>({
     engine, index:EFFECT_QUEUE, partition, resource:partition[0],
     run:({maxJobs})=>worker.drain({partition,maxJobs}),
   }));
 }
-export const EFFECT_STARTS=['CredentialRevision',['credentialId','revision'],['startedAt']];
+export const EFFECT_STARTS=freezeDeep(['CredentialRevision',['credentialId','revision'],['startedAt']]);
 export const effectRevisionId=(id,revision)=>`@system/credential/${fingerprint([id,String(revision)])}`;
 const attemptId=(id,epoch)=>`@system/attempt/${fingerprint([id,epoch])}`;
 const factId=(attempt,result)=>`@system/fact/${fingerprint([attempt,result])}`;
@@ -55,39 +52,67 @@ function ordinary(value,allowed,required=allowed){
 }
 
 /** Ordinary model declarations, merged into the application's one prepared catalog. */
-export function effectModels({legacyQueue:legacy=false}={}){const models={
-  Credential:{access:{orders:{}},schema:schema({provider:string,activeRevision:integer,status:{enum:['active','revoked']}})},
-  CredentialRevision:{schema:schema({credentialId:string,revision:integer,provider:string,status:{enum:['active','revoked']},envelope}),references:[reference('credential','credentialId','Credential')],indexes:[{version:'1',partitionFields:['credentialId','revision'],orderFields:['startedAt'],roles:{credentialId:'id',revision:'integer',startedAt:'integer'},inputs:{one:'integer'},aggregates:{starts:{monoid:'sum',input:'one'}}}]},
-  Effect:{schema:schema({provider:string,protocolVersion:string,operation:{enum:[...operations]},credentialId:string,credentialRevision:integer,revisionId:string,request:{oneOf:[emailRequest,smsRequest]},requestDigest:string,providerOperationId:string,grant:schema({body:grantBody,proof:string}),state:{enum:['pending','leased','started','unknown','succeeded','rejected','applied','isolated','cancelled']},cancelRequested:{type:'boolean'},incarnation:string,dispatchIncarnation:string,dispatchFence:integer,leaseIncarnation:string,dueAt:integer,epoch:integer,rate:schema({limit:{type:'integer',minimum:1},windowMs:{type:'integer',minimum:1}}),leaseOwner:string,leaseUntil:integer,attemptId:string,lastFactId:string,reason:string},['provider','protocolVersion','operation','credentialId','credentialRevision','revisionId','request','requestDigest','providerOperationId','grant','state','dueAt','epoch','rate']),references:[reference('credential','credentialId','Credential'),reference('revision','revisionId','CredentialRevision'),reference('attempt','attemptId','EffectAttempt'),reference('fact','lastFactId','EffectFact')],indexes:[{version:'1',partitionFields:['state'],orderFields:['dueAt'],roles:{state:'string',dueAt:'integer'},inputs:{one:'integer'},aggregates:{count:{monoid:'sum',input:'one'}}}],memberships:[{slot:'queue',index:legacyQueue,partition:[{field:'state'}],order:[{field:'dueAt'}],inputs:{one:{constant:'1'}},onMissing:'reject'}]},
-  EffectAttempt:{schema:schema({effectId:string,credentialId:string,revision:integer,revisionId:string,providerOperationId:string,requestDigest:string,epoch:integer,worker:string,incarnation:string,startedAt:integer,state:{enum:['started','unknown','known']}},['effectId','credentialId','revision','revisionId','providerOperationId','requestDigest','epoch','worker','startedAt','state']),references:[reference('effect','effectId','Effect'),reference('revision','revisionId','CredentialRevision')],memberships:[{slot:'charged-start',index:EFFECT_STARTS,partition:[{field:'credentialId'},{field:'revision'}],order:[{field:'startedAt'}],inputs:{one:{constant:'1'}},onMissing:'reject'}]},
-  EffectFact:{schema:schema({effectId:string,attemptId:string,providerOperationId:string,observedAt:integer,observerEpoch:integer,observerIncarnation:string,result:schema({status:{enum:['accepted','rejected','unknown','absent']},providerId:string,reason:string,fence:integer,incarnation:string,reserved:{type:'boolean'}},['status'])},['effectId','attemptId','providerOperationId','observedAt','observerEpoch','result']),references:[reference('effect','effectId','Effect'),reference('attempt','attemptId','EffectAttempt')]},
-};
-  if (!legacy) {
-    const { Effect, CredentialRevision, EffectAttempt } = models;
-    Effect.schema.properties.priority={type:'string',pattern:'^[0-9]$'};
-    Effect.schema.required.push('priority');
-    Effect.schema.properties.rate.properties.ownerLimit={type:'integer',minimum:1};
-    CredentialRevision.schema.properties.rate=Effect.schema.properties.rate;
-    Effect.indexes=[{
-      version:'2', partitionFields:EFFECT_QUEUE[1], orderFields:EFFECT_QUEUE[2],
-      roles:{operation:'string',state:'string',dueAt:'integer',priority:'integer'},
-      inputs:{one:'integer',due:'integer'},
-      aggregates:{count:{monoid:'sum',input:'one'},nextDue:{monoid:'min',input:'due'}},
-    }];
-    Effect.memberships=[{
-      slot:'queue',index:EFFECT_QUEUE,partition:[{field:'operation'},{field:'state'}],
-      order:[{field:'dueAt'},{field:'priority'}],inputs:{one:{constant:'1'},due:{field:'dueAt'}},onMissing:'reject',
-    }];
-    const starts=CredentialRevision.indexes[0], charged=EffectAttempt.memberships[0];
-    CredentialRevision.indexes.push({...starts,partitionFields:EFFECT_OWNER_STARTS[1],roles:{...starts.roles,owner:'id'}});
-    EffectAttempt.memberships.push({...charged,slot:'owner-start',index:EFFECT_OWNER_STARTS,partition:[...charged.partition,{header:'owner'}]});
-  }
-  grantBody.properties.incarnation=string;
-  models.Effect.schema.properties.requestEnvelope=envelope;
-  models.Effect.schema.required=models.Effect.schema.required.filter(name=>name!=='request');
-  models.Effect.schema.oneOf=[{properties:{request:{}},required:['request'],not:{properties:{requestEnvelope:{}},required:['requestEnvelope']}},{properties:{requestEnvelope:{}},required:['requestEnvelope'],not:{properties:{request:{}},required:['request']}}];
-  models.Effect.schema.allOf=[{if:{properties:{operation:{const:'sms.send'}},required:['operation']},then:{properties:{request:smsRequest}},else:{properties:{request:emailRequest}}}];
-  return models;
+export function effectModels(){
+  if (arguments.length) fail('INVALID_EFFECT','effectModels takes no options');
+  const rate=schema({limit:{type:'integer',minimum:1},windowMs:{type:'integer',minimum:1},
+    ownerLimit:{type:'integer',minimum:1}},['limit','windowMs']);
+  const starts={
+    version:'1',partitionFields:EFFECT_STARTS[1],orderFields:EFFECT_STARTS[2],
+    roles:{credentialId:'id',revision:'integer',startedAt:'integer'},inputs:{one:'integer'},
+    aggregates:{starts:{monoid:'sum',input:'one'}},
+  };
+  const charged={
+    slot:'charged-start',index:EFFECT_STARTS,partition:[{field:'credentialId'},{field:'revision'}],
+    order:[{field:'startedAt'}],inputs:{one:{constant:'1'}},onMissing:'reject',
+  };
+  const effect=schema({
+    provider:string,protocolVersion:string,operation:{enum:[...operations]},credentialId:string,
+    credentialRevision:integer,revisionId:string,request:{oneOf:[emailRequest,smsRequest]},requestEnvelope:envelope,
+    requestDigest:string,providerOperationId:string,grant:schema({body:grantBody,proof:string}),
+    state:{enum:[...activeStates,'rejected','applied','isolated','cancelled']},cancelRequested:{type:'boolean'},
+    incarnation:string,dispatchIncarnation:string,dispatchFence:integer,leaseIncarnation:string,dueAt:integer,
+    epoch:integer,rate,priority:{type:'string',pattern:'^[0-9]$'},leaseOwner:string,leaseUntil:integer,
+    attemptId:string,lastFactId:string,reason:string,
+  },['provider','protocolVersion','operation','credentialId','credentialRevision','revisionId','requestDigest',
+    'providerOperationId','grant','state','dueAt','epoch','rate','priority']);
+  // Validate plaintext before sealing. Persist exactly one encrypted request.
+  effect.oneOf=[{properties:{request:{}},required:['request']},{properties:{requestEnvelope:{}},required:['requestEnvelope']}];
+  effect.allOf=[{if:{properties:{operation:{const:'sms.send'}},required:['operation']},then:{properties:{request:smsRequest}},else:{properties:{request:emailRequest}}}];
+  return {
+    Credential:{access:true,schema:schema({provider:string,activeRevision:integer,status:{enum:['active','revoked']}})},
+    CredentialRevision:{
+      schema:schema({credentialId:string,revision:integer,provider:string,status:{enum:['active','revoked']},envelope,rate},
+        ['credentialId','revision','provider','status','envelope']),
+      references:[reference('credential','credentialId','Credential')],
+      indexes:[starts,{...starts,partitionFields:EFFECT_OWNER_STARTS[1],roles:{...starts.roles,owner:'id'}}],
+    },
+    Effect:{
+      schema:effect,
+      references:[reference('credential','credentialId','Credential'),reference('revision','revisionId','CredentialRevision'),
+        reference('attempt','attemptId','EffectAttempt'),reference('fact','lastFactId','EffectFact')],
+      indexes:[{
+        version:'2',partitionFields:EFFECT_QUEUE[1],orderFields:EFFECT_QUEUE[2],
+        roles:{operation:'string',state:'string',dueAt:'integer',priority:'integer'},inputs:{one:'integer',due:'integer'},
+        aggregates:{count:{monoid:'sum',input:'one'},nextDue:{monoid:'min',input:'due'}},
+      }],
+      memberships:[{
+        slot:'queue',index:EFFECT_QUEUE,partition:[{field:'operation'},{field:'state'}],
+        order:[{field:'dueAt'},{field:'priority'}],inputs:{one:{constant:'1'},due:{field:'dueAt'}},onMissing:'reject',
+      }],
+    },
+    EffectAttempt:{
+      schema:schema({effectId:string,credentialId:string,revision:integer,revisionId:string,providerOperationId:string,
+        requestDigest:string,epoch:integer,worker:string,incarnation:string,startedAt:integer,state:{enum:['started','unknown','known']}},
+        ['effectId','credentialId','revision','revisionId','providerOperationId','requestDigest','epoch','worker','startedAt','state']),
+      references:[reference('effect','effectId','Effect'),reference('revision','revisionId','CredentialRevision')],
+      memberships:[charged,{...charged,slot:'owner-start',index:EFFECT_OWNER_STARTS,partition:[...charged.partition,{header:'owner'}]}],
+    },
+    EffectFact:{schema:schema({effectId:string,attemptId:string,providerOperationId:string,observedAt:integer,
+      observerEpoch:integer,observerIncarnation:string,result:schema({status:{enum:['accepted','rejected','unknown','absent']},
+        providerId:string,reason:string,fence:integer,incarnation:string,reserved:{type:'boolean'}},['status'])},
+      ['effectId','attemptId','providerOperationId','observedAt','observerEpoch','result']),
+      references:[reference('effect','effectId','Effect'),reference('attempt','attemptId','EffectAttempt')]},
+  };
 }
 async function load(tx,catalog,tenant,id,model){
   const value=await tx.get(sourceKey(tenant,id));if(value===undefined)return;
@@ -132,7 +157,8 @@ export function createCredentialCustody({catalog,keyring,getAuthority,clock=Date
     const authority=await scope(tx,context),credential=await load(tx,catalog,context.tenant,effect.credentialId,'Credential'),version=await load(tx,catalog,context.tenant,effectRevisionId(effect.credentialId,effect.credentialRevision),'CredentialRevision');
     if(!credential||!version||credential.data.status!=='active'||version.data.status!=='active'||credential.data.provider!==effect.provider||!permits(authority,credential,'use')||!permits(authority,{...credential,owner:version.owner},'use'))forbidden();
     const body={tenant:context.tenant,actor:context.actor,effectId:effect.id,credentialId:effect.credentialId,revision:String(effect.credentialRevision),provider:effect.provider,requestDigest:effect.requestDigest,...(effect.incarnation===undefined?{}:{incarnation:effect.incarnation}),expiresAt:String(time(clock)+BigInt(grantMs))};
-    return {body,proof:keyring.digest(body,binding(context.tenant,'credential-use-grant',effect.id,effect.credentialRevision))};
+    const proof=keyring.digest(body,binding(context.tenant,'credential-use-grant',effect.id,effect.credentialRevision));
+    return {grant:{body,proof},rate:version.data.rate};
   }
   async function resolveForStart(tx,effect){
     const {body,proof}=effect.data.grant,expected={tenant:effect.tenant,actor:body.actor,effectId:effect.id,credentialId:effect.data.credentialId,revision:effect.data.credentialRevision,provider:effect.data.provider,requestDigest:effect.data.requestDigest,...(effect.data.incarnation===undefined?{}:{incarnation:effect.data.incarnation}),expiresAt:body.expiresAt};
@@ -166,16 +192,14 @@ export async function acceptEffectInTransaction(tx,catalog,context,input,{custod
   const provider=configured(providers,input);if(!provider)fail('UNSUPPORTED_EFFECT','Provider protocol or operation is unsupported');provider.validate(input.request);
   const existing=await load(tx,catalog,context.tenant,input.id,'Effect');if(existing)fail('DUPLICATE_EFFECT','Effect identity is already accepted');
   const incarnation=await custody.restoreFence();if(incarnation!==undefined)input.incarnation=incarnation;
-  const now=time(clock),requestDigest=custody.requestDigest(context,input),grant=await custody.grant(tx,context,{...input,requestDigest});
+  const now=time(clock),requestDigest=custody.requestDigest(context,input);
+  const {grant,rate}=await custody.grant(tx,context,{...input,requestDigest});
   const revisionId=effectRevisionId(input.credentialId,input.credentialRevision);
-  if (splitQueue(catalog)) {
-    const revision=await load(tx,catalog,context.tenant,revisionId,'CredentialRevision');
-    if (revision?.data.rate) {
-      if (input.rate!==undefined && !same(input.rate,revision.data.rate)) fail('INVALID_EFFECT','Rate differs from the pinned credential policy');
-      input.rate=revision.data.rate;
-    }
-    if (input.priority===undefined) input.priority='5';
+  if (rate) {
+    if (input.rate!==undefined && !same(input.rate,rate)) fail('INVALID_EFFECT','Rate differs from the pinned credential policy');
+    input.rate=rate;
   }
+  if (input.priority===undefined) input.priority='5';
   checkRate(input.rate);
   const dueAt=input.dueAt===undefined?now:decodeDomain('integer',input.dueAt);
   if(dueAt<0n||dueAt>=BigInt(grant.body.expiresAt))fail('INVALID_EFFECT','Scheduled time must precede credential grant expiry');
@@ -198,7 +222,7 @@ export function createEffectWorker({engine,custody,providers,workerId='worker',c
   const qualified=provider=>provider?.capabilities?.restoreFence&&typeof provider.reserveRestore==='function';
   const predecessors=async effect=>[...new Set([effect.data.incarnation,effect.data.dispatchIncarnation,...await custody.previousRestoreFence()].filter(value=>value!==undefined))];
   const matches=(data,candidate,now)=>!candidate||data.state===candidate.state
-    && (candidate.operation===undefined||data.operation===candidate.operation)
+    && data.operation===candidate.operation && BigInt(data.priority)===candidate.order[1]
     && BigInt(data.dueAt)===candidate.order[0] && candidate.order[0]<=now;
   async function claim(id,recovery=false,candidate){return transaction(async(tx,incarnation)=>{
     const effect=await get(tx,id);if(!effect)return {claimed:false};const now=time(clock),data=effect.data;if(data.incarnation!==undefined&&incarnation===undefined)fail('RESTORE_FENCED','Required external incarnation unavailable');const restoredLease=data.leaseIncarnation!==undefined&&data.leaseIncarnation!==incarnation;
@@ -302,19 +326,19 @@ export function createEffectWorker({engine,custody,providers,workerId='worker',c
   }
   async function drain({maxJobs=100,partition,limits={maxNodes:1000,maxBatches:1000,maxBytes:4*1024*1024,maxOutput:32,batchKeys:32}}={}){
     if(!Number.isSafeInteger(maxJobs)||maxJobs<0||!positive(limits?.maxOutput))fail('INVALID_EFFECT','Invalid worker budget');
-    const split=splitQueue(catalog), index=split?EFFECT_QUEUE:legacyQueue, outcomes=[];
-    const queues=queuePartitions(catalog).filter(p=>partition===undefined||same(p,partition));
+    const outcomes=[];
+    const queues=queuePartitions.filter(p=>partition===undefined||same(p,partition));
     if(!queues.length)fail('INVALID_EFFECT','Unknown worker partition');
     while(outcomes.length<maxJobs){
       const now=time(clock), end=queues.length===1?Math.min(limits.maxOutput,maxJobs-outcomes.length):1;
       const candidates=await engine.read(async tx=>{
         const pages=await Promise.all(queues.map(async partition=>{
-          const range={upper:{value:split?[now,9n]:[now]}};
-          const page=await treeReadWindow(tx,catalog,{tenant,index,partition},{ranks:{start:0,end},range,limits});
-          return page.occurrences.map(row=>({...row,state:partition.at(-1),operation:split?partition[0]:undefined}));
+          const range={upper:{value:[now,9n]}};
+          const page=await treeReadWindow(tx,catalog,{tenant,index:EFFECT_QUEUE,partition},{ranks:{start:0,end},range,limits});
+          return page.occurrences.map(row=>({...row,state:partition[1],operation:partition[0]}));
         }));
         if(pages.length===1)return pages[0];
-        const domain=catalog.indexes[indexId(index)].contract.order;
+        const domain=catalog.indexes[indexId(EFFECT_QUEUE)].contract.order;
         return pages.flat().sort((a,b)=>compareDomain(domain,a.order,b.order)||compareDomain('id',a.sourceId,b.sourceId)).slice(0,1);
       });
       if(!candidates.length)break;

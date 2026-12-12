@@ -7,8 +7,8 @@ import { createEngine, createMemoryStore, prepareCatalog, createRootScheduler, e
 import { sourceKey } from '../src/keys.mjs';
 import { intent, externalKey } from './effects-fixture.mjs';
 
-async function fixture(tenant, now, legacyQueue=false) {
-  const catalog=prepareCatalog({name:'scheduled',version:'1',models:effectModels({legacyQueue})});
+async function fixture(tenant, now) {
+  const catalog=prepareCatalog({name:'scheduled',version:'1',models:effectModels()});
   const store=createMemoryStore(), engine=createEngine({store,catalog,tenant}), context={tenant,actor:'root'};
   const principal=(id,kind,parents,admin=false)=>({id,kind,parents,active:true,grants:{admin,resources:{Credential:['use']}}});
   const policy=prepareAuthority(catalog,{tenant,principals:[principal(tenant,'tenant',[]),principal('root','user',[tenant],true),
@@ -155,15 +155,22 @@ test('automatic scheduler wakes at commit between long reconciliation intervals 
   await assert.rejects(s.reconcile(),{code:'SERVICE_CLOSED'});
 });
 
-test('legacy effect declarations remain usable with explicit manual draining',async()=>{
-  const now={time:100}, f=await fixture('t',now,true);
-  // Prepared using the original effectModels() at 7159372.
-  assert.equal(f.catalog.identity,'955b6e043325f78cd10c9ef62a31349545cc2a5c4050c9de52d88a66d23fb4b3');
-  await f.accept('legacy');
-  await f.worker.drain();
-  assert.deepEqual(f.sent,['legacy']);
-  assert.throws(()=>schedulerFor(f),{code:'INVALID_EFFECT'});
-  await f.engine.check();
+test('one queue definition serves both scheduled and direct draining',async()=>{
+  const f=await fixture('t',{time:100});
+  assert.throws(()=>effectModels({otherLayout:true}),{code:'INVALID_EFFECT'});
+  assert.equal(f.catalog.models.Effect.memberships.length,1);
+  assert.equal(effectSubscriptions(f.engine,f.worker).length,10);
+  await f.accept('direct');
+  const scheduler=schedulerFor(f);
+  try {
+    await scheduler.reconcile();
+    assert.equal((await scheduler.summary()).count,1n);
+    await f.worker.drain();
+    assert.deepEqual(f.sent,['direct']);
+    await scheduler.flush();
+    assert.deepEqual(await scheduler.summary(),empty);
+    await f.engine.check();
+  } finally { await scheduler.stop(); }
 });
 
 test('a credential can set the shared and per-owner policy, jobs cannot override it or select unrelated owners',async()=>{
@@ -212,4 +219,97 @@ test('equal due roots rotate with one job per dispatch and a failed tenant snaps
   offline=false;
   assert.equal((await s.reconcile()).failed,0);
   assert.equal((await s.summary()).count,2n);
+});
+
+test('a blocked provider leaves capacity for a later tenant and stop drains admitted work',async t=>{
+  const now={time:10}, a=await fixture('a',now), b=await fixture('b',now);
+  await a.accept('slow');
+  const gate=Promise.withResolvers(), entered=Promise.withResolvers(), delivered=Promise.withResolvers();
+  let calls=0;
+  const slow={drain:async options=>{
+    calls++; entered.resolve(options.maxJobs);
+    await gate.promise;
+    return a.worker.drain(options);
+  }};
+  const fast={drain:async options=>{
+    const result=await b.worker.drain(options);
+    delivered.resolve(options.maxJobs);
+    return result;
+  }};
+  const scheduler=createRootScheduler({clock:a.clock,concurrency:2,subscriptions:[
+    ...effectSubscriptions(a.engine,slow),...effectSubscriptions(b.engine,fast),
+  ]});
+  t.after(async()=>{gate.resolve();await scheduler.stop();});
+  const within=async promise=>{
+    const controller=new AbortController();
+    try {
+      return await Promise.race([promise,sleep(5000,null,{signal:controller.signal}).then(()=>assert.fail('worker blocked'))]);
+    } finally { controller.abort(); }
+  };
+  scheduler.start({reconcileMs:60000,maxJobs:2});
+  assert.equal(await within(entered.promise),1);
+  await b.accept('fast');
+  assert.equal(await within(delivered.promise),1);
+  assert.deepEqual(b.sent,['fast']);
+  assert.deepEqual(a.sent,[]);
+  await within(scheduler.reconcile());
+  assert.deepEqual(await within(scheduler.dispatch({maxJobs:2})),[]);
+  let stopped=false;
+  const closing=scheduler.stop().then(()=>{stopped=true;});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(stopped,false);
+  gate.resolve();
+  await within(closing);
+  assert.equal(calls,1);
+  assert.deepEqual(a.sent,['slow']);
+});
+
+test('startup builds global and resource orders from one snapshot per tenant with isolated repair',async t=>{
+  const clock=()=>400, catalog=prepareCatalog({name:'cold',version:'1',models:{
+    Task:{schema:{type:'object',properties:{resource:{type:'string'},due:{type:'string'}},
+      required:['resource','due'],additionalProperties:false},
+      indexes:[{version:'1',partitionFields:['resource'],orderFields:['due'],
+        roles:{resource:'string',due:'integer'},inputs:{time:'integer'},aggregates:{nextDue:{monoid:'min',input:'time'}}}],
+      memberships:[{slot:'entry',index:['Task',['resource'],['due']],partition:[{field:'resource'}],
+        order:[{field:'due'}],inputs:{time:{field:'due'}},onMissing:'reject'}]},
+  }});
+  const index=['Task',['resource'],['due']], subscriptions=[], expected=[];
+  let offline=true, snapshots=0;
+  for(let i=0;i<16;i++){
+    const tenant='tenant-'+i, engine=createEngine({tenant,catalog,store:createMemoryStore()});
+    const tracked={...engine,read:fn=>{
+      snapshots++;
+      if(i===5&&offline) throw Error('unavailable');
+      return engine.read(fn);
+    }};
+    const commands=[];
+    for(const [j,resource] of ['mail','sms','billing'].entries()){
+      const due=String((i*17+j*31)%101);
+      const record={id:resource,tenant,owner:'user',createdAt:'0',model:'Task',data:{resource,due}};
+      commands.push({type:'put',record});
+      expected.push({tenant,resource,due:BigInt(due)});
+      subscriptions.push({engine:tracked,index,partition:[resource],resource,run:async()=>{
+        await engine.mutate([{type:'delete',id:resource}]);
+        return {outcomes:[resource]};
+      }});
+    }
+    await engine.mutate(commands);
+  }
+  const s=createRootScheduler({subscriptions,clock});t.after(s.stop);
+  assert.deepEqual(await s.flush(),{roots:48,failed:3});
+  assert.equal(snapshots,16);
+  assert.equal((await s.summary()).groups,45);
+  offline=false;
+  assert.deepEqual(await s.reconcile(),{roots:48,failed:0});
+  assert.equal(snapshots,32);
+  const check=async resource=>{
+    const rows=expected.filter(row=>!resource||row.resource===resource);
+    const ordered=rows.map(r=>r.due).sort((a,b)=>Number(a-b));
+    assert.deepEqual((await s.peek({resource,limit:64})).map(r=>r.nextDue),ordered);
+    assert.deepEqual(await s.summary(resource),{groups:rows.length,count:BigInt(rows.length),nextDue:ordered[0],wake:ordered[0]});
+  };
+  for(const resource of ['','mail','sms','billing'])await check(resource);
+  const [first]=await s.dispatch({maxJobs:1});
+  expected.splice(expected.findIndex(row=>row.tenant===first.tenant&&row.resource===first.resource),1);
+  await check('');await check(first.resource);
 });

@@ -8,16 +8,22 @@ function enter(seen, token) {
   seen.add(token);
 }
 
-function context(tx, catalog, scope) {
+function context(tx, catalog, scope, editing = false) {
   scope = normalizeScope(catalog, scope);
   const view = catalog.views[scope.view];
   if (!view) fail('INVALID_VIEW', 'Unknown view');
   const contract = view.contract;
-  const get = async token => {
+  // One edit owns the nodes on its search path. Rotations and summary updates
+  // can reuse them, including freshly saved children. Never share across edits.
+  const nodes = editing ? new Map() : undefined;
+  const get = async (token, optional = false) => {
     if (token === null) return undefined;
     if (typeof token !== 'string') fail('CORRUPT_STATE', 'Invalid tree link');
+    if (nodes?.has(token)) return nodes.get(token);
     const node = await tx.get(nodeKey(catalog, scope, token));
+    if (optional && node === undefined) return;
     if (!node || occurrenceToken(node) !== token || !Number.isSafeInteger(node.height) || node.height < 1 || !Number.isSafeInteger(node.size) || node.size < 1 || ![node.left,node.right].every(link => link === null || typeof link === 'string')) fail('CORRUPT_STATE', 'Missing or mismatched tree node');
+    nodes?.set(token, node);
     return node;
   };
   const identity = () => Object.assign(Object.create(null), Object.fromEntries(Object.entries(contract.aggregates).map(([k,a]) => [k,a.implementation.identity()])));
@@ -29,7 +35,9 @@ function context(tx, catalog, scope) {
     n.size = 1 + (l?.size ?? 0) + (r?.size ?? 0);
     if (!Number.isSafeInteger(n.size)) fail('COUNT_OVERFLOW', 'Tree size exceeds safe integer');
     n.aggregates = combine(combine(l?.aggregates ?? identity(),n.contributions),r?.aggregates ?? identity());
-    await tx.set(nodeKey(catalog,scope,occurrenceToken(n)),n);
+    const token = occurrenceToken(n);
+    await tx.set(nodeKey(catalog,scope,token),n);
+    nodes?.set(token,n);
     return n;
   };
   const rotate = async (n, direction) => {
@@ -41,7 +49,6 @@ function context(tx, catalog, scope) {
     return child;
   };
   const balance = async n => {
-    await save(n);
     const [l,r] = await Promise.all([get(n.left),get(n.right)]);
     if ((l?.height ?? 0) - (r?.height ?? 0) > 1) {
       const [ll,lr] = await Promise.all([get(l.left),get(l.right)]);
@@ -53,7 +60,7 @@ function context(tx, catalog, scope) {
       if ((rl?.height ?? 0) > (rr?.height ?? 0)) n.right = occurrenceToken(await rotate(r,'right'));
       return rotate(n,'left');
     }
-    return n;
+    return save(n,[l,r]);
   };
   return {get,identity,combine,compare,save,balance,contract};
 }
@@ -69,9 +76,8 @@ async function setHead(tx,catalog,scope,before,after) {
   else await tx.set(rootKey(catalog,scope),{head:after});
 }
 export async function treePut(tx,catalog,o) {
-  const c = context(tx,catalog,o), token = occurrenceToken(o);
-  const existing = await tx.get(nodeKey(catalog,o,token));
-  if (existing !== undefined) await c.get(token);
+  const c = context(tx,catalog,o,true), token = occurrenceToken(o);
+  const existing = await c.get(token,true);
   if (existing && c.compare(existing,o) !== 0) fail('MEMBERSHIP_MOVE_REQUIRED','Delete membership before changing order');
   decodeDomain(c.contract.order,o.order); decodeDomain('id',o.sourceId); decodeDomain('string',o.slot);
   const header = await tx.get(rootKey(catalog,o));
@@ -116,7 +122,7 @@ export async function insertPartition(tx,catalog,rows) {
   await setHead(tx,catalog,scope,null,occurrenceToken(root));
 }
 export async function treeDelete(tx,catalog,o) {
-  const c=context(tx,catalog,o), header=await tx.get(rootKey(catalog,o));
+  const c=context(tx,catalog,o,true), header=await tx.get(rootKey(catalog,o));
   if (header !== undefined && (!header || typeof header.head !== 'string')) fail('CORRUPT_STATE', 'Invalid root header');
   let found=false;
   const seen=new Set();

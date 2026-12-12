@@ -12,12 +12,12 @@ import { causalDefinition, causalCalculations, causalDiamond, causalOutput, caus
 const schema = { type: 'object', additionalProperties: false,
   properties: { label: { type: 'string' }, target: { type: 'string' }, links: { type: 'array', items: { type: 'string' } } }, required: ['label'] };
 const definition = { name: 'authorized-mutation', version: '1', contracts: {}, views: {}, models: {
-  item: { schema, access: { orders: {} }, references: [
+  item: { schema, access: true, references: [
     { slot: 'target', field: 'target', many: false, targets: ['target', 'secret'], onDelete: 'reject' },
     { slot: 'links', field: 'links', many: true, targets: ['target', 'secret'], onDelete: 'reject' },
   ], uniqueness: [{ slot: 'label', fields: [{ field: 'label' }] }] },
-  target: { schema, access: { orders: {} } }, secret: { schema },
-  policy: { schema: { type: 'object', additionalProperties: false, properties: { revoked: { type: 'boolean' } }, required: ['revoked'] }, access: { orders: {} } },
+  target: { schema, access: true }, secret: { schema },
+  policy: { schema: { type: 'object', additionalProperties: false, properties: { revoked: { type: 'boolean' } }, required: ['revoked'] }, access: true },
 } };
 const all = ['read', 'create', 'update', 'delete', 'use'];
 const principal = (id, kind, parents, resources = {}, admin = false) => ({ id, kind, parents, active: true, grants: { admin, resources } });
@@ -205,7 +205,7 @@ test('input data is detached before awaiting authority and malformed controls fa
 
 test('privileged hidden dependent settlement stays atomic and result exposes only authored count', async () => {
   const declared = structuredClone(causalDefinition);
-  declared.models.fact.access = { orders: {} };
+  declared.models.fact.access = true;
   const catalog = prepareCatalog(declared, { calculations: causalCalculations() }), store = createMemoryStore();
   const records = causalDiamond(); records[0].owner = 'u';
   await mutate(store, catalog, 't', records.map(put));
@@ -236,8 +236,8 @@ test('commit faults discard the authorized source, references and claim changes 
 
 function generatedReferenceFixture(changeOwner = false) {
   const declared = structuredClone(causalDefinition), calculations = causalCalculations();
-  for (const model of ['fact', 'anchor', 'result']) declared.models[model].access = { orders: {} };
-  declared.models.item = { schema, access: { orders: {} }, references: [
+  for (const model of ['fact', 'anchor', 'result']) declared.models[model].access = true;
+  declared.models.item = { schema, access: true, references: [
     { slot: 'target', field: 'target', targets: ['result'], many: false, onDelete: 'reject' },
   ] };
   if (changeOwner) {

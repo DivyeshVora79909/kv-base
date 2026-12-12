@@ -11,11 +11,11 @@ import { treeAggregate } from '../src/tree.mjs';
 
 const integer = { type: 'string', pattern: '^(0|-?[1-9][0-9]*)$' };
 const named = { type: 'object', properties: { name: { type: 'string' } }, required: ['name'], additionalProperties: false };
+const index = ['Entry', ['account','owner','active'], ['effective']];
 function definition() {
   return {
     name: 'authorized-read-witness', version: '1',
-    contracts: { ordered: { version: '1', partition: ['string', 'id', 'boolean'], order: 'integer', inputs: { amount: 'integer' }, aggregates: { total: { monoid: 'sum', input: 'amount' } } } },
-    views: { ownerEffective: { contract: 'ordered' } },
+    contracts: {}, views: {},
     models: {
       Entry: {
         schema: { type: 'object', additionalProperties: false, properties: {
@@ -23,14 +23,17 @@ function definition() {
           amount: integer, label: { type: 'string' }, target: { type: 'string' },
           links: { type: 'array', items: { type: 'string' } },
         }, required: ['account', 'active', 'effective', 'amount', 'label'] },
-        memberships: [{ slot: 'main', view: 'ownerEffective', partition: [{ field: 'account' }, { header: 'owner' }, { field: 'active' }], order: { field: 'effective' }, inputs: { amount: { field: 'amount' } }, onMissing: 'reject' }],
+        indexes: [{version:'1', partitionFields:index[1], orderFields:index[2],
+          roles:{account:'string',owner:'id',active:'boolean',effective:'integer'},
+          inputs:{amount:'integer'}, aggregates:{total:{monoid:'sum',input:'amount'}}}],
+        memberships: [{ slot: 'main', index, partition: [{ field: 'account' }, { header: 'owner' }, { field: 'active' }], order: [{ field: 'effective' }], inputs: { amount: { field: 'amount' } }, onMissing: 'reject' }],
         references: [
           { slot: 'target', field: 'target', targets: ['Anchor', 'Secret'], many: false, onDelete: 'reject' },
           { slot: 'links', field: 'links', targets: ['Anchor'], many: true, onDelete: 'reject' },
         ],
-        access: { orders: { effective: { view: 'ownerEffective', slot: 'main', ownerPartition: 1 } } },
+        access: true,
       },
-      Anchor: { schema: named, access: { orders: {} } },
+      Anchor: { schema: named, access: true },
       Secret: { schema: named },
     },
   };
@@ -45,7 +48,7 @@ function graph(tenant = 't') {
   ] };
 }
 const context = { tenant: 't', actor: 'u' };
-const query = { model: 'Entry', order: 'effective', partition: ['book', true], limit: 100 };
+const query = { model: 'Entry', index, partition: ['book', true], limit: 100 };
 const record = (id, owner, effective, data = {}, tenant = 't') => ({ id, tenant, owner, model: 'Entry', createdAt: '0', data: { account: 'book', active: true, effective: String(effective), amount: '1', label: id, target: 'anchor', ...data } });
 const anchor = (id = 'anchor', owner = 'u', model = 'Anchor', tenant = 't') => ({ id, tenant, owner, model, createdAt: '0', data: { name: id } });
 function records(tenant = 't') {
@@ -82,7 +85,7 @@ function expected(input, request = query) {
       for (const side of ['lower', 'upper']) {
         const bound = request.range?.[side];
         if (!bound) continue;
-        const x = BigInt(row.data.effective), y = BigInt(bound.value);
+        const x = BigInt(row.data.effective), y = BigInt(bound.value[0]);
         let c = x < y ? -1 : x > y ? 1 : 0;
         if (!c && Object.hasOwn(bound, 'sourceId')) c = textCompare(row.id, bound.sourceId) || textCompare('main', bound.slot);
         if (side === 'lower' ? c < 0 || (c === 0 && bound.inclusive === false) : c > 0 || (c === 0 && bound.inclusive === false)) return false;
@@ -99,9 +102,9 @@ test('authorized owner merge matches independent source filtering, exact ties an
   const requests = [query, { ...query, limit: 0 }, { ...query, limit: 1 }, { ...query, limit: 4 },
     { ...query, partition: ['elsewhere', true] }, { ...query, partition: ['book', false] },
     { ...query, partition: ['absent', true] },
-    { ...query, range: { lower: { value: '2' }, upper: { value: '2' } } },
-    { ...query, range: { lower: { value: '2', sourceId: 'z', slot: 'main', inclusive: false }, upper: { value: '9007199254740993123456789' } } },
-    { ...query, range: { lower: { value: '3' }, upper: { value: '-1' } } },
+    { ...query, range: { lower: { value: ['2'] }, upper: { value: ['2'] } } },
+    { ...query, range: { lower: { value: ['2'], sourceId: 'z', slot: 'main', inclusive: false }, upper: { value: ['9007199254740993123456789'] } } },
+    { ...query, range: { lower: { value: ['3'] }, upper: { value: ['-1'] } } },
   ];
   for (const request of requests) for (const batchSize of [1, 2, 32]) {
     assert.deepEqual(await read(f, request, { batchSize }), { records: expected(f.input, request) });
@@ -118,9 +121,9 @@ test('authorized pages track independently modeled payload, order, owner and lif
   const f = await fixture(rows), facts = new Map(rows.map(row => [row.id, structuredClone(row)]));
   const requests = [
     ...[0, 1, 7, 35, 200].map(limit => ({ ...query, limit })),
-    { ...query, range: { lower: { value: '-3' }, upper: { value: '4', inclusive: false } } },
-    { ...query, limit: 9, range: { lower: { value: '2', sourceId: 'history-025', slot: 'main', inclusive: false } } },
-    { ...query, range: { lower: { value: '9007199254740993123456788' } } },
+    { ...query, range: { lower: { value: ['-3'] }, upper: { value: ['4'], inclusive: false } } },
+    { ...query, limit: 9, range: { lower: { value: ['2'], sourceId: 'history-025', slot: 'main', inclusive: false } } },
+    { ...query, range: { lower: { value: ['9007199254740993123456788'] } } },
     { ...query, partition: ['elsewhere', true], limit: 19 },
   ];
   async function compareSnapshot() {
@@ -242,7 +245,8 @@ test('malformed query and budget controls reject without evaluating getters', as
     { batchSize: 0 }, { maxReadBytes: '5' }, { maxRefills: undefined }, { unknown: true }]) {
     await assert.rejects(read(f, query, options));
   }
-  for (const request of [{ ...query, limit: -1 }, { ...query, limit: Infinity }, { ...query, limit: 1.5 },
+  for (const request of [{ ...query, order:'effective' }, {model:'Entry', order:'effective', partition:['book',true], limit:1},
+    { ...query, limit: -1 }, { ...query, limit: Infinity }, { ...query, limit: 1.5 },
     { ...query, partition: ['book'] }, { ...query, partition: ['book', 'true'] }, { ...query, range: null }, { ...query, unexpected: true }]) {
     await assert.rejects(read(f, request));
   }
@@ -275,7 +279,7 @@ test('hydration rejects missing, wrong-key, malformed and mismatched source occu
 test('occurrence slot and source identity corruption cannot disclose an unrelated row', async () => {
   for (const field of ['sourceId', 'slot']) {
     const f = await fixture([anchor(), record('A', 'u', 1)]);
-    const scope = { tenant: 't', view: 'ownerEffective', partition: ['book', 'u', true] };
+    const scope = { tenant: 't', index, partition: ['book', 'u', true] };
     await f.store.transact(async tx => {
       const root = await tx.get(rootKey(f.catalog, scope)), key = nodeKey(f.catalog, scope, root.head), node = await tx.get(key);
       node[field] = 'anchor'; await tx.set(key, node);
@@ -359,7 +363,7 @@ test('protected empty owner roots and empty incoming ranges remain in the read e
   const capture = save => ({ read: callback => f.store.read(async tx => { const result = await callback(tx); save(tx.inspect().guards); return result; }) });
   assert.deepEqual(await readAuthorized(capture(guards => { ownerGuards = guards; }), f.catalog, context, query, f.options), { records: [] });
   for (const owner of ['u', 'd', 'g']) {
-    const key = rootKey(f.catalog, { tenant: 't', view: 'ownerEffective', partition: ['book', owner, true] });
+    const key = rootKey(f.catalog, { tenant: 't', index, partition: ['book', owner, true] });
     assert.ok(ownerGuards.some(guard => guard.type === 'point' && guard.key === key && guard.exists === false), owner);
   }
   assert.deepEqual(await readIncomingAuthorized(capture(guards => { incomingGuards = guards; }), f.catalog, context,

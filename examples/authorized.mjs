@@ -1,23 +1,19 @@
-import { activityDefinition, activityRecords } from './activity.mjs';
+import { activityIndexes, activityRecords, structuralActivityDefinition } from './structural.mjs';
 
-// Extend the existing catalog; access needs a dedicated resource/slot view.
-// No I/O runs on import. The correction model deliberately remains private.
+export const movementIndex = activityIndexes.ownerEffective;
+
 export function authorizedDefinition() {
-  const definition = structuredClone(activityDefinition);
+  const definition = structuredClone(structuralActivityDefinition);
   definition.name = 'authorized-activity';
-  definition.views.movementOwner = { contract: 'owner' };
-  definition.models.movement.memberships.push({
-    ...structuredClone(definition.models.movement.memberships[1]),
-    slot: 'access', view: 'movementOwner',
-  });
-  definition.models.movement.access = {
-    orders: { effective: { view: 'movementOwner', slot: 'access', ownerPartition: 1 } },
-  };
-  definition.models.resource.access = { orders: {} };
+  definition.models.movement.access = true;
+  definition.models.resource.access = true;
   return definition;
 }
 
-export { activityRecords as authorizedRecords };
+export function authorizedRecords() {
+  // Alice can update her own contribution and read the team contribution.
+  return activityRecords().map(record => record.id === 'add' ? {...record,owner:'alice'} : record);
+}
 
 export function authorityDefinition() {
   const principal = (id, kind, parents, resources = {}, admin = false) => ({

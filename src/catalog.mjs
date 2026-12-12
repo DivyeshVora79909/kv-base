@@ -1,6 +1,6 @@
 import { validatePath, selectPath } from './reference-path.mjs';
 import Ajv2020 from 'ajv/dist/2020.js';
-import { cloneData, freezeDeep, fingerprint, decodeDomain, assertJson, selectValue } from './values.mjs';
+import { canonical, cloneData, freezeDeep, fingerprint, decodeDomain, assertJson, selectValue } from './values.mjs';
 import { standardMonoids } from './monoids.mjs';
 import { lowerIndexes } from './index-declaration.mjs';
 
@@ -129,6 +129,7 @@ export function prepareCatalog(definition, { monoids = standardMonoids, validato
     keysOnly(spec, ['schema','references','uniqueness','memberships','managed','calculations','dependencies','access','indexes'], 'Model');
     if (!emptyDeferred(spec.dependencies)) fail('dependencies are unsupported in JS-P3b.1');
     if (spec.managed !== undefined && typeof spec.managed !== 'boolean') fail('Model managed must be a boolean');
+    if (own(spec, 'access') && spec.access !== true) fail('Use access: true to enable authorized operations');
     const managed = spec.managed ?? false;
     const calculationDeclarations = spec.calculations ?? [];
     if (spec.calculations === null) fail('Model calculations must be an array');
@@ -173,15 +174,28 @@ export function prepareCatalog(definition, { monoids = standardMonoids, validato
       for (const [key, expected] of Object.entries(contract.inputs)) selector(spec, membership.inputs[key], expected, declaration.models, allowsType);
       if (!['reject', 'skip'].includes(membership.onMissing)) fail('Membership requires onMissing policy');
     }
-    models[id] = { ...spec, access: own(spec, 'access') ? spec.access : null, managed, calculations: compiledCalculations, references, uniqueness, memberships, validate };
+    // Compile structural owner reads once. A role on the referenced parent or
+    // a body field never proves ownership of the source. Ambiguous roles close
+    // this query only, preserving the index for ordinary business summaries.
+    const ownerPlans = Object.create(null);
+    if (spec.access) for (const { view, partition, slot } of memberships) {
+      if (!indexes[view] || ownerPlans[view] === null) continue;
+      const positions = partition.flatMap((selector, i) => !selector.path && selector.header === 'owner' ? [i] : []);
+      if (positions.length !== 1 || views[view].contract.partition[positions[0]] !== 'id') continue;
+      const plan = ownerPlans[view] ??= { view, ownerPartition: positions[0], slots: Object.create(null) };
+      if (plan.ownerPartition !== positions[0]) ownerPlans[view] = null;
+      else plan.slots[slot] = true;
+    }
+    const pathSelectors = new Map();
+    for (const binding of memberships) {
+      for (const selector of [...binding.partition, ...[binding.order].flat(), ...Object.values(binding.inputs)])
+        if (selector.path) pathSelectors.set(canonical(selector), selector);
+    }
+    models[id] = { ...spec, ownerPlans, paths:[...pathSelectors.values()], access: spec.access ?? null, managed, calculations: compiledCalculations, references, uniqueness, memberships, validate };
   }
-  // Access views are explicit resource candidates, never inferred from field names.
-  // Validate after all bindings so another model cannot silently share a stream.
   const viewBindings = new Map();
-  for (const [modelId, model] of Object.entries(models)) for (const membership of model.memberships) {
-    const entries = viewBindings.get(membership.view) ?? [];
-    entries.push({ modelId, membership }); viewBindings.set(membership.view, entries);
-  }
+  for (const model of Object.values(models)) for (const {view} of model.memberships)
+    viewBindings.set(view, (viewBindings.get(view) ?? 0) + 1);
   // Only a complete, dedicated scalar dimension proves exactly the incoming
   // relation. Shared/opening rows, path aliases and skipped projections cannot.
   const reverseViews = Object.create(null), incomingModels = new Set();
@@ -193,39 +207,12 @@ export function prepareCatalog(definition, { monoids = standardMonoids, validato
     const binding = model.memberships.find(m => m.slot === ref.reverseSlot);
     if (ref.many || !binding || binding.onMissing !== 'reject' || !indexes[binding.view]
       || binding.partition.length !== 1 || binding.partition[0].field !== ref.field || binding.partition[0].path
-      || views[binding.view].contract.partition[0] !== 'id' || viewBindings.get(binding.view).length !== 1)
+      || views[binding.view].contract.partition[0] !== 'id' || viewBindings.get(binding.view) !== 1)
       fail('Reverse slot requires a dedicated, complete scalar reference partition');
     for (const target of ref.targets) (reverseViews[target] ??= []).push(binding.view);
   }
-  for (const [modelId, model] of Object.entries(models)) {
-    if (model.access === null && !own(declaration.models[modelId], 'access')) continue;
-    const accessObject = (value, allowed, label) => {
-      if (!value || Array.isArray(value) || typeof value !== 'object') fail(`Invalid ${label}`);
-      keysOnly(value, allowed, label);
-    };
-    accessObject(model.access, ['orders'], 'Access');
-    accessObject(model.access.orders, Object.keys(model.access.orders ?? {}), 'Access orders');
-    const used = new Set();
-    for (const [orderName, order] of Object.entries(model.access.orders)) {
-      name(orderName, 'Access order name');
-      accessObject(order, ['view', 'slot', 'ownerPartition'], 'Access order');
-      name(order.view, 'Access order view'); name(order.slot, 'Access order slot');
-      const membership = model.memberships.find(entry => entry.slot === order.slot);
-      if (!membership || membership.view !== order.view) fail('Access order requires a matching model membership');
-      const contract = views[order.view].contract;
-      if (!Number.isSafeInteger(order.ownerPartition) || order.ownerPartition < 0
-        || order.ownerPartition >= contract.partition.length || contract.partition[order.ownerPartition] !== 'id') fail('Invalid access owner partition');
-      const ownerPositions = membership.partition.flatMap((selector, index) => !selector.path && selector.header === 'owner' ? [index] : []);
-      if (ownerPositions.length !== 1 || ownerPositions[0] !== order.ownerPartition) fail('Access partition must bind exactly one trusted source owner');
-      const bindings = viewBindings.get(order.view);
-      if (bindings.length !== 1 || bindings[0].modelId !== modelId || bindings[0].membership !== membership) fail('Access view must be dedicated to one model membership');
-      if (used.has(order.view)) fail('Duplicate access order alias');
-      used.add(order.view);
-    }
-  }
   const representationVersion = 2;
-  const hasReferencePaths = Object.values(models).some(model => model.memberships.some(membership =>
-    [...membership.partition, ...(Array.isArray(membership.order) ? membership.order : [membership.order]), ...Object.values(membership.inputs)].some(value => value.path)));
+  const hasReferencePaths = Object.values(models).some(model => model.paths.length);
   const identity = fingerprint({ representationVersion, declaration, monoids: usedMonoids, validators: usedValidators, ...(Object.keys(usedCalculations).length ? { calculations: usedCalculations } : {}) });
   for (const [id, view] of Object.entries(views)) view.identity = fingerprint({ catalog: identity, view: id });
   for (const index of Object.values(indexes)) index.contract = views[index.view].contract;

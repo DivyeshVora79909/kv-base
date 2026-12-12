@@ -12,7 +12,7 @@ import { openObjectStore } from '../../src/objects.mjs';
 export const definition = { name: 'objects-witness', version: '1', models: {
   Object: { schema: { type: 'object', additionalProperties: false, required: ['state', 'bytes', 'sha256'], properties: {
     state: { enum: ['pending', 'ready'] }, bytes: { type: 'integer', minimum: 0, maximum: 16777216 }, sha256: { type: 'string', pattern: '^[a-f0-9]{64}$' },
-  } }, access: { orders: {} } },
+  } }, access: true },
 } };
 export function graph() {
   const n = (id, kind, parents, resources = {}, admin = false) => ({ id, kind, parents, active: true, grants: { admin, resources } });

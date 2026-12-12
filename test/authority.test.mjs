@@ -4,7 +4,7 @@ import { prepareCatalog } from '../src/catalog.mjs';
 import { prepareAuthority, resolveAuthority, permits } from '../src/authority.mjs';
 
 const schema={type:'object',properties:{},additionalProperties:false};
-const catalog=prepareCatalog({name:'authority-test',version:'1',contracts:{},views:{},models:{item:{schema,access:{orders:{}}},secret:{schema}}});
+const catalog=prepareCatalog({name:'authority-test',version:'1',contracts:{},views:{},models:{item:{schema,access:true},secret:{schema}}});
 const grants=(actions=[],admin=false)=>({admin,resources:{item:actions}});
 const principal=(id,kind,parents,actions=[],active=true,admin=false)=>({id,kind,parents,active,grants:grants(actions,admin)});
 function fixture() {

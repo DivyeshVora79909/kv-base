@@ -7,13 +7,11 @@ the predecessor only; this repository runs Node directly.
 
 ## 1. Index declarations and bindings
 
-**Shipped baseline (JS-P4b.2).** The prepared catalog compiles JSON Schema
-2020-12 with Ajv, names each view, and gives its contract a typed partition tuple
-and one ordered value. Models contribute through stable membership slots.
-Access orders select dedicated model/slot views. The executable contracts and
-examples are in [the API guide](api.md).
+The prepared catalog compiles JSON Schema 2020-12 with Ajv. Models
+contribute through stable membership slots. Opted-in models use the same
+structural indexes for authorized reads. See the [API guide](api.md).
 
-**Structural declarations, ordering, authored paths and owner publication accepted (R1–R4).** The declaring model owns each index's role
+The declaring model owns each index's role
 domains, contribution types, summaries and validators. Its public identity is
 `[declaringModel, partitionFields[], orderFields[]]`. For example, the following
 three signatures address distinct indexes on the Invoice model.
@@ -56,7 +54,8 @@ payload size. It costs one node per occurrence and adds work for each ordering.
 Staging reads original commands in batches and collects additions by partition.
 For an empty tree with `b` additions it checks the header and node absences,
 sorts in `O(b log b)`, builds in `O(b)` and stages each node once. All other
-trees use point edits. The root and member reads stay in the same guarded
+trees use point edits. Each edit reuses the nodes on its own path through
+rotations. The cache ends with that edit. Root and member reads stay in the same guarded
 transaction as the source update. Selection, dependency fan-out, validation,
 arithmetic, byte costs, collisions and retries remain separate costs.
 
@@ -128,14 +127,17 @@ Relations declare source field/array slots, target model/domain, optionality and
 `onDelete: reject` initially. The engine derives protected reverse-reference entries;
 models/tools do not maintain a second relationship inventory. 1:1 requires tuple
 uniqueness; n:m is a junction with two 1:n references and optional pair uniqueness.
-Final-state uniqueness releases old claims before acquiring final claims, permitting
-valid swaps. Protect missing keys as well as existing keys. Stage all authored rows
+The writer compares original and final owners once per claim key.
+Joint swaps are valid when each final key has one owner. Payload-only edits
+retain the guards on unchanged claims and references without restaging them. Protect missing keys as well as existing keys. Stage all authored rows
 before checking forward references; reject unresolved final references. Reference
 cycles and forbidden causal cycles are distinct. Generic cascade/nullify is deferred.
 Cross-parent equality or chronological predicates are explicit rules, not inferred
 from matching reference types. R3 compiles finite, scalar reference paths from these declarations. A change to
 an intermediate relation must find contributors through the original and final
-edges and reread affected fields in the transaction. Moving an Issue to a new
+edges and reread affected fields in the transaction. Staged references
+are grouped by target once per referenced slot. At each path depth, the
+writer deduplicates target IDs and reads independent keys in bounded batches. Moving an Issue to a new
 Invoice reprojects its Taxes even when no Tax body changed. Both invoices' trees,
 owner partitions, and downstream outputs settle before final validation. Hidden
 dependents and previously empty targets participate in the same rollback boundary.
@@ -269,10 +271,10 @@ repair primitives remain privileged. No new CAS, session or credential protocol 
 implied. Authorized results omit raw derived scopes and guard inventories.
 
 The shipped reader opens one partition per accessible owner and merges streams in
-order with bounded initialization and candidate work. In the baseline catalog the
-dedicated view must bind its owner partition role to the trusted source owner;
-a similarly named arbitrary body field is insufficient. Preparation checks that
-binding and the selected resource/action plan, with final per-record disclosure.
+order with bounded initialization and candidate work. The catalog compiles
+trusted owner positions and eligible slots once per model and index. A shared
+tree can contain other models or slots. Source hydration verifies all candidates
+before disclosing eligible records.
 K-way merge is a general multi-stream algorithm, not an authorization primitive alone.
 Full-parent ordered integrity can require a separate owner-independent membership;
 noncommutative summaries from owner streams cannot simply be concatenated in owner
@@ -330,8 +332,13 @@ and periodic reconciliation repair missed signals and include expired leases.
 An unavailable tenant drops out until refreshed. The view can be incomplete.
 
 With `g` active groups and `d` changed summaries, a full pass inspects all
-registered roots and performs `O(d log(g+1))` logical AVL work. An initial build
-inserts all active groups. Reading both the header and head of a nonempty
+registered roots and performs `O(d log(g+1))` logical AVL work.
+The first pass sorts and builds the global and resource trees bottom-up.
+After sorting, it writes each volatile node once. Later changes use point edits.
+Handlers execute outside the serialized refresh. Admission accounts for active
+handlers and their reserved job budgets. A slow provider occupies its own
+slot. A single-slot configuration processes one queue at a time.
+Reading both the header and head of a nonempty
 durable root supplies both volatile memberships. Per-resource and global
 summaries combine counts by addition and due times by minimum. Only the worker
 decides eligibility. A webhook uses the same pattern in the opposite direction.

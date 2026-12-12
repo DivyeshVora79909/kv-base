@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { prepareCatalog, projectRecord } from '../src/catalog.mjs';
 import { createMemoryStore } from '../src/memory.mjs';
 import { mutate } from '../src/mutate.mjs';
-import { sourceKey, incomingPrefix, claimKey, catalogKey, nodeKey, occurrenceToken } from '../src/keys.mjs';
+import { sourceKey, incomingPrefix, claimKey, catalogKey, nodeKey, occurrenceToken, activeGenerationKey } from '../src/keys.mjs';
 import { readRoot } from '../src/tree.mjs';
 import { activityDefinition, activityRecords } from '../examples/activity.mjs';
 const put = record => ({ type: 'put', record });
@@ -53,7 +53,10 @@ test('delete restriction and joint deletes use final outgoing references', async
   await assert.rejects(mutate(store, catalog, 'tenant', [del('resource')]), { code: 'DELETE_RESTRICTED' });
   assert.deepEqual(await snapshot(store), before);
   await mutate(store, catalog, 'tenant', records.map(r => del(r.id)));
-  assert.deepEqual(await snapshot(store), [{ key: catalogKey('tenant'), value: catalog.identity }]);
+  assert.deepEqual(await snapshot(store), [
+    { key: catalogKey('tenant'), value: catalog.identity },
+    { key: activeGenerationKey(catalog,'tenant'), value:{catalog:catalog.identity,generation:0,retired:[]} },
+  ]);
 });
 
 test('trusted owner transfer and parent retarget reconcile source references and scopes', async () => {
@@ -190,4 +193,26 @@ test('contribution-only edit upserts membership without changing tree topology',
   }
   const root = await store.read(tx => readRoot(tx, catalog, { tenant: 'tenant', view: 'resourceEffective', partition: ['resource'] }));
   assert.equal(root.aggregates.total, 18n);
+});
+
+test('payload edits keep relation guards, read shared targets once and never restage unchanged relations',async()=>{
+  const {catalog,store,records}=await setup();
+  const reads=[],writes=[];
+  const tracked={transact:fn=>store.transact(tx=>fn({...tx,
+    get:key=>{reads.push(key);return tx.get(key);},
+    getMany:keys=>{reads.push(...keys);return tx.getMany(keys);},
+    set:(key,value)=>{writes.push(key);return tx.set(key,value);},
+    delete:key=>{writes.push(key);return tx.delete(key);},
+  }))};
+  const edited=structuredClone(records.slice(1));
+  edited[0].data.units='9'; edited[1].data.units='-5'; edited[2].data.delta='4';
+  const result=await mutate(tracked,catalog,'tenant',edited.map(put));
+  assert.equal(result.changedSources,3);
+  assert.equal(reads.filter(k=>k===sourceKey('tenant','resource')).length,1);
+  const relation=key=>key.startsWith('claim/')||key.startsWith('incoming/');
+  assert.equal(reads.filter(relation).length,6);
+  assert.deepEqual(writes.filter(relation),[]);
+  assert.equal(result.metrics.guards.filter(g=>g.key&&relation(g.key)).length,6);
+  const root=await store.read(tx=>readRoot(tx,catalog,{tenant:'tenant',view:'resourceEffective',partition:['resource']}));
+  assert.equal(root.aggregates.total,8n);
 });

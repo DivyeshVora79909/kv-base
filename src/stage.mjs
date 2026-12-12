@@ -1,6 +1,7 @@
+import { readBatches } from './kv-data.mjs';
 import { validateRecord, projectRecord } from './catalog.mjs';
 import { canonical, decodeDomain, selectValue } from './values.mjs';
-import { sourceKey, catalogKey, incomingPrefix, incomingKey, claimKey } from './keys.mjs';
+import { sourceKey, catalogKey, incomingPrefix, incomingKey, claimKey, activeGenerationKey, initialGeneration } from './keys.mjs';
 import { insertPartition, treePut, treeDelete, readRoot, treeGet } from './tree.mjs';
 import { affectedPathContributors, loadPathSources } from './reference-path.mjs';
 
@@ -31,6 +32,53 @@ function relations(catalog, record) {
   }
   return { references, claims, indexed };
 }
+
+// Resolve a claim swap as one change per physical key. Both unchanged rows
+// and absent acquisitions are protected, even on payload-only edits.
+async function reconcileRelations(tx, catalog, tenant, touched) {
+  const changes = new Map(), targets = new Map();
+  function add(side, key, value, claim) {
+    const change = changes.get(key) ?? {key, claim};
+    if (change[side]) {
+      if (side === 'next' && claim) fail('DUPLICATE_CLAIM', 'Multiple final claim owners');
+      fail('CORRUPT_STATE', 'Duplicate relation key');
+    }
+    change[side] = value;
+    changes.set(key, change);
+  }
+  for (const {oldRelations, nextRelations} of touched) {
+    for (const [side, rows] of [['old',oldRelations], ['next',nextRelations]]) {
+      for (const ref of rows.references)
+        add(side, incomingKey(catalog, tenant, ref.targetId, ref), ref, false);
+      for (const claim of rows.claims)
+        add(side, claimKey(catalog, tenant, claim.model, claim.slot, claim.values), claim, true);
+    }
+    for (const ref of [...nextRelations.references, ...nextRelations.indexed])
+      targets.set(ref.targetId, sourceKey(tenant, ref.targetId));
+  }
+  const values = await readBatches(tx,[...changes.keys(), ...targets.values()]);
+  let offset = 0;
+  for (const {old,claim} of changes.values()) {
+    const stored = values[offset++];
+    if (old ? stored === undefined || !equal(stored, old) : stored !== undefined) {
+      if (!old && claim) fail('DUPLICATE_CLAIM', 'Claim already held');
+      fail('CORRUPT_STATE', 'Missing or inconsistent relation');
+    }
+  }
+  for (const id of targets.keys()) targets.set(id, values[offset++]);
+  for (const {nextRelations} of touched) {
+    for (const ref of [...nextRelations.references, ...nextRelations.indexed]) {
+      const target = targets.get(ref.targetId);
+      if (!target || target.tenant !== tenant || target.id !== ref.targetId || !ref.targets.includes(target.model))
+        fail('INVALID_REFERENCE', 'Invalid final reference '+ref.targetId);
+    }
+  }
+  for (const {key,old,next} of changes.values()) {
+    if (!next) await tx.delete(key);
+    else if (!old || !equal(old,next)) await tx.set(key,next);
+  }
+}
+
 const scopeOf = occurrence => ({ tenant: occurrence.tenant, view: occurrence.view, partition: occurrence.partition });
 
 function commandsFor(catalog, tenant, changes) {
@@ -93,8 +141,15 @@ function membershipTransitions(oldRows, nextRows) {
 export async function createMutation(tx, catalog, tenant) {
   decodeDomain('id', tenant);
   const identityKey = catalogKey(tenant), identity = await tx.get(identityKey);
-  if (identity === undefined) await tx.set(identityKey, catalog.identity);
-  else if (identity !== catalog.identity) fail('CATALOG_MISMATCH', 'Store catalog identity differs');
+  if (identity === undefined) {
+    // A first write can also come through a raw adapter transaction with a
+    // receipt. Publish the same generation marker as the engine in that commit.
+    const key = activeGenerationKey(catalog, tenant);
+    const active = await tx.get(key);
+    if (active === undefined) await tx.set(key, initialGeneration(catalog));
+    else if (!equal(active, initialGeneration(catalog))) fail('CORRUPT_STATE', 'Missing catalog for active generation');
+    await tx.set(identityKey, catalog.identity);
+  } else if (identity !== catalog.identity) fail('CATALOG_MISMATCH', 'Store catalog identity differs');
   const entries = new Map();
   const referenceWork = { pathReads: 0, reverseVisits: 0, scannedKeys: 0 };
   let state = 'open';
@@ -106,11 +161,8 @@ export async function createMutation(tx, catalog, tenant) {
     state = 'staging';
     try {
       const commands = commandsFor(catalog, tenant, changes), changed = [];
-      for (let i = 0; i < commands.length; i += 128) {
-        const batch = commands.slice(i, i + 128);
-        const previous = await tx.getMany(batch.map(command => sourceKey(tenant, command.id)));
-        batch.forEach((command, n) => { command.old = previous[n]; });
-      }
+      const previous = await readBatches(tx, commands.map(command => sourceKey(tenant, command.id)));
+      commands.forEach((command, n) => { command.old = previous[n]; });
       for (const command of commands) {
         const current = command.old, next = command.record;
         command.next = next;
@@ -131,10 +183,10 @@ export async function createMutation(tx, catalog, tenant) {
       // Ordinary no-op commands still protect/check their old memberships.
       for (const command of commands) affected.add(command.id);
       const originals = new Map(), byId = new Map(commands.map(command => [command.id, command]));
-      for (const id of affected) {
-        const command = byId.get(id);
-        originals.set(id, command ? command.old : await tx.get(sourceKey(tenant, id)));
-      }
+      const otherKeys = [...affected].filter(id => !byId.has(id)).map(id => sourceKey(tenant,id));
+      const others = await readBatches(tx, otherKeys);
+      let offset = 0;
+      for (const id of affected) originals.set(id, byId.has(id) ? byId.get(id).old : others[offset++]);
       const oldContext = await loadPathSources(tx, catalog, tenant, [...originals.values()], referenceWork);
       const before = new Map();
       for (const [id, record] of originals) {
@@ -175,32 +227,7 @@ export async function createMutation(tx, catalog, tenant) {
         oldRelations: entry.old !== undefined ? relations(catalog, entry.old) : { references: [], claims: [], indexed: [] },
         nextRelations: entry.next !== undefined ? relations(catalog, entry.next) : { references: [], claims: [], indexed: [] },
       }));
-      // Guard and release every old claim/reference before any acquisition.
-      for (const entry of touched) {
-        for (const ref of entry.oldRelations.references) {
-          const key = incomingKey(catalog, tenant, ref.targetId, ref), stored = await tx.get(key);
-          if (stored === undefined || !equal(stored, ref)) fail('CORRUPT_STATE', 'Missing or invalid incoming reference');
-          if (entry.changed) await tx.delete(key);
-        }
-        for (const claim of entry.oldRelations.claims) {
-          const key = claimKey(catalog, tenant, claim.model, claim.slot, claim.values), stored = await tx.get(key);
-          if (stored === undefined || !equal(stored, claim)) fail('CORRUPT_STATE', 'Missing or invalid uniqueness claim');
-          if (entry.changed) await tx.delete(key);
-        }
-      }
-      for (const entry of touched) {
-        for (const ref of [...entry.nextRelations.references, ...entry.nextRelations.indexed]) {
-          const target = await tx.get(sourceKey(tenant, ref.targetId));
-          if (!target || target.tenant !== tenant || target.id !== ref.targetId || !ref.targets.includes(target.model)) fail('INVALID_REFERENCE', `Invalid final reference ${ref.targetId}`);
-        }
-        if (entry.changed) for (const ref of entry.nextRelations.references)
-          await tx.set(incomingKey(catalog, tenant, ref.targetId, ref), ref);
-        for (const claim of entry.nextRelations.claims) {
-          const key = claimKey(catalog, tenant, claim.model, claim.slot, claim.values), stored = await tx.get(key);
-          if (stored !== undefined && !equal(stored, claim)) fail('DUPLICATE_CLAIM', `Claim already held: ${claim.slot}`);
-          if (entry.changed) await tx.set(key, claim);
-        }
-      }
+      await reconcileRelations(tx, catalog, tenant, touched);
       for (const entry of touched) if (entry.old && !entry.next) {
         const { id, model } = entry.old;
         for (const view of catalog.reverseViews[model] ?? []) {

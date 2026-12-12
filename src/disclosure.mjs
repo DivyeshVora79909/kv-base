@@ -26,7 +26,7 @@ export async function discloseSource(catalog, scope, id, fetch, { model, occurre
     record = validateRecord(catalog, stored);
     if (record.tenant !== scope.tenant || record.id !== id || (model !== undefined && record.model !== model)) corrupt();
     if (occurrence) {
-      const sources = await loadPathSources({get:async key=>(await fetch([key],false))[0]},catalog,scope.tenant,[record]);
+      const sources = await loadPathSources({getMany:keys=>fetch(keys,false)},catalog,scope.tenant,[record]);
       const projected = projectRecord(catalog, record,sources).find(item => item.view === occurrence.view && item.slot === occurrence.slot);
       if (!projected || canonical(projected.partition) !== canonical(occurrence.partition)
         || canonical(projected.order) !== canonical(occurrence.order)
@@ -41,6 +41,9 @@ export async function discloseSource(catalog, scope, id, fetch, { model, occurre
       const target = spec.many ? value?.[reference.position] : reference.position === 0 ? value : undefined;
       if (target !== reference.targetId) corrupt();
     }
-  } catch { corrupt(); }
+  } catch (error) {
+    if (error.code === 'WORK_LIMIT') throw error;
+    corrupt();
+  }
   return permits(scope, record, 'read') ? publicRecord(record) : undefined;
 }

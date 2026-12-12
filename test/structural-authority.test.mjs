@@ -24,13 +24,13 @@ function definition() {
   return {
     name: 'structural-authority', version: '1',
     models: {
-      Invoice: { schema: schema({ name: { type: 'string' } }), access: { orders: {} }, indexes: [
+      Invoice: { schema: schema({ name: { type: 'string' } }), access: true, indexes: [
         declare(['anchor'], { anchorPartition: 0, aggregates: ['total'] }), declare(['anchor', 'owner']),
       ] },
       Entry: {
         schema: schema({ invoice: { type: 'string' }, day: integer, sequence: integer, amount: integer, label: { type: 'string' } }),
         references: [{ slot: 'invoice', field: 'invoice', targets: ['Invoice'], many: false, onDelete: 'reject' }],
-        access: { orders: {} }, memberships: [
+        access: true, memberships: [
           membership('business', business, [field('invoice')]),
           membership('owner-a', owners, [field('invoice'), { header: 'owner' }]),
           membership('owner-b', owners, [field('invoice'), { header: 'owner' }]),
@@ -39,7 +39,7 @@ function definition() {
       Credit: {
         schema: schema({ book: { type: 'string' }, effective: integer, serial: integer, units: integer }),
         references: [{ slot: 'invoice', field: 'book', targets: ['Invoice'], many: false, onDelete: 'reject' }],
-        access: { orders: {} }, memberships: [membership('credit', owners, [field('book'), { header: 'owner' }], ['effective', 'serial'], 'units')],
+        access: true, memberships: [membership('credit', owners, [field('book'), { header: 'owner' }], ['effective', 'serial'], 'units')],
       },
       Private: {
         schema: schema({ invoice: { type: 'string' }, day: integer, sequence: integer, amount: integer }),
@@ -246,11 +246,11 @@ test('R3/R4 ancestor retarget and contributor owner transfer settle tied invento
   const d = definition();
   delete d.models.Entry; delete d.models.Credit; delete d.models.Private;
   d.models.Issue = {
-    schema: schema({ invoiceId: { type: 'string' }, day: integer }), access: { orders: {} },
+    schema: schema({ invoiceId: { type: 'string' }, day: integer }), access: true,
     references: [{ slot: 'invoice', field: 'invoiceId', targets: ['Invoice'], many: false, onDelete: 'reject' }],
   };
   d.models.Tax = {
-    schema: schema({ issueId: { type: 'string' }, sequence: integer, amount: integer }), access: { orders: {} },
+    schema: schema({ issueId: { type: 'string' }, sequence: integer, amount: integer }), access: true,
     references: [{ slot: 'issue', field: 'issueId', targets: ['Issue'], many: false, onDelete: 'reject' }],
     memberships: [
       { ...membership('business', business, [{ path: hops, header: 'id' }]), order: [{ path: [hops[0]], field: 'day' }, field('sequence')] },

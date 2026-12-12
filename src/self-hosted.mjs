@@ -70,7 +70,7 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
   const deliveryContext = suppliedDeliveryContext ?? { tenant: descriptor.tenant, actor: deliveryActor }; fields(deliveryContext, ['tenant', 'actor']); if (deliveryContext.tenant !== descriptor.tenant) fail('INVALID_DEPLOYMENT', 'Delivery scope differs');
   const keyring = suppliedKeyring ?? createKeyring({ keys, activeKey }), storage = suppliedStorage ?? await openFoundationDbStore({ clusterFile: descriptor.clusterFile, prefix: descriptor.prefix });
   if (storage.location?.adapter !== 'foundationdb' || storage.location.clusterFile !== descriptor.clusterFile || storage.location.prefix !== descriptor.prefix) { if (!suppliedStorage) await storage.close(); fail('INVALID_DEPLOYMENT', 'Storage must bind the selected FoundationDB target'); }
-  let service, scheduler, timer, workerPoll, closing = false, closed = false, draining = false, serving = false, starting = false, closePromise, pausePromise, startPromise, quiescePromise, maintenance;
+  let service, scheduler, closing = false, closed = false, draining = false, serving = false, starting = false, closePromise, pausePromise, startPromise, quiescePromise, maintenance;
   const work = new Set(), maintenanceWork = new Set(), token = Symbol('runtime admission');
   function track(callback, mode) {
     const context = { token, mode, active: true }, tasks = mode === 'maintenance' ? maintenanceWork : work;
@@ -98,8 +98,8 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
   let objects, proofs, worker, inbox;
   try {
     engine = createEngine({ store: storage, catalog, tenant: descriptor.tenant, ...(engineLimits ? { limits: engineLimits } : {}) });
+    if (!catalog.indexes[indexId(EFFECT_QUEUE)]) fail('INVALID_DEPLOYMENT','Runtime requires the operation and state effect queue');
     if (webhooks) {
-      if (!catalog.indexes[indexId(EFFECT_QUEUE)]) fail('INVALID_DEPLOYMENT','Webhooks need the partitioned effect catalog');
       inbox=createWebhookInbox({engine,providers:webhooks,clock,checkFence:getRestoreFence});
     }
     identity = createIdentity({ engine, keyring, getRestoreFence, clock, ...(passwordPolicy ? { passwordPolicy } : {}) });
@@ -149,7 +149,7 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
   function drainEffects(options = {}) { try { return admit(async () => { await getRestoreFence(); if (draining || closing || closed) fail('SERVICE_CLOSED', 'Worker admission stopped'); return worker.drain(options); }); } catch (error) { return Promise.reject(error); } }
   function stopAdmission() {
     if (!pausePromise) {
-      draining = true; if (timer) clearInterval(timer); timer = undefined;
+      draining = true;
       pausePromise = (async () => { await startPromise?.catch(() => {}); await scheduler?.stop(); await service?.close(); serving = false; await settle(work); })();
     }
     return pausePromise;
@@ -164,7 +164,7 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
     if (typeof callback !== 'function' || closed || closing || quiescePromise) return Promise.reject(Object.assign(Error('One trusted quiesced operation required'), { code: 'SERVICE_CLOSED' }));
     quiescePromise = (async () => { await stopAdmission(); try { maintenance = track(callback, 'maintenance'); const result = await maintenance; await settle(maintenanceWork); return result; } finally { await settle(maintenanceWork); await close(); } })(); return quiescePromise;
   }
-  function start({ host = '127.0.0.1', port = 0, workerIntervalMs = catalog.indexes[indexId(EFFECT_QUEUE)] ? 60000 : 250, maxJobs = 1 } = {}) {
+  function start({ host = '127.0.0.1', port = 0, workerIntervalMs = 60000, maxJobs = 1 } = {}) {
     if (contexts.getStore()?.token === token && contexts.getStore().active) return Promise.reject(Object.assign(Error('Cannot start inside admitted runtime work'), { code: 'NESTED_RUNTIME' }));
     if (closing || closed || draining || serving || starting) return Promise.reject(Object.assign(Error('Runtime cannot admit another start'), { code: 'SERVICE_CLOSED' }));
     if (!Number.isSafeInteger(workerIntervalMs) || workerIntervalMs < 0 || workerIntervalMs > 2147483647 || !Number.isSafeInteger(maxJobs) || maxJobs < 1) return Promise.reject(Object.assign(Error('Finite worker schedule required'), { code: 'INVALID_DEPLOYMENT' }));
@@ -174,7 +174,7 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
         await getRestoreFence(); if ((await health()).status !== 'ready') fail('IDENTITY_UNINITIALIZED', 'Bootstrap must complete before service start'); await engine.check(); await objects.checkFiles(objectCheckLimits);
         if (closing || draining || closed) fail('SERVICE_CLOSED', 'Startup lost admission');
         service = createService({ engine: safeEngine, inbox, identity: safeIdentity, objects: safeObjects, logins, publicModels, operations, getHealth: admittedHealth, admitRequest: callback => admit(callback), clock, onError, ...serviceLimits });
-        if (workerIntervalMs && catalog.indexes[indexId(EFFECT_QUEUE)]) {
+        if (workerIntervalMs) {
           const subscriptions = [...effectSubscriptions(engine, { drain:drainEffects }), ...(inbox?.subscriptions() ?? [])];
           scheduler = createRootScheduler({ subscriptions, clock, onError });
         }
@@ -184,15 +184,6 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
         if (closing || draining || closed) { await service.close(); fail('SERVICE_CLOSED', 'Startup lost admission'); }
         serving = true;
         if (scheduler) scheduler.start({ reconcileMs:workerIntervalMs, maxJobs });
-        else if (workerIntervalMs) {
-          // Explicit legacy queue catalogs lack nextDue summaries.
-          timer = setInterval(() => {
-            if (!workerPoll && !draining && !closing) {
-              workerPoll = drainEffects({ maxJobs }).catch(error => { try { onError({ code: error.code ?? 'WORKER_ERROR' }); } catch {} }).finally(() => { workerPoll = undefined; });
-            }
-          }, workerIntervalMs);
-          timer.unref();
-        }
         return { ...address, url: 'http://' + (address.host.includes(':') ? '[' + address.host + ']' : address.host) + ':' + address.port };
       } finally { starting = false; }
     }); return startPromise;

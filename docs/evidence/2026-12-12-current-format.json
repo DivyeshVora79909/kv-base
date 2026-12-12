@@ -1,0 +1,122 @@
+{
+  "checkpoint": "Single storage format, structural access, batched maintenance and scheduling",
+  "date": "2026-12-12",
+  "baseRevision": "de4f305cfa3fd37b89cf11c320f2593cb00c3c25",
+  "runtime": {
+    "node": "v24.22.1",
+    "npm": "11.9.0",
+    "platform": "linux",
+    "arch": "x64"
+  },
+  "sourceIdentity": {
+    "revision": "de4f305cfa3fd37b89cf11c320f2593cb00c3c25+verified-worktree",
+    "sourceHash": "719fa177dc758163442e719f5f7897b51fdcf5b985c9651fa9715baf302f9c31",
+    "lockHash": "d12b9b2e3c0f04faf380c321a41c8e10a189f1f1fe8411d4c7bb92899cce4599",
+    "catalogIdentity": "bb097f90055f54e44adca8830606b2315315b3bce3c47098e5c2a3d67e72ff41"
+  },
+  "commands": [
+    "npm ci --ignore-scripts --no-fund --prefer-offline --no-audit",
+    "node test/helpers/verified-environment.mjs",
+    "npm test -- --test-reporter=spec (run by the helper on an owned local FoundationDB cluster with the locked installed release)",
+    "git diff --cached --check"
+  ],
+  "tests": {
+    "total": 640,
+    "passed": 640,
+    "failed": 0,
+    "skipped": 0,
+    "cancelled": 0,
+    "durationMs": 53530.781664,
+    "logSha256": "c6e5fddc5662abae9b22918ff9b83eba359b6f098d19155f66e8b2b778535540"
+  },
+  "native": {
+    "server": "FoundationDB 7.3 (v7.3.81)\nsource version d40f65d20e4ac102c788e9bdec4160c1c1306dd3\nprotocol fdb00b073000000",
+    "cli": "FoundationDB CLI 7.3 (v7.3.81)\nsource version d40f65d20e4ac102c788e9bdec4160c1c1306dd3\nprotocol fdb00b073000000"
+  },
+  "verificationArchiveSha256": "1523ffb3cf440c178fd6c0ce5090e2f56ff963c9c4999c169b440aa2689ca556",
+  "regressionChecks": [
+    "Both adapters retain exact tagged receipt replay after lost acknowledgment. Both reject untagged data. FoundationDB restore rejects untagged checkpoint values and receipts before writing.",
+    "Structural access uses shared trees and trusted owner slots. Private, ambiguous and substituted owners do not grant access.",
+    "Rotations and successor removal read a given node at most once during an individual edit. Independent flat checks cover content and ordering.",
+    "520 children with 260 distinct parents and two next-level targets require point batches of 128, 128, 4 and 2. The missing target stays guarded.",
+    "A blocked provider leaves another dispatch slot available. Shutdown drains both. 16 synthetic tenants provide 48 roots. The test removes three failed roots and restores them on reconciliation."
+  ],
+  "measurements": {
+    "method": "Node memory adapter, same runtime and definitions for the archived parent (git archive de4f305 src examples) and verified sources. Each run uses createEngine.mutate and engine.check. gets counts single-key calls, getMany counts batches and stagedWrites counts logical operations before commit coalescing.",
+    "incremental": {
+      "fixture": "One partition, integer order, one prefix monoid, string IDs i from 0 to 1023, order (149*i)%131 and amount i%17-8. Insert first 512 together then remaining 512 together. Independently sort by integer and UTF-8 ID and recompute sum and minimum running prefix.",
+      "initialBoth": {
+        "gets": 5,
+        "getMany": 9,
+        "scans": 0,
+        "scannedKeys": 0,
+        "stagedWrites": 1027,
+        "touchedEntries": 1027
+      },
+      "before": {
+        "gets": 26489,
+        "getMany": 5,
+        "scans": 0,
+        "scannedKeys": 0,
+        "stagedWrites": 6870,
+        "touchedEntries": 1418
+      },
+      "after": {
+        "gets": 10315,
+        "getMany": 5,
+        "scans": 0,
+        "scannedKeys": 0,
+        "stagedWrites": 6572,
+        "touchedEntries": 1418
+      },
+      "both": {
+        "catalog": "b7c6b5da852434679d4c3964236557efc71ac028ed26242a452afc56c9f5d122",
+        "check": {
+          "sources": 1024,
+          "trees": 1,
+          "occurrences": 1024,
+          "references": 0,
+          "claims": 0
+        },
+        "height": 11,
+        "sum": "-26",
+        "minPrefix": "-129"
+      }
+    },
+    "sharedParent": {
+      "fixture": "examples/activity.mjs resource and 128 copies of add with distinct row-i IDs and labels. Change units from 10 to 11 together, keeping references and claims unchanged. Check complete inventory before and after and the exact resource total.",
+      "before": {
+        "gets": 15262,
+        "getMany": 2,
+        "scans": 0,
+        "scannedKeys": 0,
+        "stagedWrites": 2971,
+        "touchedEntries": 768
+      },
+      "after": {
+        "gets": 7762,
+        "getMany": 5,
+        "scans": 0,
+        "scannedKeys": 0,
+        "stagedWrites": 2459,
+        "touchedEntries": 512
+      },
+      "both": {
+        "catalog": "17d632ec617a9e0756d00a331262a41c3d65193ca8dd6334dfd7d89037abdbbb",
+        "check": {
+          "sources": 129,
+          "trees": 3,
+          "occurrences": 384,
+          "references": 128,
+          "claims": 128
+        },
+        "total": "1408"
+      }
+    }
+  },
+  "limits": [
+    "Single local FoundationDB 7.3.81 server, optional SQLite, synthetic providers and installed package. No hosted CI, live traffic, replicated failure or power-loss result.",
+    "These are logical operation counts. They do not measure disk I/O, latency, throughput or production tenant capacity.",
+    "This archive precedes the final documentation and evidence. Source identity covers the verified runtime code and examples."
+  ]
+}

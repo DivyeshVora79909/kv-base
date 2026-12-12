@@ -27,3 +27,16 @@ export function checkKvKey(key) {
 }
 
 export const compareKvKeys = (left, right) => Buffer.compare(Buffer.from(left), Buffer.from(right));
+
+/** Bound simultaneous point reads without losing positional absence evidence. */
+export async function readBatches(tx, keys) {
+  const values = [];
+  for (let start = 0; start < keys.length; start += 128) {
+    const batch = keys.slice(start, start + 128);
+    const rows = await tx.getMany(batch);
+    if (!Array.isArray(rows) || rows.length !== batch.length)
+      throw Object.assign(Error('Incomplete point read'), {code:'CORRUPT_STATE'});
+    values.push(...rows);
+  }
+  return values;
+}

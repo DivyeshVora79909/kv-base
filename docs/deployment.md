@@ -6,8 +6,9 @@ concurrent. SQLite is an optional serialized engine adapter. The reusable APIs a
 specified in [api.md](api.md); gates and actual limits are in
 [checkpoints.md](checkpoints.md) and the [handoff](../CONTEXT.md).
 
-Use Node24+ and the locked dependencies (`npm ci`). Fresh local evidence uses
-Node26.12.0, FoundationDB npm binding2.0.1/API720 and official client/server7.3.81.
+Start with a fresh namespace and the same catalog on each subsequent open.
+Use Node 24+ and the locked dependencies (`npm ci`). Local verification uses
+Node 24.22.1, FoundationDB npm binding 2.0.1, API 720 and client/server 7.3.81.
 Install the compatible native client library on the Linux host and supply an
 explicit cluster file. Set the native library search path when required. The
 application namespace is a distinct operator-selected prefix in that cluster.
@@ -54,10 +55,13 @@ After bootstrap, call `start({host:'127.0.0.1',port:8080})`. A service manager c
 an operator-owned ordinary ESM entry module that imports these functions and the
 private configuration; no custom application CLI is needed. Handle SIGTERM/SIGINT
 with `await runtime.close()`. The runtime registers HTTP admission before reading
-JSON or upload bytes, then drains admitted work before maintenance. With the
-partitioned queue, successful commits signal local workers. The timer wakes for
+JSON or upload bytes, then drains admitted work before maintenance. Successful commits
+signal local workers for the affected operation and state. The timer wakes for
 the next due root or the next reconciliation, by default every 60 seconds.
-Set `workerIntervalMs: 0` to disable automatic dispatch. Periodic repair visits
+The default `maxJobs: 1` admits one job. Increase it to allow independent
+queues to make progress while a provider is busy. The built-in scheduler
+permits up to four concurrent queues. Set `workerIntervalMs: 0` to disable
+automatic dispatch. Periodic repair visits
 the registered roots. The separate startup integrity audit still scans sources
 and files. Optional [signed webhooks](api.md#authenticated-webhook-inbox) use
 the same scheduling and shutdown boundary.
@@ -137,20 +141,3 @@ counters exclude disk amplification, network framing and replication. No larger
 capacity, multi-host writer, server-failure or power-loss guarantee follows from
 these small local fixtures. Online migration, recurrence, frontend and full domain
 suites retain separate gates.
-
-## Upgrade from the original state-only queue
-
-The default `effectModels()` changes the prepared catalog identity. On an
-existing deployment use `effectModels({legacyQueue:true})` or
-`pipelineDefinition({legacyQueue:true})` with the original application
-definition to retain the old storage layout, manual drain and 250 ms polling
-default. Keep the previously enrolled policy and original bootstrap request for
-receipt recovery. Review the new owner rule even when using the old layout.
-Editing a parent group's records now requires changing the ownership graph.
-The [pipeline example](../examples/pipeline.mjs) separates the parent group
-that grants access from the child group that owns writable records.
-
-The partitioned queue, pinned quotas and webhook inbox require a matching new
-catalog. Use a fresh namespace for a new deployment. Existing generation
-rebuilds use the same catalog and cannot convert old data across identities.
-There is no automatic migration. The upgrade never rewrites old namespaces.

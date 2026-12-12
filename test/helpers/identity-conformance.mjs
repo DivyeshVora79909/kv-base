@@ -14,8 +14,8 @@ const field = field => ({ field });
 const schema = properties => ({ type: 'object', additionalProperties: false, properties, required: Object.keys(properties) });
 export function catalogDefinition() {
   return { name: 'identity-witness', version: '1', models: {
-    Ledger: { schema: schema({ name: { type: 'string' } }), access: { orders: {} }, indexes: [{ version: '1', partitionFields: ['anchor', 'owner'], orderFields: ['at'], roles: { anchor: 'id', owner: 'id', at: 'integer' }, inputs: { amount: 'integer' }, aggregates: { total: { monoid: 'sum', input: 'amount' } } }] },
-    Entry: { schema: schema({ anchor: { type: 'string' }, at: { type: 'string' }, amount: { type: 'string' } }), references: [{ slot: 'anchor', field: 'anchor', targets: ['Ledger'], many: false, onDelete: 'reject' }], access: { orders: {} }, memberships: [{ slot: 'main', index, partition: [field('anchor'), { header: 'owner' }], order: [field('at')], inputs: { amount: field('amount') }, onMissing: 'reject' }] },
+    Ledger: { schema: schema({ name: { type: 'string' } }), access: true, indexes: [{ version: '1', partitionFields: ['anchor', 'owner'], orderFields: ['at'], roles: { anchor: 'id', owner: 'id', at: 'integer' }, inputs: { amount: 'integer' }, aggregates: { total: { monoid: 'sum', input: 'amount' } } }] },
+    Entry: { schema: schema({ anchor: { type: 'string' }, at: { type: 'string' }, amount: { type: 'string' } }), references: [{ slot: 'anchor', field: 'anchor', targets: ['Ledger'], many: false, onDelete: 'reject' }], access: true, memberships: [{ slot: 'main', index, partition: [field('anchor'), { header: 'owner' }], order: [field('at')], inputs: { amount: field('amount') }, onMissing: 'reject' }] },
   } };
 }
 export function graph() {

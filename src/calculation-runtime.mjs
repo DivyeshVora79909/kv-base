@@ -1,6 +1,6 @@
 import { validateRecord, projectRecord } from './catalog.mjs';
 import { normalizeScope } from './index-declaration.mjs';
-import { loadPathSources, pathsForModel } from './reference-path.mjs';
+import { loadPathSources } from './reference-path.mjs';
 import { generatedId, producerId } from './calculation-identity.mjs';
 import { canonical, fingerprint, decodeDomain, freezeDeep, fail } from './values.mjs';
 import { sourceKey } from './keys.mjs';
@@ -110,7 +110,7 @@ export async function resolveProducer(tx,catalog,tenant,anchor,rule) {
       const slot='resolve:'+fingerprint([id,selector]);
       pathReads.set(slot,{slot,kind:'field',sourceId:id,selector});
     };
-    for(const selector of pathsForModel(catalog,template.model)) {
+    for(const selector of catalog.models[template.model].paths) {
       let current=template;
       for(const hop of selector.path) {
         const ref=catalog.models[current.model].references.find(rule=>rule.slot===hop.reference);

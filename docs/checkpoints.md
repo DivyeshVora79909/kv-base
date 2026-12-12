@@ -1,15 +1,32 @@
 # Checkpoints and acceptance gates
 
-**R1–R5, optional SQLite D1, D1F, D2a, D2b, D3, D4 and D5 are accepted.**
-The post-D5 review corrections are accepted on2026-11-19:606 tests passed on
-Node24.22.1 with the real native backend and installed release; see the corrective
-gate below. The durable primary is FoundationDB. One Node service accepts writes and may
-execute disjoint transactions concurrently through the ordered transactional KV
-adapter. SQLite remains an optional serialized adapter. This roadmap starts from `8f337cd`, which includes
-fixture-authorized reads and mutations. R1–R5 supersede the pending named-view,
-single-order-field and dedicated-access-view plan. Accept a gate only after its
-witnesses run against the implementation. The [API guide](api.md) records executable
-contracts and the [handoff](../CONTEXT.md) records the last accepted revision.
+## Current format and design review
+
+**Accepted 2026-12-12.** The [verified changes](evidence/2026-12-12-current-format.json)
+based on `de4f305` passed all 640 tests on Node 24.22.1 with a local
+FoundationDB 7.3.81 cluster, SQLite and a packed installation. No tests were
+skipped or cancelled. The [handoff](../CONTEXT.md) summarizes current decisions.
+Earlier results below describe the code that was tested at each checkpoint.
+
+- Use one effect queue layout, one tagged value and receipt format, and
+  structural owner queries. A first source mutation initializes the generation
+  marker even when composed inside an adapter transaction. Unsupported data
+  and missing generation metadata fail closed.
+- The catalog compiles owner slots and path selectors. Independent reads at
+  the same depth share a batch. Unchanged relations stay guarded without
+  writes. Claim swaps and joint repairs remain atomic.
+- The first schedule builds both views bottom-up. Active handlers reserve
+  worker slots while other groups can use remaining capacity. Tests cover
+  blocked providers, shutdown, an offline tenant and recovery.
+- In memory, inserting 512 more records into a 512-record partition used
+  10,315 individual gets compared with 26,489 before, with five batch reads
+  each. Editing 128 records sharing a parent reduced staged writes from
+  2,971 to 2,459. Both comparisons preserved independently checked results.
+  Disk speed, production capacity and live delivery remain unmeasured.
+
+The R1–R5, D1, D1F, D2a, D2b, D3, D4, D5 and post-D5 gates are accepted.
+FoundationDB is the primary adapter. One writable Node service can execute
+disjoint transactions concurrently. SQLite is an optional serialized adapter.
 
 ## Grouped indexes and runtime scheduling
 
@@ -32,8 +49,7 @@ Twenty-six added tests cover the following changes.
   stale and invalid events, restart and automatic dispatch through a running
   FoundationDB service are exercised with synthetic providers.
 
-The [upgrade guide](deployment.md#upgrade-from-the-original-state-only-queue)
-covers existing deployments. Live delivery, alternate signature formats,
+Live delivery, alternate signature formats,
 replication, power loss, large-scale measurements and cross-catalog migration
 remain outside these results.
 
@@ -47,8 +63,7 @@ remain outside these results.
 | JS-P4b.1 | Private-by-default fixture policy, owner-DAG scope and action grants. Migration verification at `f67e6d5` recorded 171 passing tests. |
 | JS-P4b.2 | Source hydration, same-snapshot owner-stream merge, incoming reads and atomic authorized mutations. Verification at `8f337cd` recorded 206 passing tests. |
 
-The earlier counts describe their original test runs. The baseline uses public view
-names, scalar order domains and dedicated per-model access orders. See the
+The earlier counts describe their original test runs. See the
 [migration evidence](evidence/2026-11-14-migration.json),
 [JS-P4b.2 evidence](evidence/2026-11-14-js-p4b2.json) and
 [checkpoint history at 8f337cd](https://github.com/DivyeshVora79909/kv-base/blob/8f337cdfe0ef0c33c0aac175b84eb22e4932fdf9/docs/checkpoints.md).
@@ -353,8 +368,7 @@ The hosted workflow adds a mandatory real-backend/release job, verifies native
 Debian artifact digests and rejects skips. Its exact helper path was verified
 locally; hosted execution is separate evidence. See
 [corrective evidence](evidence/2026-11-19-review-corrections.json).
-Ordinary V8 historical rows remain readable but lost old alias information is
-unrecoverable. Binary graph traversal-order changes can cause extra writes.
+Binary graph traversal-order changes can cause extra writes.
 Schema compatibility is conservative type exclusion, not arbitrary satisfiability.
 Paged checks remain bounded complete scans. Live delivery, replication, power loss,
 remote TLS/hosting and larger capacity remain separate acceptance obligations.

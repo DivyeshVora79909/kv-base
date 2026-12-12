@@ -13,7 +13,7 @@ const str={type:'string'};
 const schema=properties=>({type:'object',properties,required:Object.keys(properties),additionalProperties:false});
 const payload=schema({account:str,amount:str,status:{enum:['paid','refunded','invalid']}});
 const catalog=prepareCatalog({name:'webhook-example',version:'1',models:{
-  Payment:{access:{orders:{}},schema:schema({account:str,amount:str,status:{enum:['pending','paid','refunded']},revision:str})},
+  Payment:{access:true,schema:schema({account:str,amount:str,status:{enum:['pending','paid','refunded']},revision:str})},
   Webhook:webhookModel({targets:['Payment'],payload}),
 }});
 const event=(sequence='1',status='paid')=>({eventId:'receipt-'+sequence,sequence,targetId:'payment',payload:{account:'acct',amount:'60',status}});

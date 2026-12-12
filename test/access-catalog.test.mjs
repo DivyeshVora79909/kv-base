@@ -1,76 +1,104 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { prepareCatalog } from '../src/catalog.mjs';
-import { fingerprint } from '../src/values.mjs';
+import { indexId } from '../src/index-declaration.mjs';
+import { authorizedDefinition, movementIndex } from '../examples/authorized.mjs';
+
+const signature = ['Entry', ['account','owner'], ['created']];
+const view = indexId(signature);
 function definition() {
-  return { name:'access', version:'1', contracts:{ordered:{version:'1',partition:['id'],order:'integer',inputs:{},aggregates:{}}}, views:{created:{contract:'ordered'},effective:{contract:'ordered'}}, models:{
-    Entry:{schema:{type:'object',properties:{owner:{type:'string'},account:{type:'string'}},additionalProperties:false},memberships:[{slot:'created',view:'created',partition:[{header:'owner'}],order:{header:'createdAt'},inputs:{},onMissing:'skip'}],access:{orders:{created:{view:'created',slot:'created',ownerPartition:0}}}},
-    Private:{managed:true,schema:{type:'object',properties:{},additionalProperties:false}}
+  return {name:'access',version:'1',models:{
+    Entry:{
+      schema:{type:'object',properties:{owner:{type:'string'},account:{type:'string'}},additionalProperties:false},
+      indexes:[{version:'1',partitionFields:signature[1],orderFields:signature[2],
+        roles:{owner:'id',account:'id',created:'integer'},inputs:{},aggregates:{}}],
+      memberships:[{slot:'created',index:signature,partition:[{field:'account'},{header:'owner'}],
+        order:[{header:'createdAt'}],inputs:{},onMissing:'skip'}],
+      access:true,
+    },
+    Private:{managed:true,schema:{type:'object',properties:{},additionalProperties:false}},
   }};
 }
-const rejected = change => { const d=definition(); change(d); assert.throws(()=>prepareCatalog(d)); };
-test('access metadata is immutable and shared contracts support dedicated views',()=>{
+const plan = d => prepareCatalog(d).models.Entry.ownerPlans[view];
+
+test('owner plans pin trusted structural positions and immutable membership slots',()=>{
+  const d=definition(), prepared=plan(d);
+  d.models.Entry.memberships[0].partition.reverse();
+  assert.equal(prepared.ownerPartition,1);
+  assert.equal(plan(d).ownerPartition,0);
+  assert.ok(Object.isFrozen(prepared.slots));
+  assert.deepEqual(Object.keys(prepared.slots),['created']);
+});
+
+test('private by default, explicit model access and managed read opt-in are distinct',()=>{
+  const d=definition(), enabled=prepareCatalog(d);
+  delete d.models.Entry.access;
+  const hidden=prepareCatalog(d);
+  assert.equal(hidden.models.Entry.access,null);
+  assert.equal(hidden.models.Entry.ownerPlans[view],undefined);
+  assert.notEqual(hidden.identity,enabled.identity);
+  d.models.Private.access=true;
+  assert.equal(prepareCatalog(d).models.Private.access,true);
+});
+
+test('only explicit access opt-in is accepted, including on models without indexes',()=>{
+  for (const value of [false,null,[],{},'true',{orders:{}},{orders:{created:{view,slot:'created',ownerPartition:1}}}]) {
+    const d=definition(); d.models.Private.access=value;
+    assert.throws(()=>prepareCatalog(d),{code:'INVALID_CATALOG'});
+  }
+});
+
+test('a body owner, constant, duplicate owner role or wrong domain never grants a read plan',()=>{
+  for (const selector of [{field:'owner'},{constant:'owner'}]) {
+    const d=definition(); d.models.Entry.memberships[0].partition[1]=selector;
+    assert.equal(plan(d),undefined);
+  }
   const d=definition();
-  d.models.Entry.memberships.push({...structuredClone(d.models.Entry.memberships[0]),slot:'effective',view:'effective'});
-  d.models.Entry.access.orders.effective={view:'effective',slot:'effective',ownerPartition:0};
-  const p=prepareCatalog(d);
-  assert.equal(p.models.Private.access,null);
-  assert.deepEqual(p.models.Entry.access,d.models.Entry.access);
-  assert.ok(Object.isFrozen(p.models.Entry.access.orders.created));
-  d.models.Entry.access.orders.created.ownerPartition=8;
-  assert.equal(p.models.Entry.access.orders.created.ownerPartition,0);
-  assert.equal(p.models.Entry.memberships[0].onMissing,'skip');
+  d.models.Entry.memberships[0].partition[0]={header:'owner'};
+  assert.equal(plan(d),undefined);
+  const wrong=definition(); wrong.models.Entry.indexes[0].roles.owner='string';
+  assert.equal(plan(wrong),undefined);
 });
-test('composite partition preserves other typed roles',()=>{
-  const d=definition(); d.contracts.ordered.partition=['string','id','boolean'];
-  d.models.Entry.memberships[0].partition=[{field:'account'},{header:'owner'},{constant:true}];
-  d.models.Entry.access.orders.created.ownerPartition=1;
-  assert.equal(prepareCatalog(d).models.Entry.access.orders.created.ownerPartition,1);
+
+test('repeated slots reuse the tree, ambiguous owner positions disable the read plan',()=>{
+  const d=definition(), bindings=d.models.Entry.memberships;
+  bindings.push({...structuredClone(bindings[0]),slot:'another'});
+  assert.deepEqual(Object.keys(plan(d).slots),['created','another']);
+  bindings[1].partition.reverse();
+  assert.equal(plan(d),null);
 });
-test('private default, point-only opt-in and managed read opt-in are distinct',()=>{
-  const d=definition(); delete d.models.Entry.access;
-  const p=prepareCatalog(d); assert.equal(p.models.Entry.access,null);
-  assert.equal(p.identity,fingerprint({representationVersion:2,declaration:d,monoids:{},validators:{}}));
-  assert.equal(Object.hasOwn(p.definition.models.Entry,'access'),false);
-  d.models.Entry.access={orders:{}};
-  assert.notEqual(prepareCatalog(d).identity,p.identity);
-  d.models.Private.access={orders:{}};
-  assert.deepEqual(prepareCatalog(d).models.Private.access,{orders:{}});
-  d.models.Entry.managed=true; d.models.Entry.access=definition().models.Entry.access;
-  assert.ok(prepareCatalog(d).models.Entry.managed);
+
+test('shared business index enables only slots carrying the actual source owner',()=>{
+  const d=definition(), bindings=d.models.Entry.memberships;
+  bindings.push({...structuredClone(bindings[0]),slot:'business',partition:[{field:'account'},{field:'owner'}]});
+  assert.deepEqual(Object.keys(plan(d).slots),['created']);
 });
-test('access identity is stable under key order and pins query names',()=>{
-  const a=definition(),b=definition();
-  b.models.Entry.access.orders.created={ownerPartition:0,slot:'created',view:'created'};
-  assert.equal(prepareCatalog(a).identity,prepareCatalog(b).identity);
-  b.models.Entry.access.orders={renamed:b.models.Entry.access.orders.created};
-  assert.notEqual(prepareCatalog(a).identity,prepareCatalog(b).identity);
+
+test('authorized activity shares one structural tree with private corrections',()=>{
+  const catalog=prepareCatalog(authorizedDefinition()), id=indexId(movementIndex);
+  assert.equal(catalog.models.movement.memberships.length,3);
+  assert.equal(catalog.models.movement.ownerPlans[id].ownerPartition,1);
+  assert.equal(catalog.models.correction.ownerPlans[id],undefined);
+  assert.ok(catalog.models.correction.memberships.some(binding=>binding.view===id));
 });
-test('body owner, constant owner, duplicate owner roles and wrong domain reject',()=>{
-  rejected(d=>{d.models.Entry.memberships[0].partition=[{field:'owner'}];});
-  rejected(d=>{d.models.Entry.memberships[0].partition=[{constant:'owner'}];});
-  rejected(d=>{d.contracts.ordered.partition=['string'];});
-  rejected(d=>{d.contracts.ordered.partition.push('id');d.models.Entry.memberships[0].partition.push({header:'owner'});});
-});
-test('mixed models, extra slots and duplicate order aliases reject',()=>{
-  rejected(d=>{d.models.Private.memberships=structuredClone(d.models.Entry.memberships);});
-  rejected(d=>{d.models.Entry.memberships.push({...d.models.Entry.memberships[0],slot:'second'});});
-  rejected(d=>{d.models.Entry.access.orders.alias={...d.models.Entry.access.orders.created};});
-});
-test('malformed access metadata and missing bindings reject',()=>{
-  for(const change of [
-    ...[null,[],{}].map(value=>d=>{d.models.Entry.access=value;}),
-    d=>{d.models.Entry.access.extra=true;},
-    ...[null,[],'x'].map(value=>d=>{d.models.Entry.access.orders=value;}),
-    d=>{d.models.Entry.access.orders={'':{view:'created',slot:'created',ownerPartition:0}};},
-    ...[null,[],'x'].map(value=>d=>{d.models.Entry.access.orders.created=value;}),
-    d=>{d.models.Entry.access.orders.created.extra=true;},
-    ...['view','slot','ownerPartition'].map(key=>d=>{delete d.models.Entry.access.orders.created[key];}),
-    d=>{d.models.Entry.access.orders.created.view='missing';},
-    d=>{d.models.Entry.access.orders.created.slot='missing';},
-    d=>{d.models.Entry.access.orders.created.view='effective';},
-    ...[-1,1,0.5,'0',null,true].map(value=>d=>{d.models.Entry.access.orders.created.ownerPartition=value;}),
-    d=>{d.models.Entry.access.orders.created.view={};},
-    d=>{d.models.Entry.access.orders.created.slot='';}
-  ]) rejected(change);
+
+test('documented owner query updates a self-owned movement and rejects a parent edit',async()=>{
+  const engine=await import('../src/index.mjs'), example=await import('../examples/authorized.mjs');
+  const catalog=prepareCatalog(example.authorizedDefinition()), store=engine.createMemoryStore();
+  await engine.mutate(store,catalog,'tenant',example.authorizedRecords().map(record=>({type:'put',record})));
+  await store.transact(tx=>tx.set('fixture-authority/tenant',example.authorityDefinition()));
+  const getAuthority=async tx=>engine.prepareAuthority(catalog,await tx.get('fixture-authority/tenant'));
+  const context={tenant:'tenant',actor:'alice'};
+  const {records}=await engine.readAuthorized(store,catalog,context,
+    {model:'movement',index:movementIndex,partition:['resource'],limit:10},{getAuthority});
+  assert.deepEqual(records.map(r=>r.id),['add','use']);
+  const update=record=>engine.mutateAuthorized(store,catalog,context,[{type:'put',record}],{getAuthority});
+  records[0].data.label='renamed';
+  assert.deepEqual(await update(records[0]),{applied:1});
+  records[1].data.label='blocked';
+  await assert.rejects(update(records[1]),{code:'FORBIDDEN'});
+  const incoming=await engine.readIncomingAuthorized(store,catalog,context,
+    {targetId:'resource',model:'movement',slot:'resource',limit:10},{getAuthority});
+  assert.deepEqual(incoming.records.map(r=>r.data.label),['renamed','use']);
+  await engine.checkStore(store,catalog,'tenant');
 });

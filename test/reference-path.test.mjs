@@ -235,3 +235,51 @@ test('R3 managed contributors project authored paths and move actual and zero-ou
   issue.data.invoiceId='A';await mutate(store,catalog,'tenant',[put(issue)]);await verifyComputed('7','0',true);
   generator.data.enabled=false;issue.data.invoiceId='B';await mutate(store,catalog,'tenant',[put(generator),put(issue)]);await verifyComputed('0','0',false);
 });
+
+test('path projection reads independent parents together and deduplicates shared and absent targets',async()=>{
+  const {catalog,store}=fixture(), children=[], parents=[];
+  for(let i=0;i<260;i++) {
+    const id='issue-'+i;
+    parents.push(record(id,'Issue',{invoiceId:i%2?'A':'missing',day:String(i)}));
+    for(let j=0;j<2;j++)children.push(record(id+'-'+j,'Tax',{issueId:id,priority:'p',amount:'2'}));
+  }
+  await store.transact(async tx=>{
+    for(const row of [record('A','Invoice'),...parents]) await tx.set(sourceKey('tenant',row.id),row);
+  });
+  await store.read(async tx=>{
+    const batches=[], metrics={};
+    const facts=await loadPathSources({getMany(keys){batches.push(keys);return tx.getMany(keys);}},catalog,'tenant',children,metrics);
+    assert.deepEqual(batches.map(batch=>batch.length),[128,128,4,2]);
+    assert.equal(new Set(batches.flat()).size,262);
+    assert.equal(metrics.pathReads,262);
+    assert.ok(tx.inspect().guards.some(g=>g.key===sourceKey('tenant','missing')&&!g.exists));
+    for(const [i,child] of children.entries()){
+      const rows=projectRecord(catalog,child,facts);
+      if(Math.floor(i/2)%2)assert.deepEqual(rows.map(r=>r.partition),[['A'],['A','visible']]);
+      else assert.deepEqual(rows,[]);
+    }
+  });
+});
+
+test('joint parent batches index staged edges once per reference and retain every projected child',async()=>{
+  const {definition,store}=fixture();
+  delete definition.models.Invoice.calculations;
+  for(const index of definition.models.Invoice.indexes) index.validators=[];
+  const catalog=prepareCatalog(definition);
+  const rows=Array.from({length:64},(_,i)=>[
+    record('invoice-'+i,'Invoice'),
+    record('issue-'+i,'Issue',{invoiceId:'invoice-'+i,day:String(i)}),
+    record('tax-'+i,'Tax',{issueId:'issue-'+i,amount:String(i+1),priority:'p'}),
+  ]);
+  const changes=rows.flat().toReversed().map(put);
+  const result=await mutate(store,catalog,'tenant',changes);
+  assert.equal(result.referenceWork.reverseVisits,2*changes.length);
+  assert.equal(result.changedMemberships,128);
+  await checkStore(store,catalog,'tenant');
+  await store.read(async tx=>{
+    for(let i=0;i<rows.length;i++){
+      const root=await readRoot(tx,catalog,{tenant:'tenant',index:business,partition:['invoice-'+i]});
+      assert.equal(root.aggregates.balance,BigInt(i+1));
+    }
+  });
+});

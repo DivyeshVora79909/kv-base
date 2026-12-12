@@ -197,12 +197,12 @@ test('representation identities reject incompatible state atomically',async()=>{
 
 
 test('authorized owner heads merge composite order tuples and equal-key ties within budgets',async()=>{
-  const structural=['Entry',['group','owner'],['major','minor']],view=indexId(structural);
+  const structural=['Entry',['group','owner'],['major','minor']];
   const definition={name:'composite-owner-merge',version:'2',models:{Entry:{
     schema:schema({group:str,major:integer,minor:integer,amount:integer,label:str}),
     indexes:[{version:'1',partitionFields:structural[1],orderFields:structural[2],roles:{group:'id',owner:'id',major:'integer',minor:'integer'},inputs:{amount:'integer'},aggregates:{sum:{monoid:'sum',input:'amount'}}}],
     memberships:[{slot:'main',index:structural,partition:[field('group'),{header:'owner'}],order:[field('major'),field('minor')],inputs:{amount:field('amount')},onMissing:'reject'}],
-    access:{orders:{tuple:{view,slot:'main',ownerPartition:1}}},
+    access:true,
   }}};
   const catalog=prepareCatalog(definition),store=createMemoryStore();
   const records=[['z','u','2'],['a','g','2'],['late','g','9'],['early','u','1'],['hidden','x','0']].map(([id,owner,minor])=>({...fact(id,'g',minor,1),owner}));
@@ -212,7 +212,7 @@ test('authorized owner heads merge composite order tuples and equal-key ties wit
   const authority=prepareAuthority(catalog,{tenant:'t',principals:[principal('t','tenant',[]),administrator,principal('g','group',['t'],{Entry:['read']}),principal('u','user',['g']),principal('x','user',['g'])]});
   const options={getAuthority:async()=>authority,maxStreams:3,maxCandidates:8,maxRefills:8,maxNodeVisits:20,maxReadBytes:100000,maxOutputBytes:100000};
   const expected=records.filter(r=>['u','g'].includes(r.owner)).toSorted((a,b)=>tuple([BigInt(a.data.major),BigInt(a.data.minor)],[BigInt(b.data.major),BigInt(b.data.minor)])||text(a.id,b.id));
-  const query={model:'Entry',order:'tuple',partition:['g'],limit:10};
+  const query={model:'Entry',index:structural,partition:['g'],limit:10};
   assert.deepEqual((await readAuthorized(store,catalog,{tenant:'t',actor:'u'},query,options)).records,expected);
   assert.deepEqual((await readAuthorized(store,catalog,{tenant:'t',actor:'u'},{...query,range:{lower:{value:[5n,2n]},upper:{value:[5n,2n]}}},options)).records,expected.filter(r=>r.data.minor==='2'));
   await assert.rejects(readAuthorized(store,catalog,{tenant:'t',actor:'u'},query,{...options,maxCandidates:0}),{code:'WORK_LIMIT'});

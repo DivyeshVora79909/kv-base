@@ -132,3 +132,25 @@ test('local stored node metadata is checked before descent',async()=>{
     await store.read(tx=>tx.get(rootKey(catalog,scope)));
   }
 });
+
+test('each AVL edit reads a touched node at most once through rotations and successor removal',async()=>{
+  const store=createMemoryStore(), rows=new Map();
+  async function edit(key,remove=false,amount=key) {
+    const value=occurrence(key,key,amount), seen=new Set();
+    await store.transact(async tx=>{
+      const tracked={...tx,get(name) {
+        if(name.startsWith('node/')) {
+          assert.ok(!seen.has(name),'duplicate node read in one edit');
+          seen.add(name);
+        }
+        return tx.get(name);
+      }};
+      if(remove) { assert.equal(await treeDelete(tracked,catalog,value),true); rows.delete(key); }
+      else { await treePut(tracked,catalog,value); rows.set(key,value); }
+    });
+    await store.read(tx=>verify(tx,[...rows.values()]));
+  }
+  for(const n of [5,1,3,10,8,7,9,6,4,2,11,12]) await edit(n);
+  await edit(7,false,-57);
+  for(const n of [5,8,1,3,9,7,10,11,6,12,2,4]) await edit(n,true);
+});

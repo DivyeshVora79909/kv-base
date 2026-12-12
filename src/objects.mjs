@@ -15,7 +15,7 @@ const maxObjectBytes = 256 * 1024 * 1024;
 export function objectModel() {
   return { schema: { type: 'object', additionalProperties: false, required: ['state', 'bytes', 'sha256'], properties: {
     state: { enum: ['pending', 'ready'] }, bytes: { type: 'integer', minimum: 0, maximum: maxObjectBytes }, sha256: { type: 'string', pattern: '^[a-f0-9]{64}$' },
-  } }, access: { orders: {} } };
+  } }, access: true };
 }
 
 function fields(value, allowed, required = allowed) {

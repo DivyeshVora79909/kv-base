@@ -13,9 +13,10 @@ queue summaries to choose work across resources. Its global views live in
 memory and are rebuilt from durable roots. [Signed webhook events](docs/api.md#authenticated-webhook-inbox)
 use the same queue machinery.
 
-**Upgrading an existing deployment?** The default effect catalog changed and
-writes now require control of the owner. Read the [upgrade notes](docs/deployment.md#upgrade-from-the-original-state-only-queue)
-before opening an existing store.
+Start with a fresh namespace. Models are private unless they opt in with
+`access: true`. Owner reads use a structural index. A group can grant actions
+without granting the right to edit its own records. The
+[authorized example](examples/authorized.mjs) shows the distinction.
 
 Use Node 24 or newer.
 
@@ -57,14 +58,10 @@ authenticated HTTP routes are implemented. The [pipeline example](examples/pipel
 shares one ordinary catalog for ledger calculations, typed object attachments and
 private provider delivery. Signed complete offline backup/restore, restore fencing,
 explicit bootstrap, draining shutdown and a checked self-hosted Linux source release
-are implemented. Fresh D5 verification passed526 tests, zero failed/skipped, including
-an extracted, locked-install subprocess start/stop/reopen.
-
-Post-D5 review corrections passed606 tests with zero skips/failures on Node24.22.1
-against a real FoundationDB target and an installed release. R1–R5, D1–D5 and
-corrective verification are recorded in the
-[handoff](CONTEXT.md) and [checkpoint evidence](docs/checkpoints.md). Primary-target
-tests require an owned FoundationDB cluster and its native client library:
+are implemented. Verification covers a packed, locked
+installation and a local FoundationDB cluster. The [handoff](CONTEXT.md) and
+[checkpoint evidence](docs/checkpoints.md) record the tested scope and results.
+Primary-target tests require an owned FoundationDB cluster and its native client library.
 
 ```sh
 KV_BASE_FDB_CLUSTER_FILE=/path/to/fdb.cluster npm test
@@ -78,7 +75,7 @@ a checked extracted package after its locked `npm ci`; see
 Hosted CI additionally runs `node test/helpers/verified-environment.mjs`, creating
 its own native cluster and locked installed release and rejecting skipped tests.
 Run that same helper locally with absolute `KV_BASE_FDB_SERVER` and
-`KV_BASE_FDB_CLI` paths to the verified7.3.81 artifacts and its native library path.
+`KV_BASE_FDB_CLI` paths to the verified 7.3.81 artifacts and its native library path.
 MIT licensed; see [LICENSE](LICENSE).
 [.nvmrc](.nvmrc) selects the Node 24 baseline. Hosted CI results are separate from
 this local verification. Live provider delivery, replicated failure, power loss,

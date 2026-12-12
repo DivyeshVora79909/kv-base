@@ -11,7 +11,7 @@ const binding=(slot,index,partition)=>({slot,index,partition,order:[field('major
 const row=(id,owner,minor,group='hot')=>({id,tenant:'t',owner,model:'Entry',createdAt:'1',data:{group,major:'5',minor:String(minor),amount:'1',label:id}});
 function definition(){return {name:'lifecycle',version:'1',models:{
   Ledger:{schema:schema({}),indexes:[business,owned].map(index=>({version:'1',partitionFields:index[1],orderFields:index[2],roles:Object.fromEntries([...index[1],...index[2]].map(role=>[role,['major','minor'].includes(role)?'integer':'id'])),inputs:{amount:'integer'},aggregates:{total:{monoid:'sum',input:'amount'}}}))},
-  Entry:{schema:schema({group:str,major:integer,minor:integer,amount:integer,label:str}),memberships:[binding('business',business,[field('group')]),binding('owned',owned,[field('group'),{header:'owner'}])],access:{orders:{}}},
+  Entry:{schema:schema({group:str,major:integer,minor:integer,amount:integer,label:str}),memberships:[binding('business',business,[field('group')]),binding('owned',owned,[field('group'),{header:'owner'}])],access:true},
 }};}
 function graph(){const principal=(id,kind,parents,resources={},admin=false)=>({id,kind,parents,active:true,grants:{admin,resources}});return {tenant:'t',principals:[principal('t','tenant',[]),principal('admin','user',['t'],{},true),principal('g','group',['t'],{Entry:['read','create','update','delete']}),principal('u','user',['g']),principal('x','user',['g'])]};}
 async function setup(policy=graph()){
@@ -201,7 +201,7 @@ test('authorized continuation excludes string-domain owner bindings from its ind
   const signature=['Entry',['owner','stringRole'],['major','minor']],definition={name:'owner-domain-witness',version:'1',models:{Entry:{
     schema:schema({group:str,major:integer,minor:integer,amount:integer,label:str}),
     indexes:[{version:'1',partitionFields:signature[1],orderFields:signature[2],roles:{owner:'id',stringRole:'string',major:'integer',minor:'integer'},inputs:{amount:'integer'},aggregates:{total:{monoid:'sum',input:'amount'}}}],
-    memberships:[binding('good',signature,[{header:'owner'},{constant:'u'}]),binding('bad',signature,[{constant:'u'},{header:'owner'}])],access:{orders:{}},
+    memberships:[binding('good',signature,[{header:'owner'},{constant:'u'}]),binding('bad',signature,[{constant:'u'},{header:'owner'}])],access:true,
   }}};
   const catalog=prepareCatalog(definition),engine=createEngine({catalog,store:createMemoryStore(),tenant:'t'});
   await engine.mutate([row('a','u',1),row('b','u',1)].map(record=>({type:'put',record})));
@@ -246,4 +246,17 @@ test('retirement failure reports pending cleanup after successful activation and
   assert.equal((await engine.inspect()).generation,1);assert.deepEqual(await sources(engine),before);await engine.check();
   assert.ok((await store.read(tx=>tx.scan({prefix:allNodesPrefix(catalog,'t')}))).length);
   failCleanup=false;assert.ok((await engine.retire()).removed>0);assert.deepEqual(await store.read(tx=>tx.scan({prefix:allNodesPrefix(catalog,'t')})),[]);await engine.check();
+});
+
+test('missing generation metadata cannot silently reopen an initialized catalog at generation zero',async()=>{
+  const {engine,store}=await setup();
+  await engine.rebuild();
+  const active=(await snapshot(store)).find(row=>row.key.startsWith('engine/')&&row.key.endsWith('/active'));
+  assert.equal(active.value.generation,1);
+  await store.transact(tx=>tx.delete(active.key));
+  const before=await snapshot(store);
+  await assert.rejects(engine.inspect(),{code:'CORRUPT_STATE'});
+  await assert.rejects(engine.mutate([{type:'put',record:row('new','u',1)}]),{code:'CORRUPT_STATE'});
+  await assert.rejects(engine.rebuild(),{code:'CORRUPT_STATE'});
+  assert.deepEqual(await snapshot(store),before);
 });

@@ -5,7 +5,7 @@ const schema = (properties, required = Object.keys(properties)) => ({
   type: 'object', properties, required, additionalProperties: false,
 });
 const text = { type:'string' };
-const access = { orders:{} };
+const access = true;
 const amount = { inputs:{ delta:'integer' }, aggregates:{
   balance:{ monoid:'sum', input:'delta' }, history:{ monoid:'prefix', input:'delta' },
 } };

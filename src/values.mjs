@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { Serializer, Deserializer, deserialize } from 'node:v8';
+import { Serializer, Deserializer } from 'node:v8';
 import { isDeepStrictEqual } from 'node:util';
 import { copyKvData } from './kv-data.mjs';
 
@@ -142,7 +142,7 @@ export function encodeKvData(value) {
 export function decodeKvData(bytes) {
   if (!(bytes instanceof Uint8Array)) fail('INVALID_VALUE', 'Expected encoded bytes');
   const encoded = Buffer.from(bytes);
-  if (!encoded.subarray(0, valueHeader.length).equals(valueHeader)) return copyKvData(deserialize(encoded));
+  if (!encoded.subarray(0, valueHeader.length).equals(valueHeader)) fail('INVALID_VALUE', 'Unsupported KV value format');
   const decoder = new ValueDeserializer(encoded.subarray(valueHeader.length)); decoder.readHeader(); return copyKvData(decoder.readValue());
 }
 

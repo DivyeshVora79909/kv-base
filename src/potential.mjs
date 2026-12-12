@@ -1,6 +1,6 @@
 import { canonical, fingerprint, decodeDomain, compareDomain, fail } from './values.mjs';
 import { projectRecord } from './catalog.mjs';
-import { rootKey, nodeKey, occurrenceToken, potentialOwnerKey, sourceKey } from './keys.mjs';
+import { rootKey, nodeKey, occurrenceToken, potentialOwnerKey } from './keys.mjs';
 import { treeGet, treePut, treeDelete } from './tree.mjs';
 import { normalizeRange, belowRange, aboveRange } from './range.mjs';
 import { normalizeScope } from './index-declaration.mjs';
@@ -34,8 +34,7 @@ function inventory(catalog,tenant,outputs,sources) {
   return {ids,occurrences};
 }
 export async function outputPathSources(tx,catalog,tenant,outputs,overrides=new Map()) {
-  const keys=new Map([...overrides].map(([id,record])=>[sourceKey(tenant,id),record]));
-  return loadPathSources({get:key=>keys.has(key)?keys.get(key):tx.get(key)},catalog,tenant,outputs.map(output=>output.record));
+  return loadPathSources(tx,catalog,tenant,outputs.map(output=>output.record),{},overrides);
 }
 export async function replacePotential(tx,catalog,tenant,producerId,oldOutputs,newOutputs,{oldSources=new Map()}={}) {
   decodeDomain('id',tenant);decodeDomain('id',producerId);

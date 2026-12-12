@@ -84,23 +84,6 @@ async function result(records, meter, limits) {
   return { records };
 }
 
-function ownerPlan(catalog, model, query) {
-  if (query.index !== undefined) {
-    if (query.order !== undefined) invalid();
-    const index = resolveIndex(catalog, query.index), contract = index.contract;
-    const compatible = model.memberships.flatMap(membership => {
-      if (membership.view !== index.view) return [];
-      const positions = membership.partition.flatMap((selector, position) => selector.header === 'owner' && selector.path === undefined ? [position] : []);
-      return positions.length === 1 && contract.partition[positions[0]] === 'id' ? [{ membership, position: positions[0] }] : [];
-    });
-    if (!compatible.length || new Set(compatible.map(binding => binding.position)).size !== 1) invalid();
-    return { view: index.view, ownerPartition: compatible[0].position, slots: new Set(compatible.map(binding => binding.membership.slot)) };
-  }
-  if (typeof query.order !== 'string' || !own(model.access.orders, query.order)) invalid();
-  const plan = model.access.orders[query.order];
-  return { ...plan, slots: new Set([plan.slot]) };
-}
-
 /** Point lookup uses the same tenant, source validation and record policy as
  * indexed and reverse reads. Absent and unreadable points return an empty page. */
 export async function readPointAuthorized(store, catalog, context, query, options = {}) {
@@ -131,7 +114,7 @@ export async function readAnchorSummaryAuthorizedInTransaction(tx, catalog, requ
   const partition = fixed.query.partition.map((value, position) => decodeDomain(index.contract.partition[position], value));
   const { context, limits, query } = fixed, meter = work(tx, limits);
   const scope = await authority(tx, catalog, context, limits, meter);
-  const readTx = { get: async key => (await meter.fetch([key], key.startsWith('node/')))[0] };
+  const readTx = { getMany: keys => meter.fetch(keys), get: async key => (await meter.fetch([key], key.startsWith('node/')))[0] };
   const target = { tenant: scope.tenant, index: index.signature, partition };
   if (publication.memberModel) {
     if (query.anchorId !== undefined || typeof query.memberId !== 'string') invalid();
@@ -168,16 +151,19 @@ export async function readAnchorSummaryAuthorizedInTransaction(tx, catalog, requ
 /** Same-snapshot owner merge. Heads and iterator paths survive each heap pop;
  * no cross-request continuation or visible rank is implied. */
 export async function readAuthorized(store, catalog, context, query, options = {}) {
-  const fixed = prepare(context, query, options, ['model', 'order', 'index', 'partition', 'range', 'limit']);
+  const fixed = prepare(context, query, options, ['model', 'index', 'partition', 'range', 'limit']);
   return store.read(tx => readAuthorizedInTransaction(tx, catalog, fixed.context, fixed.query, fixed.limits));
 }
 
 export async function readAuthorizedInTransaction(tx, catalog, requestContext, requestQuery, options = {}) {
-  const fixed = prepare(requestContext, requestQuery, options, ['model', 'order', 'index', 'partition', 'range', 'limit']);
+  const fixed = prepare(requestContext, requestQuery, options, ['model', 'index', 'partition', 'range', 'limit']);
   const { context, query, limits } = fixed, meter = work(tx, limits);
   const scope = await authority(tx, catalog, context, limits, meter);
   const model = resource(catalog, scope, query.model);
-  const plan = ownerPlan(catalog, model, query), contract = catalog.views[plan.view].contract;
+  if (query.index === undefined) invalid();
+  const { view, contract } = resolveIndex(catalog, query.index);
+  const plan = model.ownerPlans[view];
+  if (!plan) invalid();
   if (!Array.isArray(query.partition) || query.partition.length !== contract.partition.length - 1) invalid();
   const partition = []; let position = 0;
   contract.partition.forEach((domain, index) => { partition.push(index === plan.ownerPartition ? null : decodeDomain(domain, query.partition[position++])); });
@@ -226,7 +212,7 @@ export async function readAuthorizedInTransaction(tx, catalog, requestContext, r
       });
       // Every candidate is validated against complete source facts before model,
       // membership and permission filters. Other contributors share this stream.
-      if (validatedSource.model !== query.model || !plan.slots.has(node.slot)) continue;
+      if (validatedSource.model !== query.model || !own(plan.slots, node.slot)) continue;
       if (validatedSource.owner !== item.partition[plan.ownerPartition]) corrupt();
       if (!record) corrupt();
       push({ ...item, head: node, record });

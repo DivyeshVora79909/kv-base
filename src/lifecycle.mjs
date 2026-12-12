@@ -11,7 +11,7 @@ import { resolveRequestAuthority, permits } from './authority.mjs';
 import { treeReadWindow } from './read-window.mjs';
 import { normalizeRange, containsRange, compareKey } from './range.mjs';
 import { normalizeScope, resolveIndex } from './index-declaration.mjs';
-import { sourcePrefix, catalogKey, reservationPrefix } from './keys.mjs';
+import { sourcePrefix, catalogKey, reservationPrefix, activeGenerationKey, initialGeneration } from './keys.mjs';
 import { assertJson, canonical, decodeDomain, fingerprint, fail } from './values.mjs';
 
 const bytes=value=>Buffer.byteLength(canonical(value));
@@ -44,7 +44,7 @@ export function createEngine(configuration){
   const {store,catalog,tenant,limits:configured={}}=configuration;
   if(!(store?.capabilities?.serialized||store?.capabilities?.serializable)||typeof store.read!=='function'||typeof store.transact!=='function'||!catalog?.models)fail('INVALID_ENGINE','A serializable transactional store and prepared catalog are required');
   decodeDomain('id',tenant);const caps=limits(configured),tag=canonical(tenant);
-  const activeKey=`engine/v1/${tag}/${catalog.identity}/active`,generationBase=`generation/v1/${tag}/${catalog.identity}/`;
+  const activeKey=activeGenerationKey(catalog,tenant),generationBase=`generation/v1/${tag}/${catalog.identity}/`;
   const ids=[catalog.identity,fingerprint(['internal-potential-avl-v1',catalog.identity]),fingerprint(['internal-route-interval-avl-v1',catalog.identity])];
   const owned=[...['root','node','incoming','claim'].flatMap(kind=>ids.map(id=>`${kind}/${tag}/${id}/`)),`reactive/v1/${tag}/${catalog.identity}/`,`routes/v1/${tag}/${catalog.identity}/`];
   const isOwned=key=>typeof key==='string'&&owned.some(prefix=>key.startsWith(prefix));
@@ -56,10 +56,15 @@ export function createEngine(configuration){
     decodeDomain('id',context.tenant);decodeDomain('id',context.actor);
     if(context.tenant!==tenant)fail('FORBIDDEN','Context belongs to another engine tenant');return structuredClone(context);
   }
-  async function state(tx){
+  async function state(tx,initialize=false){
     const [value,identity]=await tx.getMany([activeKey,catalogKey(tenant)]);
     if(identity!==undefined&&identity!==catalog.identity)fail('CATALOG_MISMATCH','Store catalog differs');
-    if(value===undefined)return {catalog:catalog.identity,generation:0,retired:[]};
+    if(value===undefined){
+      if(identity!==undefined)fail('CORRUPT_STATE','Missing active generation for initialized catalog');
+      const initial=initialGeneration(catalog);
+      if(initialize)await tx.set(activeKey,initial);
+      return initial;
+    }
     if(Object.keys(value).length!==3||value.catalog!==catalog.identity||!natural(value.generation)||!Array.isArray(value.retired)||new Set(value.retired).size!==value.retired.length||value.retired.some(g=>!natural(g)||g>=value.generation))fail('CORRUPT_STATE','Invalid active generation');
     return value;
   }
@@ -109,8 +114,7 @@ export function createEngine(configuration){
   async function transact(callback, options = {}) {
     const touched = subscribers.size ? new Map() : undefined;
     const result = await store.transact(async tx => {
-      const current = await state(tx);
-      if (await tx.get(activeKey) === undefined) await tx.set(activeKey, current);
+      const current = await state(tx,true);
       const mapped = transaction(tx, current.generation);
       return callback(touched ? Object.freeze({ ...mapped, [stagedRoots]: touched }) : mapped,
         { generation:current.generation, catalog, tenant });

@@ -1,15 +1,9 @@
 # Engine API guide
 
-Function contracts below describe the extracted Node implementation. Numeric test
-counts and evidence links in historical checkpoint paragraphs describe the pinned
-predecessor package, not fresh kv-base acceptance. Current acceptance belongs to
-[CONTEXT](../CONTEXT.md); remaining work belongs to [checkpoints](checkpoints.md).
-
-JS-P1 and JS-P2 supply prepared index contracts/bindings, an independent flat source
-oracle, exact monoids, a transactional memory adapter and augmented AVL mutation/read
-functions. JS-P3a internal staging/routing primitives are accepted; JS-P3b.1 full-snapshot reference is accepted; JS-P3b.2 incremental reactive
-settlement and JS-P4a raw batched windows are accepted for the local volatile adapter.
-This package is not a replacement server.
+Use one prepared catalog for validation, indexing, authorization, calculations
+and background work. The [handoff](../CONTEXT.md) describes the current release.
+[Checkpoints](checkpoints.md) preserve the scope and results of earlier runs.
+See [deployment](deployment.md) for the self-hosted Node service.
 
 Use Node 24+ and `npm ci` at the repository root. There is no custom command parser;
 `npm test` uses the standard Node test runner. From the repository-root Node REPL:
@@ -72,7 +66,7 @@ payload-only edits perform no occurrence writes. Prepared catalogs expose
 `representationVersion: 2`, included in identity; mutations and authorized requests
 reject incompatible catalog state. Privileged transaction tree primitives assume
 caller-established catalog identity. R5 supplies explicit lifecycle opening/rebuild.
-The older named-view scalar fixtures remain regression witnesses. Reference paths,
+Low-level scalar views remain available for internal calculations and tests. Reference paths,
 structural owner publication and the lifecycle are described in the accepted R3–R5 contracts.
 
 ### Grouped orderings and bulk writes
@@ -122,10 +116,11 @@ Membership `onMissing: 'skip' | 'reject'` governs absent edges/terminal values;
 invalid present values and mismatched target types always reject.
 
 `projectRecord(catalog,record,sourcesMap?)` accepts an explicit tenant-local Map
-keyed by source ID for path dependencies. The transactional writer point-loads the
-finite dependencies, stages all source commands before projecting the final graph,
-and finds untouched contributors through old incoming entries and staged final
-edges. It retains original/final occurrences across repeated settlement stages.
+keyed by source ID for path dependencies. The writer groups independent
+parent reads at each level into batches of at most 128 keys. A shared or missing
+target gets one probe per projection. It stages all commands before projecting
+the final graph. It finds untouched contributors through committed incoming
+entries and a temporary lookup of staged edges per model and reference slot. It retains original/final occurrences across repeated settlement stages.
 Their changes route to subscribers within the same atomic transaction. Managed
 potential templates register authored path dependencies, including target existence
 while actual outputs are absent. Hydration charges path reads to the request budget.
@@ -136,7 +131,7 @@ Mutation diagnostics add `referenceWork: {pathReads,reverseVisits,scannedKeys}`.
 Incoming prefix scans and attempt-local graph enumeration remain real work; no
 whole-transaction logarithmic claim follows from an AVL path. Independent full
 checking detects omitted reverse edges; every mutation does not detect every possible
-pre-existing omission. Durable graph storage and concurrency remain deferred.
+pre-existing omission.
 
 ## Current functions
 
@@ -149,8 +144,9 @@ pre-existing omission. Durable graph storage and concurrency remain deferred.
   for a complete supplied snapshot. Partial data is not proof of full-store integrity.
 - `mutate(store, catalog, tenant, changes, options?)`: atomically apply
   `{ type: 'put', record }` / `{ type: 'delete', id }` commands, one per source ID.
-  Reconcile memberships, reverse references and unique claims against the final graph;
-  release old claims before acquisition so joint swaps work. `model` and `createdAt`
+  Resolve memberships, reverse references and claims against the final graph.
+  Verify old facts and final owners once per key. Joint swaps work in either
+  command order. Unchanged claims and references stay guarded without writes. `model` and `createdAt`
   are immutable on update. Return changed-source/membership counts, touched tree scopes
   and adapter metrics. Reactive catalogs also return `settlement` metrics; see below.
   The optional `beforeCommit` fault hook runs before publication.
@@ -439,11 +435,9 @@ on one handle queue; another handle/process receives `STORAGE_CONFLICT` before e
 when the writer reservation is held. Reads, absent points and empty ranges stay
 protected across awaits. UTF-8 BLOB keys support embedded NUL and exact binary bounds;
 scans use SQLite bounds and merge the touched overlay. Values use a versioned V8
-codec, preserving BigInts, cycles, bytes and view backing identities. New writes use
-tagged view-aware V8 encoding; existing ordinary V8 values/receipts remain readable.
-Alias information already lost by an older writer cannot be reconstructed.
-Unknown formats reject; cross-runtime
-format migration is not provided. `readOnly: true` supplies coherent inspection
+codec preserving BigInts, cycles, bytes and view backing identities.
+Both durable adapters require tagged values and receipts. Untagged bytes
+fail with `CORRUPT_STATE`, including during FoundationDB checkpoint validation. `readOnly: true` supplies coherent inspection
 snapshots with `serialized: false` and cannot back the engine facade.
 
 `store.transact(callback, {receipt: {id, digest}, verifyReplay, beforeCommit,
@@ -511,18 +505,12 @@ an active User administrator. `resolveAuthority(prepared, { tenant, actor })` re
 a branded scope for an active actor. `permits(scope, record, action)` checks an
 opted-in model, tenant, action grant and owner scope; it does not validate the source.
 
-Models are private by default. Optional declaration:
-
-```js
-access: { orders: { effective: { view: 'ownerEffective', slot: 'main', ownerPartition: 0 } } }
-```
-
-Legacy named orders select a dedicated model/slot view; structural owner queries
-derive compatible memberships directly as described in R4 below. The owner position must be domain
-`id` and project the trusted `owner` header exactly once. Other partition positions
-may use arbitrary supported typed roles; do not assume a fixed two-role layout.
-Unknown options, ambiguous views/slots, body-field owner substitutes and malformed
-owner positions reject at preparation.
+Models are private by default. Add `access: true` to enable authorized
+operations on a model. Action grants and owner scope still apply.
+Catalog preparation derives eligible owner query plans directly from structural
+memberships. An owner role must use the trusted source owner header exactly
+once with domain `id`. Conflicting positions make the query ineligible.
+The same tree may include contributions from other slots and private models.
 
 Read and explicitly granted Use include self, strict descendants and immediate
 Group parents. Create, Update and Delete require self or strict descendants.
@@ -540,9 +528,8 @@ table. Graph work is `O(V+E)` plus grant validation and canonical sorting. Resol
 one actor walks its reachable descendants/edges and direct parents, and copies its
 effective grants. The prepared graph is immutable fixture input: request
 wrappers must obtain current authority within their transaction; a long-lived
-handle is not a revocation or current-session guarantee. Adding access declarations
-changes catalog identity; use an explicit fresh store until lifecycle activation
-is implemented.
+handle is not a revocation or current-session guarantee. Changing access declarations
+changes the catalog identity. Use a fresh namespace for a different catalog.
 
 ## JS-P4b.2 authorized request composition
 
@@ -570,7 +557,7 @@ const getAuthority = async tx => engine.prepareAuthority(catalog,
   await tx.get('fixture-authority/tenant'));
 const context = { tenant: 'tenant', actor: 'alice' };
 const page = await engine.readAuthorized(store, catalog, context,
-  { model: 'movement', order: 'effective', partition: ['resource'], limit: 10 },
+  { model: 'movement', index: example.movementIndex, partition: ['resource'], limit: 10 },
   { getAuthority });
 page.records.map(record => record.id); // ['add', 'use']
 const changed = structuredClone(page.records[0]);
@@ -584,11 +571,11 @@ await engine.checkStore(store, catalog, 'tenant');
 ```
 
 `readAuthorized(store, catalog, context, query, options)` accepts exactly
-`{ model, order, partition, range?, limit }` for legacy named orders, or the
-structural `index` alternative described in R4 below. `order` names the model's prepared
-access order, and `partition` supplies the **non-owner** roles in their declared
-order. The request cannot supply an owner partition. `range` uses the scalar or
-complete typed cuts of `treeAggregate`; explicit null/undefined ranges reject.
+`{ model, index, partition, range?, limit }`. The `index` value is
+`[declaringModel, partitionFields, orderFields]`. Supply only **non-owner**
+roles in `partition` in their declared order. Authority supplies the owner.
+A range uses typed tuple cuts, including `[value]` for one order role.
+Explicit null or undefined ranges reject.
 `limit` is a finite nonnegative safe integer. There is no filtered rank parameter.
 Private models or missing Read grants reject with `FORBIDDEN`.
 
@@ -682,9 +669,7 @@ production identity/session enforcement remain outside this checkpoint.
 
 ## Structural owner queries and explicit anchor publication (R4)
 
-Models still require explicit `access: { orders: {} }` to opt in to ordinary
-fixture actions. Structural reads do not require an access-order alias or a
-separate view. The requested model's membership must bind exactly one `id`
+Enable authorized actions with `access: true` on the model. The requested model's membership must bind exactly one `id`
 partition role to its own trusted `{ header: 'owner' }`. Bindings to a body field
 or a related record's owner do not qualify. All qualifying membership slots must
 place that header in the same role position. Other typed partition values remain
@@ -781,8 +766,11 @@ limits are `maxSources`,
 `mutateAuthorized`, `readAuthorized` and `check` methods after activation.
 The prepared catalog, authoritative sources and host policy keys stay shared;
 only derived index/reference/claim/route/potential/reservation namespaces rotate.
-Generation zero adopts existing compatible state. Every operation checks catalog
-identity. Authorized contexts for another tenant reject before provider or data I/O.
+A fresh namespace begins at generation zero. Every operation checks the
+catalog identity. First writes through either the engine or the transaction-level
+mutation API create the same active generation marker. An initialized catalog
+with a missing marker fails closed. Use engine methods for all work in a
+lifecycle-managed namespace. Authorized contexts for another tenant reject before provider or data I/O.
 Raw adapter writes bypass this lifecycle boundary and remain privileged.
 
 `engine.window({index,partition,range?,limit},{cursor?,limits?})` returns a raw
@@ -1055,7 +1043,11 @@ The index needs a minimum integer aggregate named by `due` (default `nextDue`).
 Use distinct nonempty resource names. A smaller integer subscription priority
 breaks ties in wake times. Equal groups take turns. `run({maxJobs})` must limit
 its work, recheck the source transactionally, and return `{outcomes}`. Handlers
-share the total job budget across at most `concurrency` ready roots. A synchronous
+share the total job budget across at most `concurrency` ready roots. A root
+can have one active handler. The scheduler serializes decisions and lets the
+handlers run independently. Manual dispatch awaits its own handlers.
+Automatic dispatch reserves a share of the budget per worker, leaving slots
+for later arrivals. `stop()` drains admitted handlers. A synchronous
 optional `capacity({groups,count,nextDue,wake,now,resource,maxJobs})` may return
 a smaller integer budget down to zero. Empty or failed work backs off for
 `retryMs` (default 1000). `onError` receives a code. The host bounds callback I/O.
@@ -1300,9 +1292,9 @@ must pass before ingress. Credentials and provider secrets never persist as plai
 `runtime.start({host?,port?,workerIntervalMs?,maxJobs?})` owns one listener and a
 bounded worker schedule. Defaults are loopback, ephemeral port, a 60-second
 repair interval and one job per dispatch. Local commits wake the dispatcher
-immediately. Zero interval disables automatic worker admission. Explicit legacy
-queue catalogs use the previous 250 ms polling default. Workers can progress
-alongside unrelated requests and uploads.
+immediately. Zero interval disables automatic worker admission.
+With `maxJobs` above one, up to four independent roots can run concurrently.
+Workers can progress alongside unrelated requests and uploads.
 HTTP health
 uses runtime readiness:200 for ready/ok,503 for unavailable/stopped/uninitialized.
 It contains no target, secret or diagnostic fields. `runtime.health()` is also an
