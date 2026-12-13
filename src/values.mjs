@@ -196,7 +196,8 @@ function hasBinaryBacking(value, seen = new WeakSet()) {
   seen.add(value);
   if (value instanceof Map) for (const [key, entry] of value) if (hasBinaryBacking(key, seen) || hasBinaryBacking(entry, seen)) return true;
   if (value instanceof Set) for (const entry of value) if (hasBinaryBacking(entry, seen)) return true;
-  return Object.values(value).some(entry => hasBinaryBacking(entry, seen));
+  // Match copyKvData's traversal, including a structured-cloned Error.cause.
+  return Object.getOwnPropertyNames(value).some(key => hasBinaryBacking(value[key], seen));
 }
 /** Retain ordinary no-op semantics; binary graphs also compare their observable
  * aliases, offsets and full backing bytes. Codec traversal order can stage writes. */

@@ -1,0 +1,109 @@
+{
+  "checkpoint": "Design review, queue isolation, provider recovery and binary value preservation",
+  "date": "2026-12-13",
+  "baseRevision": "948139055cb531dc536eb831963755e846cf033d",
+  "baselineTests": {
+    "total": 738,
+    "passed": 738,
+    "failed": 0,
+    "skipped": 0,
+    "cancelled": 0
+  },
+  "runtime": {
+    "node": "v24.22.1",
+    "npm": "11.9.0",
+    "platform": "linux",
+    "arch": "x64",
+    "sqlite": "3.53.4"
+  },
+  "sourceIdentity": {
+    "revision": "948139055cb531dc536eb831963755e846cf033d+verified-worktree",
+    "sourceHash": "fee0dd239d70190a5d84d1c87679a4df863dada33b6d5c77471261013a27ac96",
+    "lockHash": "d12b9b2e3c0f04faf380c321a41c8e10a189f1f1fe8411d4c7bb92899cce4599",
+    "catalogIdentity": "e7e678f4e1f0c30d385d32a6a7dd853a52b0ab82c0c53efbb5e3c0b65d2f6551"
+  },
+  "candidateTree": "c7b790bb5532d83edeebed7364ef4cc4eae6a125",
+  "gitTrees": {
+    "src": "6aae3f1f94c207486e5b1927cd3470b53291a423",
+    "test": "c4e65aa7afbdd74ed7af25c0220a2ad96803e7be",
+    "examples": "0405edea7da0bd9a207755d85ec918af7524f029"
+  },
+  "native": {
+    "server": "FoundationDB 7.3 (v7.3.81)\nsource version d40f65d20e4ac102c788e9bdec4160c1c1306dd3\nprotocol fdb00b073000000",
+    "cli": "FoundationDB CLI 7.3 (v7.3.81)\nsource version d40f65d20e4ac102c788e9bdec4160c1c1306dd3\nprotocol fdb00b073000000"
+  },
+  "tests": {
+    "total": 745,
+    "passed": 745,
+    "failed": 0,
+    "skipped": 0,
+    "cancelled": 0
+  },
+  "commands": [
+    "node test/helpers/verified-environment.mjs",
+    "git diff --cached --check"
+  ],
+  "environment": "KV_BASE_FDB_SERVER and KV_BASE_FDB_CLI selected FoundationDB 7.3.81 with its native client library. The runner packed the release, installed the locked dependencies, checked the package manifest and ran npm test against a temporary isolated database.",
+  "regressions": [
+    "A failed prefix count backed off while a healthy tenant dispatched with one worker. The failed queue ran again at the retry boundary.",
+    "Memory, SQLite and FoundationDB retained a changed backing byte outside the visible typed range in an Error cause.",
+    "SQLite and FoundationDB kept an unproven absence unknown, rejected a mismatched incarnation before sending and applied a subsequent safe retry. A supported manual lookup now supplies its recovery epoch.",
+    "An unanswered restore reservation left the pending domain record intact without dispatch."
+  ],
+  "additionalChecks": {
+    "execution": "Five standalone scripts supplied separately with this review. Each ran with node --input-type=module on stdin from the checkout and from the installed package root. Outputs were identical. Counts below describe one pass.",
+    "scriptSha256": {
+      "authority.mjs": "714551088dffc9dcb2baf99f015092b8c7cb95a782c42ee005ee1cb266fe2832",
+      "causal.mjs": "dc7a407a27fac3207f7540a964463f2f1f3b157470fb9264840bb5a8ef2ab64d",
+      "links.mjs": "613de968e2573f9eae03f3dd551eb74d5c0431215095d2cb8134e723a97c9e5f",
+      "owner.mjs": "2d8215224f80baacc15e11b24243a364bfb08b2480c63e76168d97b5221f3f8b",
+      "recovery.mjs": "6c1b503aa413cc1d26df09bacb52aeccda7bf2581cb607ef6d52aa9811af13ec"
+    },
+    "authority": {
+      "method": "Three groups with all 512 directed link graphs under each of four parent assignments. Compare incremental support against transitive reachability. Compare the full store before and after each rejection.",
+      "parentMasks": [
+        0,
+        1,
+        3,
+        7
+      ],
+      "accepted": 100,
+      "cycleRollbacks": 1948,
+      "pointPermissions": 300
+    },
+    "causal": {
+      "method": "All 512 directed three-producer graphs with direct reads, interval reads and mixed reads. Vary positions, amounts, enabled flags and command order. Compare with a separate dependency evaluator and check the complete snapshot on rejection.",
+      "acyclic": 75,
+      "cycleRollbacks": 1461
+    },
+    "links": {
+      "method": "Two incoming layouts, two generation histories and all 27 ways to retain, move or delete three children during parent deletion. Add a composite order one source at a time, compare the original root and audit each result.",
+      "valid": 32,
+      "blocked": 76,
+      "checks": 108
+    },
+    "owner": {
+      "method": "Three populated partitions including NUL and Unicode ties, 37 possible ranges per order component. Compare with plain filters, integer and UTF-8 sorting and set intersection on original records.",
+      "records": 213,
+      "readableOwners": 23,
+      "rangeQueries": 4107,
+      "continuationPages": 500,
+      "distinctIntersections": 48
+    },
+    "recovery": {
+      "method": "Inject a failure immediately before each staged set or delete, and at the final commit hook of one SQLite cascade. Compare the complete logical inventory and check all source-derived state. Reopen after each staged failure and after the successful retry.",
+      "sets": 38,
+      "deletes": 5,
+      "beforeCommit": 1,
+      "retryResult": "-45",
+      "retrySources": 10,
+      "retryTrees": 7,
+      "retryOccurrences": 10
+    }
+  },
+  "limits": [
+    "Finite local checks do not prove all possible declarations, schedules or histories.",
+    "Provider tests use local transports. No live delivery, payment, object provider, multi-host failover or million-tenant benchmark was performed.",
+    "No new storage format or changes to physical transaction limits, graph representation, history retention, range folding or maintenance policy."
+  ]
+}

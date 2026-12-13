@@ -102,8 +102,46 @@ witness('D3 unknown without lookup never resends and unsupported jobs isolate wi
 witness('D3 authoritative absence retries the same original identity, and stale completion cannot apply a superseded lease',async t=>{
   const f=await fixture(t);await f.accept('missing');const a=f.worker('a'),b=f.worker('b'),token=await a.claim('effect:missing'),started=await a.start(token);f.advance(11);
   const recovery=await b.claim('effect:missing',true);const stale=await a.recordResult(token,started.attemptId,{status:'accepted',providerId:'stale-observation'});assert.equal(stale.current,false);assert.equal((await f.source('missing')).data.status,'pending');
-  const observed=await f.provider.lookup({operationId:started.effect.data.providerOperationId,secret:Buffer.from('private-provider-secret')});assert.equal(observed.status,'absent');await b.recordResult(recovery,started.attemptId,observed);await b.runOne('effect:missing');
+  const observed=await f.provider.lookup({operationId:started.effect.data.providerOperationId,secret:Buffer.from('private-provider-secret'),fence:recovery.epoch});assert.equal(observed.status,'absent');await b.recordResult(recovery,started.attemptId,observed);await b.runOne('effect:missing');
   const ledger=await f.server.ledger();assert.equal(ledger.length,1);assert.equal(ledger[0].value.operationId,started.effect.data.providerOperationId);assert.equal(ledger[0].value.deliveries,1);assert.equal((await independentlyCheckStarts(f)).length,2);
+});
+
+witness('D3 an absent reply cannot requeue a current send or bypass recovery proof', async t => {
+  const f = await fixture(t);
+  await f.accept('fence');
+  let sends = 0;
+  const provider = { ...f.provider, async send() { sends++; return { status: 'absent' }; } };
+  await f.accept('other');
+  const mismatched = f.worker('other', { resend: {
+    ...provider, lookup: async ({ fence }) => ({ status: 'absent', fence, incarnation: 'unrelated' }),
+  } });
+  assert.equal((await mismatched.runOne('effect:other')).state, 'unknown');
+  assert.equal(sends, 0);
+  const sender = f.worker('first', { resend: provider });
+  const id = 'effect:fence';
+  assert.equal((await sender.runOne(id)).state, 'unknown');
+  await sender.runOne(id);
+  assert.equal(sends, 1);
+  const { attemptId } = (await f.source(id)).data;
+  f.advance(11);
+  const recovery = f.worker('recovery');
+  const token = await recovery.claim(id, true);
+  assert.equal(token.claimed, true);
+  for (const proof of [{}, { fence: '1' }, { fence: token.epoch, incarnation: 'unrelated' }]) {
+    const observed = await recovery.recordResult(token, attemptId, { status: 'absent', ...proof });
+    assert.equal(observed.state, 'unknown');
+    assert.equal((await f.source(id)).data.state, 'unknown');
+  }
+  for (const capabilities of [{}, { safeRetryAfterAbsent: 'false' }]) {
+    const unsafe = f.worker('recovery', { resend: { ...provider, capabilities } });
+    await unsafe.recordResult(token, attemptId, { status: 'absent', fence: token.epoch });
+    assert.equal((await f.source(id)).data.state, 'unknown');
+  }
+  assert.equal((await independentlyCheckStarts(f)).length, 2);
+  assert.equal((await recovery.reconcile(id)).state, 'pending');
+  await recovery.runOne(id);
+  assert.equal((await f.source(id)).data.state, 'applied');
+  assert.equal((await independentlyCheckStarts(f)).length, 3);
 });
 
 witness('D3 key and credential rotation preserves pinned revision; revocation and request tampering prevent fresh starts',async t=>{

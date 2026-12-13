@@ -77,6 +77,16 @@ export function registerKvConformance(name, open, { receipts = false } = {}) {
       await store.transact(tx => tx.set(key, exact), { beforeCommit: ({ changes }) => { published = changes; } }); assert.deepEqual(published, []);
     }
   });
+  run('a binary update inside a non-enumerable Error cause survives no-op detection', async store => {
+    const key = 'source/failure';
+    const error = new Error('provider', { cause: new Uint8Array(new ArrayBuffer(8), 2, 2) });
+    await seed(store, [[key, error]]);
+    const next = await store.read(tx => tx.get(key));
+    new Uint8Array(next.cause.buffer)[0] = 42;
+    await store.transact(tx => tx.set(key, next));
+    const saved = await store.read(tx => tx.get(key));
+    assert.equal(new Uint8Array(saved.cause.buffer)[0], 42);
+  });
   run('shared and resizable backing reject atomically through nested views and containers', async store => {
     const shared = new SharedArrayBuffer(16), values = [new Uint8Array(shared), { nested: new Set([new DataView(shared)]) }];
     if (typeof ArrayBuffer.prototype.resize === 'function') { const resizable = new ArrayBuffer(16, { maxByteLength: 32 }); values.push(resizable, new Map([['tracking', new Uint8Array(resizable)]])); }

@@ -22,6 +22,24 @@ test('D5 restored pending preflight adopts a higher durable external fence befor
   await runtime.worker().runOne(original.id);const admitted=await attempts(runtime);assert.deepEqual(admitted.map(row=>row.data.epoch).sort((a,b)=>BigInt(a)<BigInt(b)?-1:1),['1','11']);assert.equal((await source(runtime,'floor')).data.state,'delivered');assert.equal((await f.provider.ledger())[0].value.minimumFence,'11');assert.equal((await f.provider.ledger())[0].value.deliveries,1);assert.equal(f.provider.stats().starts,1);await runtime.engine.check();
 });
 
+test('D5 a missing restore reservation reply never falls through to send', { skip }, async t => {
+  const f = await fixture(t);
+  await f.accept(f.runtime, 'old');
+  const { runtime } = await f.prepare(await f.backup());
+  let calls = 0;
+  const worker = runtime.worker({ brevo: {
+    ...f.providers.brevo,
+    async reserveRestore() { calls++; },
+    async send() { calls++; return { status: 'accepted', providerId: 'unexpected' }; },
+  } });
+  const result = await worker.runOne('effect:old');
+  assert.equal(calls, 1);
+  assert.equal(result.state, 'unknown');
+  assert.equal((await source(runtime, 'old')).data.state, 'pending');
+  assert.equal((await attempts(runtime)).length, 1);
+  await runtime.engine.check();
+});
+
 test('D5 restored unfenced non-idempotent pending isolates while freshly accepted current-incarnation work can execute',{skip},async t=>{
   const f=await fixture(t);await f.accept(f.runtime,'old');const original=await source(f.runtime,'effect:old'),backup=await f.backup();await f.runtime.worker().runOne(original.id);
   const prepared=await f.prepare(backup),runtime=prepared.runtime,registry={brevo:createEmailProvider({protocol:'brevo',baseUrl:f.provider.baseUrl})},worker=runtime.worker(registry);

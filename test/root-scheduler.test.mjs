@@ -122,6 +122,38 @@ test('failed group backs off independently, a capacity callback bounds the total
   await a.engine.check();await b.engine.check();
 });
 
+test('a failed due-count read cannot monopolize the only worker or lose its retry', async t => {
+  const now = { time: 1 }, a = await fixture('a', now), b = await fixture('b', now), errors = [];
+  await a.accept('first');
+  await b.accept('second');
+  let unavailable = true;
+  const flaky = {
+    ...a.engine,
+    read: fn => a.engine.read(tx => fn({
+      get(key) {
+        if (unavailable && key.startsWith('node/')) throw Error('node unavailable');
+        return tx.get(key);
+      },
+    })),
+  };
+  const scheduler = createRootScheduler({
+    subscriptions: [
+      ...effectSubscriptions(flaky, a.worker).map(entry => ({ ...entry, priority: -1 })),
+      ...effectSubscriptions(b.engine, b.worker),
+    ],
+    concurrency: 1, clock: a.clock, retryMs: 10, onError: e => errors.push(e),
+  });
+  t.after(scheduler.stop);
+  assert.deepEqual(await scheduler.dispatch(), []);
+  assert.deepEqual((await scheduler.dispatch()).map(job => job.tenant), ['b']);
+  assert.equal((await scheduler.summary()).wake, 11n);
+  assert.equal(errors.length, 1);
+  unavailable = false;
+  now.time = 11;
+  assert.deepEqual((await scheduler.dispatch()).map(job => job.tenant), ['a']);
+  assert.deepEqual(await scheduler.summary(), empty);
+});
+
 test('owner and credential start counts are independently checked and expire at the exact open boundary',async t=>{
   const now={time:100}, f=await fixture('t',now), rate={limit:2,ownerLimit:1,windowMs:10};
   for (const [id,owner] of [['one','A'],['two','A'],['three','B']])await f.accept(id,{owner,rate});

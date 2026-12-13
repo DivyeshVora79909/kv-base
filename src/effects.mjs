@@ -248,10 +248,81 @@ export function createEffectWorker({engine,custody,providers,workerId='worker',c
     const attempt=row(tenant,aid,effect.owner,'EffectAttempt',now,{...charge,effectId:effect.id,credentialId:data.credentialId,revision:data.credentialRevision,revisionId:data.revisionId,providerOperationId:data.providerOperationId,requestDigest:data.requestDigest,epoch:token.epoch,worker:token.workerId,...(incarnation===undefined?{}:{incarnation}),startedAt:String(now),state:'started'});
     const next={...effect,data:{...data,state:'started',attemptId:aid}};await save(tx,[attempt,next]);await custody.resolveForStart(tx,next);return {effect:next,attemptId:aid,credential,request,replayed:false};
   });}
+  function externalFence(result, token) {
+    if (result.incarnation !== undefined && result.incarnation !== token.incarnation) return -1n;
+    return typeof result.fence === 'string' && /^(0|[1-9][0-9]*)$/.test(result.fence)
+      ? BigInt(result.fence) : -1n;
+  }
+  // A restored operation can only reserve. Recovery can only look up.
+  // Dispatch may send after proving this lease is the exact external fence.
+  async function contactProvider(provider, effect, token, secret, request) {
+    const query = {
+      operationId: effect.data.providerOperationId, secret, fence: token.epoch, incarnation: token.incarnation,
+    };
+    const restoring = needsReservation(effect, token.incarnation);
+    const dispatch = request !== undefined;
+    const unavailable = {
+      status: 'unknown', reason: dispatch ? 'provider outcome unavailable' : 'provider lookup unavailable',
+    };
+    // Local custody failures must stay distinct from an unavailable provider.
+    const expectedIncarnations = restoring ? await predecessors(effect) : undefined;
+    try {
+      if (restoring) {
+        if (!qualified(provider)) return { status: 'unknown', reason: 'restored operation lacks incarnation reservation' };
+        return (await provider.reserveRestore({ ...query, expectedIncarnations })) || unavailable;
+      }
+      let preflight;
+      if (!dispatch || provider.capabilities?.providerFence) {
+        if (!provider.lookup) return { status: 'unknown', reason: 'provider has no authoritative lookup' };
+        preflight = await provider.lookup({ ...query });
+        if (!preflight) return unavailable;
+        if (!dispatch || preflight.status !== 'absent') return preflight;
+        const fence = externalFence(preflight, token);
+        if (fence < BigInt(token.epoch))
+          return { status: 'unknown', reason: 'original operation absence lacks exact external fence' };
+        if (fence > BigInt(token.epoch)) return preflight;
+      }
+      const result = await provider.send({ ...query, request });
+      if (!result) return unavailable;
+      if (!preflight) return result;
+      return { ...result, fence: preflight.fence,
+        ...(preflight.incarnation === undefined ? {} : { incarnation: preflight.incarnation }) };
+    } catch {
+      return unavailable;
+    } finally {
+      secret.fill(0);
+    }
+  }
+  // Every observation, including one submitted directly by a recovery worker,
+  // must prove a retry is safe before it can release the original operation.
+  function observation(effect, attempt, token, result) {
+    const restoring = needsReservation(effect, token.incarnation);
+    if (!restoring && result.status !== 'absent') return result;
+    const provider = configured(providers, effect);
+    const epoch = BigInt(token.epoch);
+    const fence = externalFence(result, token);
+    if (restoring && (!qualified(provider) || result.reserved !== true ||
+        result.incarnation !== token.incarnation || fence <= epoch))
+      return { status: 'unknown', reason: 'restore reservation evidence missing' };
+    if (result.status === 'absent') {
+      const capabilities = provider?.capabilities;
+      const recovery = token.recovery === true && epoch > BigInt(attempt.data.epoch);
+      const superseded = restoring || (capabilities?.providerFence === true && fence > epoch);
+      // A send's own epoch still permits that send. A later recovery lookup
+      // can use its own epoch, or a reservation can advance beyond the lease.
+      if (capabilities?.safeRetryAfterAbsent !== true ||
+          (result.incarnation !== undefined && result.incarnation !== token.incarnation) ||
+          (capabilities.providerFence && fence < epoch) ||
+          (!recovery && !superseded))
+        return { status: 'unknown', reason: 'provider absence does not fence obsolete starts' };
+    }
+    return result;
+  }
   async function recordResult(token,aid,result){return transaction(async(tx,incarnation)=>{
     if(token.incarnation!==incarnation)fail('RESTORE_FENCED','Completion token incarnation differs');result=ordinary(result,['status','providerId','reason','fence','incarnation','reserved'],['status']);if(!['accepted','rejected','unknown','absent'].includes(result.status))fail('INVALID_EFFECT','Invalid provider fact');
     const effect=await get(tx,token.effectId),attempt=await get(tx,aid,'EffectAttempt');if(!effect||!attempt||attempt.data.effectId!==effect.id||attempt.data.providerOperationId!==effect.data.providerOperationId||attempt.data.requestDigest!==effect.data.requestDigest)fail('CORRUPT_STATE','Provider fact has no exact start proof');
     if(!token.recovery&&(attempt.data.epoch!==token.epoch||attempt.data.worker!==token.workerId))fail('STALE_LEASE','Provider fact attempt differs from worker lease');
+    result = observation(effect, attempt, token, result);
     const now=time(clock),fid=factId(aid,result),fact=row(tenant,fid,effect.owner,'EffectFact',now,{effectId:effect.id,attemptId:aid,providerOperationId:effect.data.providerOperationId,observedAt:String(now),observerEpoch:token.epoch,...(incarnation===undefined?{}:{observerIncarnation:incarnation}),result});
     const old=await get(tx,fid,'EffectFact'),records=old?[]:[fact];if(old&&!same(old.data.result,result))fail('CORRUPT_STATE','Provider fact changed');
     records.push({...attempt,data:{...attempt.data,state:result.status==='unknown'&&attempt.data.state!=='known'?'unknown':'known'}});
@@ -280,17 +351,8 @@ export function createEffectWorker({engine,custody,providers,workerId='worker',c
     let secret;
     try{
       const provider=configured(providers,started.effect);if(!provider)fail('UNSUPPORTED_EFFECT','Dispatch provider configuration changed');
-      secret=custody.open(started.credential);const restoring=needsReservation(started.effect,token.incarnation),expectedIncarnations=restoring?await predecessors(started.effect):undefined,request=cloneData(started.request);let result;
-      try{
-        let preflight;
-        if(restoring||provider.capabilities?.providerFence){
-          preflight=restoring?(qualified(provider)?await provider.reserveRestore({operationId:started.effect.data.providerOperationId,secret,fence:token.epoch,incarnation:token.incarnation,expectedIncarnations}):{status:'unknown',reason:'restored operation lacks incarnation reservation'}):provider.lookup?await provider.lookup({operationId:started.effect.data.providerOperationId,secret,fence:token.epoch,incarnation:token.incarnation}):{status:'unknown',reason:'provider fence has no lookup'};
-          if(restoring&&(!preflight.reserved||preflight.incarnation!==token.incarnation||preflight.fence===undefined||BigInt(preflight.fence)<=BigInt(token.epoch)))preflight={status:'unknown',reason:'restore reservation evidence missing'};
-          if(preflight.status==='absent'&&(preflight.fence===undefined||BigInt(preflight.fence)<BigInt(token.epoch)))preflight={status:'unknown',reason:'original operation absence lacks exact external fence'};
-          if(restoring||preflight.status!=='absent'||BigInt(preflight.fence)>BigInt(token.epoch))result=preflight;
-        }
-        if(!result){result=await provider.send({operationId:started.effect.data.providerOperationId,request,secret,fence:token.epoch,incarnation:token.incarnation});if(preflight?.fence!==undefined)result={...result,fence:preflight.fence,...(preflight.incarnation===undefined?{}:{incarnation:preflight.incarnation})};}
-      }catch{result={status:'unknown',reason:'provider outcome unavailable'};}finally{secret.fill(0);}
+      secret = custody.open(started.credential);
+      const result = await contactProvider(provider, started.effect, token, secret, cloneData(started.request));
       const recorded=await recordResult(token,started.attemptId,result);if(recorded.current&&recorded.state==='succeeded')await applyResult(id);return {effectId:id,...recorded};
     }catch(error){throw rememberFailure(error,token);}finally{secret?.fill(0);}
   }
@@ -299,9 +361,9 @@ export function createEffectWorker({engine,custody,providers,workerId='worker',c
     let secret;
     try{
       const effect=await engine.read(tx=>get(tx,id));if(!effect)fail('CORRUPT_STATE','Recovery effect disappeared');const provider=configured(providers,effect);if(!provider)fail('UNSUPPORTED_EFFECT','Recovery provider configuration changed');
-      const sealed=await engine.read(tx=>custody.resolveForRecovery(tx,effect));secret=custody.open(sealed);const restoring=needsReservation(effect,token.incarnation),expectedIncarnations=restoring?await predecessors(effect):undefined;let result;
-      try{result=restoring?(qualified(provider)?await provider.reserveRestore({operationId:effect.data.providerOperationId,secret,fence:token.epoch,incarnation:token.incarnation,expectedIncarnations}):{status:'unknown',reason:'restored operation lacks incarnation reservation'}):provider.lookup?await provider.lookup({operationId:effect.data.providerOperationId,secret,fence:token.epoch,incarnation:token.incarnation}):{status:'unknown',reason:'provider has no authoritative lookup'};if(restoring&&(!result.reserved||result.incarnation!==token.incarnation||result.fence===undefined||BigInt(result.fence)<=BigInt(token.epoch)))result={status:'unknown',reason:'restore reservation evidence missing'};if(result.status==='absent'&&(!provider.capabilities?.safeRetryAfterAbsent||provider.capabilities.providerFence&&(result.fence===undefined||BigInt(result.fence)<BigInt(token.epoch))))result={status:'unknown',reason:'provider absence does not fence obsolete starts'};}
-      catch{result={status:'unknown',reason:'provider lookup unavailable'};}finally{secret.fill(0);}
+      const sealed = await engine.read(tx => custody.resolveForRecovery(tx, effect));
+      secret = custody.open(sealed);
+      const result = await contactProvider(provider, effect, token, secret);
       const recorded=await recordResult(token,effect.data.attemptId,result);if(recorded.current&&recorded.state==='succeeded')await applyResult(id);return {effectId:id,...recorded};
     }catch(error){throw rememberFailure(error,token);}finally{secret?.fill(0);}
   }

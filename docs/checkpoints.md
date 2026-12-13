@@ -1,5 +1,53 @@
 # Checkpoints and acceptance gates
 
+## Design review and failure recovery
+
+**Verified locally on 2026-12-13.** The installed package passed **745 tests**
+with zero failures, cancellations or skips. The unmodified checkout passed
+738 on the same setup. See the [test environment, hashes and additional
+checks](evidence/2026-12-13-vision-audit.json). These checks use the
+[design brief](../CONTEXT.md) and the later decisions on indexing and recovery.
+
+### What the review found
+
+- A tenant whose due count could not be read could monopolize the only
+  worker. Queue counts and worker failures now use the same bounded retry
+  delay. A healthy tenant ran on the next dispatch and the failed queue
+  recovered at its deadline.
+- An unproven provider absence could release a send for retry. A mismatched
+  restore identity could also authorize dispatch. The worker now separates
+  sending, lookup and restore reservation. The same proof check applies to
+  both manual and automatic results. Insufficient evidence leaves the job
+  unknown. A subsequent verified lookup can release a retry.
+- The storage comparison could lose edits to bytes outside a typed view
+  inside an error's non-enumerable cause. All three adapters now preserve
+  this change. The stored format is unchanged.
+
+### Coverage by design requirement
+
+Each row gives representative tests in `test/`. The extra finite cases
+were checked separately and do not increase the package test count.
+
+| Requirement | Evidence and limits |
+| --- | --- |
+| One write updates all dependent facts | `settlement-bulk`, `mutate`, `check-reactive`. A SQLite batch survived interruption at each of 43 writes and just before commit. Reopening after each rollback gave the original inventory. The successful retry produced the expected value of −45. |
+| Independent orderings and exact summaries | `dimensions`, `composite-order`, `monoids`, `bulk-join`, `compact-indexes`. These exercise stable slots, signed prefixes, ties, rotations, whole-root reads, bounded folds and concurrent partition reads within one commit. |
+| Changes propagate only where needed | `routes`, `settlement-bulk`, `reference-path`. Across three input layouts, 75 acyclic graphs agreed with a separate evaluator and 1,461 cyclic graphs rolled back. Topology changes still require graph checks even when values agree. |
+| References and index changes preserve integrity | `backfill`, `dimensions`, `lifecycle`. After adding one ordering, 32 legal deletion batches kept exact totals and 76 invalid ones rolled back. Both reference layouts preserved the existing root through the addition. Some changes to existing orders still require maintenance replay. |
+| Exact permissions and disclosure | `authority-store`, `authorized-mutate`, `structural-authority`, `identity-proofs`. A separate reachability model agreed on 100 valid edits. All 1,948 cyclic edits failed atomically. Transfers, references, redaction, published summaries and session revocation have dedicated tests. |
+| Sparse owner reads and ordered pages | `authorized-read`, `compact-indexes`, `lifecycle`, `distinct`. Plain filtering and sorting agreed on 4,107 queries, 500 pages and 48 intersections. Pruning depends on the ordering. Hidden owners and ties were included. |
+| Scheduling without a blocking directory rebuild | `root-scheduler`, `tenant-host`. Tests cover partial startup, early execution, missed hints, slow tenants, priority, capacity, inactive runtime eviction and repairs. Counts are exact for the selected ordered queues. |
+| Transactional limits and external effects | `standard-model`, `effects`, `effects-recovery`, `restored-effects`, `webhooks`. Tests use local providers for quota rollback, lost replies, lease ownership, restore fencing, signed intake, duplicates and event order. Operators still supply shared-account mappings. |
+| Persistence and service lifecycle | `kv-conformance`, `foundationdb-service`, `objects`, `operations-runtime-crash`, `backup-restore`, `full-restore-audit`. These exercise real local adapters, conflicts, original receipts, staged objects, process failure, signed backup and recovery. |
+
+The checks establish these cases on Node 24.22.1, local SQLite and isolated
+FoundationDB 7.3.81. Live provider behavior, multi-host failover and
+million-tenant capacity remain unverified. Per-path AVL bounds do not imply
+a bound on a complete cascade. The review keeps the existing adapter limits,
+maintenance strategy, quota history and process-local cursors. It adds no
+collective range fold, extra reverse index, graph compression or contention
+policy.
+
 ## Compact indexes and exact owner discovery
 
 **Verified locally on 2026-12-13.** All 738 tests passed with zero failures,

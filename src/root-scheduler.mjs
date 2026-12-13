@@ -467,6 +467,12 @@ export function createRootScheduler({
               .then(() => {}));
     });
   }
+  // A broken prefix read can monopolize the ready queue just like a failed worker.
+  function backoff(group) {
+    const step = group.failures ?? 0;
+    group.failures = Math.min(step + 1, 6);
+    group.retryAt = now() + (BigInt(retryMs) << BigInt(step));
+  }
   function launch(group, jobs) {
     reserved += jobs;
     const outcome = { tenant: group.engine.tenant, resource: group.resource };
@@ -479,10 +485,7 @@ export function createRootScheduler({
           return { ...outcome, result };
         },
         error => {
-          // Keep a persistently failing root from monopolizing the ready prefix.
-          const step = group.failures ?? 0;
-          group.failures = Math.min(step + 1, 6);
-          group.retryAt = now() + (BigInt(retryMs) << BigInt(step));
+          backoff(group);
           const code = error?.code ?? 'WORKER_ERROR';
           report({ code });
           return { ...outcome, error: code };
@@ -520,6 +523,8 @@ export function createRootScheduler({
           counts.set(group, count);
           if (!count) mark(group);
         } catch (error) {
+          backoff(group);
+          mark(group);
           report(error);
           counts.set(group, 0);
         }

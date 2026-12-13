@@ -737,6 +737,7 @@ Buffer normalizes to Uint8Array as with structured cloning. Shared and resizable
 backings reject; encoded view offsets and byte lengths must fit unsigned32-bit values.
 Binary-containing graphs additionally use exact codec bytes for no-op comparison,
 so alias splits/merges, offsets and full backing bytes remain observable writes.
+This includes binary views held in a structured-cloned `Error.cause`.
 Traversal-order changes can stage additional binary writes; ordinary deep-equal
 object/Map/Set no-op behavior is preserved.
 Reentry into the same store and transaction use after closure reject.
@@ -1452,7 +1453,15 @@ that owned job rather than manufacturing provider uncertainty. Stale error clean
 cannot change a newer lease. Storage/fence/closure failures can still stop a drain.
 
 Unknown outcomes require lookup under the original key and retained credential.
-Absent lookup alone cannot make an obsolete delayed start safe. Fake transports
+The worker checks absence at `recordResult` for both manual and automatic
+recovery. A retry requires the provider's explicit `safeRetryAfterAbsent`
+capability. A provider using `providerFence` must also return a canonical
+epoch at least as new as the recovery lease. The original send's own epoch
+can still authorize that send. It cannot by itself authorize a retry. A
+later external fence can supersede the original lease. An explicit
+incarnation must match. A restored operation needs an acknowledged
+reservation for the current incarnation with a strictly higher epoch.
+Missing or insufficient evidence leaves the outcome unknown. Fake transports
 provide an explicit durable fence-and-lookup protocol; live Brevo has no inferred
 lookup/idempotency/fencing. Unreconcilable work remains unknown or isolated.
 Cancellation before admission prevents a send; cancellation after admission cannot
@@ -1604,7 +1613,9 @@ from different snapshots. Workers still validate membership, leases,
 credentials and quotas. No global due count is inferred.
 
 Empty work delays a group by `retryMs`
-(default 1000). Repeated errors double the delay up to 64 times that base.
+(default 1000). A failed due-count read delays only that group, using
+the same retry policy as a failed handler. Other eligible groups can run
+on the next dispatch. Repeated errors double the delay up to 64 times that base.
 `onError` receives a code. The host bounds callback I/O.
 
 `const unregister = await scheduler.register(entries)` adds groups immediately.
