@@ -1,4 +1,5 @@
-import { decodeDomain, fail } from './values.mjs';
+import { readBatches } from './kv-data.mjs';
+import { canonical, decodeDomain, fail } from './values.mjs';
 import { compareKey, normalizeRange, belowRange, aboveRange } from './range.mjs';
 import { rootKey, nodeKey, occurrenceToken } from './keys.mjs';
 import { normalizeScope } from './index-declaration.mjs';
@@ -8,23 +9,33 @@ function enter(seen, token) {
   seen.add(token);
 }
 
-function context(tx, catalog, scope, editing = false) {
+function context(tx, catalog, scope, writes) {
   scope = normalizeScope(catalog, scope);
   const view = catalog.views[scope.view];
   if (!view) fail('INVALID_VIEW', 'Unknown view');
   const contract = view.contract;
   // One edit owns the nodes on its search path. Rotations and summary updates
   // can reuse them, including freshly saved children. Never share across edits.
-  const nodes = editing ? new Map() : undefined;
-  const get = async (token, optional = false) => {
-    if (token === null) return undefined;
-    if (typeof token !== 'string') fail('CORRUPT_STATE', 'Invalid tree link');
-    if (nodes?.has(token)) return nodes.get(token);
-    const node = await tx.get(nodeKey(catalog, scope, token));
-    if (optional && node === undefined) return;
+  const nodes = writes ? new Map() : undefined;
+  const prefix=nodeKey(catalog,scope,'');
+  const key=token=>prefix+token;
+  const remember=(token,node)=>{
     if (!node || occurrenceToken(node) !== token || !Number.isSafeInteger(node.height) || node.height < 1 || !Number.isSafeInteger(node.size) || node.size < 1 || ![node.left,node.right].every(link => link === null || typeof link === 'string')) fail('CORRUPT_STATE', 'Missing or mismatched tree node');
     nodes?.set(token, node);
     return node;
+  };
+  const get = async token => {
+    if (token === null) return undefined;
+    if (typeof token !== 'string') fail('CORRUPT_STATE', 'Invalid tree link');
+    if (nodes?.has(token)) return nodes.get(token);
+    const node = await tx.get(key(token));
+    return remember(token,node);
+  };
+  const children = async links => {
+    const missing=[...new Set(links.filter(token=>token!==null && !nodes.has(token)))];
+    const rows=await readBatches(tx,missing.map(key));
+    missing.forEach((id,i)=>remember(id,rows[i]));
+    return links.map(id=>nodes.get(id));
   };
   const identity = () => Object.assign(Object.create(null), Object.fromEntries(Object.entries(contract.aggregates).map(([k,a]) => [k,a.implementation.identity()])));
   const combine = (a,b) => Object.assign(Object.create(null), Object.fromEntries(Object.entries(contract.aggregates).map(([k,v]) => [k,v.implementation.combine(a[k], b[k])])));
@@ -36,8 +47,8 @@ function context(tx, catalog, scope, editing = false) {
     if (!Number.isSafeInteger(n.size)) fail('COUNT_OVERFLOW', 'Tree size exceeds safe integer');
     n.aggregates = combine(combine(l?.aggregates ?? identity(),n.contributions),r?.aggregates ?? identity());
     const token = occurrenceToken(n);
-    await tx.set(nodeKey(catalog,scope,token),n);
-    nodes?.set(token,n);
+    writes.set(token,n);
+    nodes.set(token,n);
     return n;
   };
   const rotate = async (n, direction) => {
@@ -62,7 +73,7 @@ function context(tx, catalog, scope, editing = false) {
     }
     return save(n,[l,r]);
   };
-  return {get,identity,combine,compare,save,balance,contract};
+  return {get,key,children,identity,combine,compare,save,balance,contract};
 }
 export async function readRoot(tx,catalog,scope) {
   const header = await tx.get(rootKey(catalog,scope));
@@ -75,82 +86,155 @@ async function setHead(tx,catalog,scope,before,after) {
   if (after === null) await tx.delete(rootKey(catalog,scope));
   else await tx.set(rootKey(catalog,scope),{head:after});
 }
-export async function treePut(tx,catalog,o) {
-  const c = context(tx,catalog,o,true), token = occurrenceToken(o);
-  const existing = await c.get(token,true);
-  if (existing && c.compare(existing,o) !== 0) fail('MEMBERSHIP_MOVE_REQUIRED','Delete membership before changing order');
-  decodeDomain(c.contract.order,o.order); decodeDomain('id',o.sourceId); decodeDomain('string',o.slot);
-  const header = await tx.get(rootKey(catalog,o));
-  if (header !== undefined && (!header || typeof header.head !== 'string')) fail('CORRUPT_STATE', 'Invalid root header');
-  const seen = new Set();
-  async function insert(head) {
-    if (head === null && existing !== undefined) fail('CORRUPT_STATE', 'Existing membership is unreachable');
-    if (head === null) return c.save({sourceId:o.sourceId,slot:o.slot,order:o.order,contributions:o.contributions,left:null,right:null});
-    enter(seen,head);
-    const n = await c.get(head), comparison = c.compare(o,n);
-    if (!comparison) n.contributions = o.contributions;
-    else { const side = comparison < 0 ? 'left' : 'right'; n[side] = occurrenceToken(await insert(n[side])); }
-    return c.balance(n);
-  }
-  const root = await insert(header?.head ?? null);
-  await setHead(tx,catalog,o,header?.head ?? null,occurrenceToken(root));
-}
-/** Staging supplies validated projections for one partition. A new tree
- * can be built bottom-up without replaying insertions or rotating each path.
- * Existing trees retain incremental updates and never enumerate other rows. */
-export async function insertPartition(tx,catalog,rows) {
-  const scope=rows[0];
-  if (rows.length===1 || await tx.get(rootKey(catalog,scope))!==undefined) {
-    for (const row of rows) await treePut(tx,catalog,row);
-    return;
-  }
-  const c=context(tx,catalog,scope);
-  const sorted=rows.toSorted(c.compare);
-  for (let i=0;i<sorted.length;i+=128) {
-    const keys=sorted.slice(i,i+128).map(row=>nodeKey(catalog,scope,occurrenceToken(row)));
-    if ((await tx.getMany(keys)).some(node=>node!==undefined)) fail('CORRUPT_STATE','Unexpected node in empty partition');
-  }
-  async function build(start,end) {
-    if (start===end) return;
-    const mid=start+Math.floor((end-start)/2);
-    const {sourceId,slot,order,contributions}=sorted[mid];
-    const left=await build(start,mid), right=await build(mid+1,end);
-    return c.save({sourceId,slot,order,contributions,
-      left:left?occurrenceToken(left):null,right:right?occurrenceToken(right):null},[left,right]);
-  }
-  const root=await build(0,sorted.length);
-  await setHead(tx,catalog,scope,null,occurrenceToken(root));
-}
-export async function treeDelete(tx,catalog,o) {
-  const c=context(tx,catalog,o,true), header=await tx.get(rootKey(catalog,o));
-  if (header !== undefined && (!header || typeof header.head !== 'string')) fail('CORRUPT_STATE', 'Invalid root header');
-  let found=false;
-  const seen=new Set();
-  async function detachMin(head) {
-    enter(seen,head);
-    const n=await c.get(head);
-    if (n.left===null) return {minimum:n,head:n.right};
-    const result=await detachMin(n.left); n.left=result.head;
-    return {minimum:result.minimum,head:occurrenceToken(await c.balance(n))};
-  }
-  async function remove(head) {
-    if (head===null) return null;
-    enter(seen,head);
-    const n=await c.get(head), comparison=c.compare(o,n);
-    if (comparison) {
-      const side=comparison<0?'left':'right'; n[side]=await remove(n[side]);
-      return found ? occurrenceToken(await c.balance(n)) : head;
+// Group projected occurrences without losing repeated membership slots.
+export function partitionEdits(catalog) {
+  const partitions=new Map();
+  function collect(rows,side) {
+    for (const row of rows) {
+      const {tenant,view,partition}=row;
+      const key=canonical([tenant,view,partition]);
+      if (!partitions.has(key)) partitions.set(key,{scope:{tenant,view,partition},before:[],after:[]});
+      partitions.get(key)[side].push(row);
     }
-    found=true; await tx.delete(nodeKey(catalog,o,head));
-    if (n.left===null) return n.right;
-    if (n.right===null) return n.left;
-    const result=await detachMin(n.right), successor=result.minimum;
-    successor.left=n.left; successor.right=result.head;
-    return occurrenceToken(await c.balance(successor));
   }
-  const after=await remove(header?.head ?? null);
-  await setHead(tx,catalog,o,header?.head ?? null,after);
-  return found;
+  return {
+    add(before,after) { collect(before,'before'); collect(after,'after'); },
+    async apply(tx) {
+      for(const {scope,before,after} of partitions.values()) await editPartition(tx,catalog,scope,before,after);
+    },
+  };
+}
+
+/** One transaction, one partition. All occurrences come from validated projections.
+ * Split the sorted edit run at each existing pivot. Unaffected subtrees keep
+ * their head. Process a frontier together, then join from the leaves upwards.
+ * A move removes its old key before the stable token gets its new position.
+ */
+export async function editPartition(tx,catalog,scope,before,after) {
+  const header=await tx.get(rootKey(catalog,scope));
+  if (header!==undefined && (!header || typeof header.head!=='string')) fail('CORRUPT_STATE','Invalid root header');
+  const writes=new Map(), c=context(tx,catalog,scope,writes);
+  const token=node=>node ? occurrenceToken(node) : null;
+  const height=node=>node?.height ?? 0;
+  const corrupt=()=>fail('CORRUPT_STATE','Missing, duplicate or inconsistent AVL occurrence');
+  const next=new Map(after.map(row=>[token(row),row]));
+  if (next.size!==after.length) corrupt();
+  const old=before.map(row=>{
+    const id=token(row), replacement=next.get(id);
+    if (replacement && !c.compare(row,replacement)) {
+      next.delete(id);
+      return {row,replacement};
+    }
+    return {row};
+  });
+  let root=await c.get(header?.head ?? null);
+
+  // Join descends only the inner spine of the taller tree. Once heights
+  // differ by at most one, insert the pivot and repair on the way back.
+  async function join(left,pivot,right) {
+    if (Math.abs(height(left)-height(right))<=1) {
+      pivot.left=token(left); pivot.right=token(right);
+      return c.save(pivot,[left,right]);
+    }
+    const taller=height(left)>height(right)?left:right;
+    const side=taller===left?'right':'left';
+    const inner=await c.get(taller[side]);
+    if (height(inner)>=taller.height) corrupt();
+    taller[side]=token(taller===left ? await join(inner,pivot,right) : await join(left,pivot,inner));
+    return c.balance(taller);
+  }
+  async function detachMin(node) {
+    if (node.left===null) return [node, await c.get(node.right)];
+    const child=await c.get(node.left);
+    if (child.height>=node.height) corrupt();
+    const [pivot,rest]=await detachMin(child);
+    node.left=token(rest);
+    return [pivot,await c.balance(node)];
+  }
+  async function concat(left,right) {
+    if (!left || !right) return left ?? right;
+    const [pivot,rest]=await detachMin(right);
+    return join(left,pivot,rest);
+  }
+
+  async function merge(edits,inserting) {
+    edits.sort((a,b)=>c.compare(a.row,b.row));
+    async function build(lo,hi) {
+      if (lo===hi) return;
+      const mid=lo+Math.floor((hi-lo)/2);
+      const {sourceId,slot,order,contributions}=edits[mid].row;
+      const left=await build(lo,mid), right=await build(mid+1,hi);
+      return join(left,{sourceId,slot,order,contributions},right);
+    }
+    const top={node:root,lo:0,hi:edits.length}, visited=[], seen=new Set();
+    let level=[top];
+    while (level.length) {
+      const levelStart=visited.length, links=[], children=[];
+      for (const part of level) {
+        const {node,lo,hi}=part;
+        if (!node) {
+          if (!inserting) corrupt();
+          part.result=await build(lo,hi);
+          part.changed=true;
+          continue;
+        }
+        enter(seen,token(node));
+        let low=lo,high=hi;
+        while (low<high) {
+          const mid=low+Math.floor((high-low)/2);
+          if (c.compare(edits[mid].row,node)<0) low=mid+1;
+          else high=mid;
+        }
+        const hit=low<hi && !c.compare(edits[low].row,node);
+        if (hit) {
+          const {row,replacement}=edits[low];
+          const prior=canonical(node.contributions);
+          if (inserting || canonical(row.contributions)!==prior) corrupt();
+          if (!replacement) part.remove=true;
+          else if (canonical(replacement.contributions)!==prior) {
+            node.contributions=replacement.contributions;
+            part.changed=true;
+          }
+        }
+        part.left={lo,hi:low};
+        part.right={lo:low+Number(hit),hi};
+        visited.push(part);
+        links.push(node.left,node.right);
+      }
+      const loaded=await c.children(links);
+      for (let i=0;i<links.length;i+=2) {
+        const part=visited[levelStart+i/2];
+        for (const [side,node] of [[part.left,loaded[i]],[part.right,loaded[i+1]]]) {
+          if (height(node)>=part.node.height) corrupt();
+          side.node=node;
+          if (side.lo<side.hi) children.push(side);
+          else side.result=node;
+        }
+      }
+      level=children;
+    }
+    for (const part of visited.reverse()) {
+      const {node,left,right}=part;
+      part.changed=part.changed || part.remove || left.changed || right.changed;
+      if (!part.changed) part.result=node;
+      else if (part.remove) {
+        writes.set(token(node),undefined);
+        part.result=await concat(left.result,right.result);
+      } else part.result=await join(left.result,node,right.result);
+    }
+    root=top.result;
+  }
+  if (old.length) await merge(old,false);
+  if (next.size) {
+    const keys=[...next.keys()].filter(id=>!writes.has(id) || writes.get(id)!==undefined).map(c.key);
+    if ((await readBatches(tx,keys)).some(value=>value!==undefined)) corrupt();
+    await merge([...next.values()].map(row=>({row})),true);
+  }
+  for (const [id,node] of writes) {
+    if (node) await tx.set(c.key(id),node);
+    else await tx.delete(c.key(id));
+  }
+  await setHead(tx,catalog,scope,header?.head ?? null,token(root));
 }
 export async function treeGet(tx,catalog,scope,key) {
   const c=context(tx,catalog,scope);

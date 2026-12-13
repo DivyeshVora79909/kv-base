@@ -32,7 +32,7 @@ export function dimensionsDefinition() {
     ] },
     Line:{ access, schema:schema({ invoiceId:text, cents:text, posted:text, redacted:schema({ memo:text }) },
       ['invoiceId','cents','posted']),
-      references:[{ slot:'invoice', field:'invoiceId', targets:['Invoice'], many:false, onDelete:'reject', permission:'read', reverseSlot:'post' }],
+      references:[{ slot:'invoice', field:'invoiceId', targets:['Invoice'], many:false, onDelete:'reject', reverseSlot:'post' }],
       memberships:[
         { declaringModel:'Invoice', partitionFields:['invoice'], partition:[field('invoiceId')], onMissing:'reject', orderings:[
           { slot:'post', orderFields:['effective'], order:[field('posted')], inputs:{ delta:field('cents') } },

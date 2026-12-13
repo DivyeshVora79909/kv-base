@@ -1,9 +1,8 @@
 # Engine architecture and retained design obligations
 
-Current implementation and next work are recorded in [CONTEXT](../CONTEXT.md) and
-[checkpoints](checkpoints.md). Sections below distinguish implemented core mechanisms
-from retained reader, lifecycle and production obligations. Rust references describe
-the predecessor only; this repository runs Node directly.
+The [design brief](../CONTEXT.md) describes the target. The
+[checkpoints](checkpoints.md) track implementation, measurements and
+limits. This engine runs on Node.
 
 ## 1. Index declarations and bindings
 
@@ -51,13 +50,16 @@ monoids and validation rules belong to each ordering. Each populated order uses
 a sparse root and external AVL nodes. This keeps rotations independent of record
 payload size. It costs one node per occurrence and adds work for each ordering.
 
-Staging reads original commands in batches and collects additions by partition.
-For an empty tree with `b` additions it checks the header and node absences,
-sorts in `O(b log b)`, builds in `O(b)` and stages each node once. All other
-trees use point edits. Each edit reuses the nodes on its own path through
-rotations. The cache ends with that edit. Root and member reads stay in the same guarded
-transaction as the source update. Selection, dependency fan-out, validation,
-arithmetic, byte costs, collisions and retries remain separate costs.
+Staging groups the original and final occurrences by partition. Sort each
+batch by full occurrence key, split the sorted edits at existing pivots and
+read independent child heads together. Untouched subtrees stay in place.
+Build empty branches bottom-up. Join the edited sides through the pivot,
+descending the taller spine and rebalancing as needed. Removing a pivot
+joins the two remaining trees. Moves remove and reinsert the same stable
+occurrence through a shared cache. Each edit publishes the final value for
+each changed node once. Settlement may require several edits. Root and member
+reads stay in the same guarded transaction as the source update. See
+[work bounds](index-mathematics.md).
 
 ## 2. Occurrences, tree structure and arithmetic
 
@@ -252,23 +254,35 @@ remain costs. A batch is not necessarily one wire RTT. Do not call select separa
 for every rank. Residual filters can inspect many candidates for little output;
 raw occurrence ranks are not visible, filtered or distinct-record ranks.
 
-The tenant and action must match. Read and explicitly granted Use cover self,
-strict descendants and immediate Group parents. Writes require self or strict
-descendants. A direct Tenant parent's data stays outside ordinary scope.
-Grant inheritance is separate. Admin satisfies ordinary actions except Use
-and cannot widen owner scope. Create checks the requested owner. Update checks
-both owners before business diagnostics and against final authority. Keep engine
-repairs privileged while authorizing client commands and retargeted references.
-Owner scope comes from an acyclic, same-tenant principal DAG.
-Prototype uses explicit fixture authority; this is not a production authentication API.
+The tenant, action and owner must qualify. Reads cover self, descendants
+and immediate parent groups. A readable source can be used or referenced.
+Writes need self or descendants. Transfers check both owners. Users inherit
+direct resource grants from active immediate groups or the tenant. The
+administrator marker protects enrollment and grants no resource actions.
+Authorized writes recheck owners and supplied references with current authority
+after settlement. Raw writes and repairs remain privileged.
 
-JS-P4b.2 supplies separate request functions that obtain fixture authority inside
-their read/write transaction. The authorized writer checks original and requested
-owners, settles through the existing transaction engine, reloads final authority,
-then checks final owners and newly used reference targets before publication. Policy
-effects in that transaction therefore cannot bypass final checks. Raw writer and
-repair primitives remain privileged. No new CAS, session or credential protocol is
-implied. Authorized results omit raw derived scopes and guard inventories.
+Durable authority stores one row per principal, direct parent IDs, a child
+entry per edge and one downward entry per reachable pair. Each entry counts
+the immediate children through which that descendant can be reached. Suppose
+two groups lead to Alice. Removing the first path changes two to one. Higher
+ancestors still reach Alice. Only zero to one or one to zero changes propagate.
+Replacing several links removes obsolete edges before inserting new ones.
+Principal and link changes commit together. Enrollment and audits can rebuild
+the expected inventory from direct relationships.
+
+A point check needs the actor and direct parents, then at most one pair lookup
+per distinct descendant in that scope. Enumerating owners reads the actor's
+descendant prefix. This saves traversal on reads at the cost of extra storage,
+up to quadratic in the number of principals. Rewiring can touch many ancestor
+and descendant pairs. Removing a principal also checks for owned records.
+Full audits and large graph changes have to fit the adapter transaction limits.
+
+For ordered queries with equalities, the planner compares compatible, complete
+one-slot projections. It batches and reuses root reads and selects the smallest
+sum of owner partition sizes. Extra predicates run before the output limit.
+Range selectivity, correlations and hidden contributors can affect the real cost.
+Complete occurrence cuts and resumable pages use an explicit signature.
 
 The shipped reader opens one partition per accessible owner and merges streams in
 order with bounded initialization and candidate work. The catalog compiles
@@ -303,8 +317,10 @@ Transfers check both owners and settle affected memberships atomically.
 R4 also lets a readable anchor publish a declared FULL summary. An invoice can
 publish a balance of 20 from a visible +100 and a hidden −80 while its member
 page discloses only the permitted source records. A summary grants no contributor
-identities, bodies or undeclared counts. Publishing an aggregate from an unanchored
-partition requires an explicit disclosure policy.
+identities, bodies or undeclared counts. Direct tenant totals on opted-in models
+inherit the resource read grant when all contributors opt in and have no paths.
+Use an explicit list to narrow disclosure. Member and anchor proofs require
+their own declarations.
 
 R5 cursors bind the structural query, catalog, authority and relevant data state,
 including payload edits and owner transfers. Changed dependencies reject the cursor
@@ -321,21 +337,29 @@ leases stay transactional. Dispatch orders a bounded page by time and priority,
 then rechecks the source in the lease or application transaction. Unknown
 provider outcomes continue through the existing recovery protocol.
 
-The host supplies a finite directory of registered partitions. Each dispatcher
-maintains two volatile AVL memberships per populated root, one global and one
-per resource. They use the same tree and monoid routines as durable indexes.
-No durable cross-tenant root or per-task memory copy is maintained. A commit
-emits only invalidations. A serialized refresh consumes a snapshot of the dirty
-set before reading. Concurrent signals remain pending, so out-of-order
-notifications cannot install older values. Empty roots are removed. Startup
-and periodic reconciliation repair missed signals and include expired leases.
-An unavailable tenant drops out until refreshed. The view can be incomplete.
+The host may register and drain groups at runtime or provide a complete
+directory during reconciliation. A failed discovery retains its previous
+registrations. An unreadable tenant drops out until refreshed. One host can
+share the scheduler across tenant runtimes. Each runtime keeps its own
+storage, credentials, listener and shutdown boundary.
 
-With `g` active groups and `d` changed summaries, a full pass inspects all
-registered roots and performs `O(d log(g+1))` logical AVL work.
-The first pass sorts and builds the global and resource trees bottom-up.
-After sorting, it writes each volatile node once. Later changes use point edits.
-Handlers execute outside the serialized refresh. Admission accounts for active
+Two built-in volatile trees order roots globally and per resource. A separate
+host projection can map each nonempty root into additional declared indexes
+with independent dimensions, orderings and summaries. Changes to custom
+aggregates refresh these projections even when count and due time stay fixed.
+No durable cross-tenant root or per-task copy is required.
+
+Commit signals mark affected roots. A serialized refresh consumes a snapshot
+of those marks before reading. Signals arriving during refresh stay pending.
+A full pass reads every registered root, including empty ones, and repairs
+lost signals. Each pass applies changes in batches using the same AVL joins
+as ordinary writes. The first build sorts and builds the trees bottom-up.
+An optional worker target uses the job count under ready roots. Some jobs
+there may still be due in the future. Hosts can cap admission by current load
+or fold a custom projected range in the same scheduling decision. Workers
+already running count towards the target for the requested resource.
+Repeated failures delay that root exponentially up to a configured base times 64.
+Handlers run outside the serialized refresh. Admission accounts for active
 handlers and their reserved job budgets. A slow provider occupies its own
 slot. A single-slot configuration processes one queue at a time.
 Reading both the header and head of a nonempty
@@ -380,7 +404,7 @@ precedes ingress, avoiding an accidental shared write on the disjoint path.
 Native transactions retain their finite lifetime/key/value/byte limits. One local
 FoundationDB process is the conformance target, not replicated-failure acceptance.
 
-D2a loads the existing prepared owner graph from the transaction. Password envelopes
+D2a resolves indexed authority in the active transaction. Password envelopes
 use independent salts and scrypt outside the writer transaction, with bounded work
 and durable admitted failure counters. The final transaction rechecks credential
 revision, actor activity, authority and the external incarnation. Sessions persist
@@ -388,8 +412,8 @@ only keyed bearer digests; original issuance receipts hold authenticated ciphert
 Password changes revoke old sessions by credential revision. Restore retains stable
 credential encryption bindings and changes the external incarnation, allowing fresh
 login while rejecting old sessions/results. Authorized cursors include the private
-session binding in their authority fence. Enrollment and graph replacement are
-operator functions, not delegated principal CRUD.
+session binding in their authority fence. Enrollment and individual principal
+changes are privileged operator functions.
 
 Accepted R5 uses a fixed-tenant engine facade and the same prepared catalog. Sources
 and host policy stay shared; only derived namespaces rotate. A serializable rebuild
@@ -400,7 +424,7 @@ publication aborts. Writers are paused for the operational rebuild procedure.
 Old reads drain and
 retirement follows. Cleanup errors report pending retirement after successful
 activation. Process-local opaque cursors fence query, complete position, generation,
-relevant source bodies and fixture scope, with explicitly metered source inventories.
+relevant source bodies and current scope, with explicitly metered source inventories.
 Definition migration and changed source outputs are not accepted by this rebuild.
 The lifecycle obligations below continue to constrain future migration/durable work.
 
@@ -429,8 +453,10 @@ exhaustion returns rejection or incomplete evidence, never a false integrity pas
 
 ## 7. Composition, dependencies and unresolved gates
 
-D3 keeps provider intent, credential revisions, charged starts and facts in ordinary
-models within the same prepared catalog. Request/credential ciphertext and keyed
+D3 accepts a map of operation names to request object schemas. A trusted
+handler supplies the provider protocol. Provider intent, credential revisions,
+charged starts and facts are ordinary models in the same prepared catalog.
+Request and credential ciphertext and keyed
 request identity remain private. Leases fence database application; external
 fence-and-lookup is additionally needed to stop an obsolete non-idempotent sender.
 An unknown observation never changes the original provider key. Admission is a
@@ -473,7 +499,10 @@ in one Linux runtime. Admission is registered before async work, nested tasks dr
 and inherited contexts expire when their admission finishes. Shutdown and offline
 maintenance stop ingress and wait for uploads, provider calls and application before
 closing storage. Raw retained privileged handles remain the operator's responsibility.
-Bootstrap is an original-request-bound private protocol, never a public route.
+Bootstrap is an original-request-bound private protocol. Normal restart checks
+readiness and the restore fence, then rebuilds worker hints from queue roots.
+Full graph, source and file audits can be requested before serving and are
+included in offline recovery checks.
 
 Offline recovery checks and signs the complete native namespace, including exact
 original receipts, plus ready/staged file hashes and modes. It imports only into an

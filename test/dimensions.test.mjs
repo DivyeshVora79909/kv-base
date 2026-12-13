@@ -200,3 +200,16 @@ test('independent owner streams start together within the batch budget and finis
     assert.equal(peak,batchSize);
   }
 });
+
+test('resource read permission suffices for a direct tenant total, with no second publication switch',async()=>{
+  const def=dimensionsDefinition();
+  delete def.models.Invoice.indexes.at(-1).publication;
+  const catalog=prepareCatalog(def), store=createMemoryStore(), engine=createEngine({tenant,catalog,store});
+  await engine.mutate([record('invoice','group'),line('x','other','-7','0','1')].map(put));
+  const {policy}=await fixture();
+  const read=()=>readAnchorSummaryAuthorized(engine.store,catalog,context,{index:tenantTotals,partition:[]},
+    {getAuthority:()=>prepareAuthority(catalog,policy)});
+  assert.equal((await read()).summary.balance,-7n);
+  policy.principals.find(node=>node.id==='group').grants.resources.Invoice=[];
+  await assert.rejects(read(),forbidden);
+});

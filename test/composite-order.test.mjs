@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { prepareCatalog, createMemoryStore, mutate, checkStore, settlementOracle, generatedId, indexId, decodeDomain, compareDomain, treeSelect, treeGet, treeAggregate, treeReadWindow, prepareAuthority, readAuthorized } from '../src/index.mjs';
-import { treePut, treeDelete } from '../src/tree.mjs';
+import { editPartition } from '../src/tree.mjs';
+const insert=(tx,catalog,row)=>editPartition(tx,catalog,row,[],[row]);
 import { replaceRoutes, affectedSubscribers } from '../src/routes.mjs';
 import { replacePotential, potentialPredecessors } from '../src/potential.mjs';
 import { sourcePrefix, sourceKey, allNodesPrefix, catalogKey } from '../src/keys.mjs';
@@ -57,7 +58,7 @@ test('composite trees agree with independent sorting, ranks, ties, noncommutativ
     const amount=BigInt(rows.length%9)-4n;
     rows.push({...scope,sourceId:`s${String(rows.length>>1).padStart(3,'0')}`,slot,order:[major,minor,flag],contributions:{sum:amount,prefix:{sum:amount,minPrefix:amount<0n?amount:0n}}});
   }
-  await store.transact(async tx=>{for(const row of rows.toReversed())await treePut(tx,rawCatalog,row);});
+  await store.transact(async tx=>{for(const row of rows.toReversed())await insert(tx,rawCatalog,row);});
   const cuts=[undefined,{value:[rows[0].order[0],'a',false]},{value:[rows[0].order[0],'é',true],inclusive:false},{value:[rows[0].order[0],'😀',true]},{value:[rows[0].order[0]+1n,'a',false]}];
   const sorted=rows.toSorted(total);
   for(const row of sorted.filter((_,i)=>i%11===0))for(const inclusive of [false,true])cuts.push({value:row.order,sourceId:row.sourceId,slot:row.slot,inclusive});
@@ -76,7 +77,7 @@ test('composite trees agree with independent sorting, ranks, ties, noncommutativ
     }
   });
   const before=rows[0],moved={...before,order:[before.order[0],'😀',before.order[2]]};
-  await store.transact(async tx=>{assert.equal(await treeDelete(tx,rawCatalog,before),true);await treePut(tx,rawCatalog,moved);});
+  await store.transact(async tx=>{await editPartition(tx,rawCatalog,before,[before],[moved]);});
   const final=rows.map(row=>row===before?moved:row).toSorted(total);
   await store.read(async tx=>{
     assert.deepEqual({...await treeAggregate(tx,rawCatalog,scope)},fold(final));
@@ -188,7 +189,7 @@ test('potential composite matches and ties agree with independently declared out
 
 test('representation identities reject incompatible state atomically',async()=>{
   const {catalog}=fixture(),store=createMemoryStore();
-  assert.equal(catalog.representationVersion,2);
+  assert.equal(catalog.representationVersion,3);
   await store.transact(tx=>tx.set(catalogKey('t'),'pre-tuple-v1'));
   const before=await store.read(tx=>tx.scan());
   await assert.rejects(mutate(store,catalog,'t',[put(fact('x','g',1,1))]),{code:'CATALOG_MISMATCH'});

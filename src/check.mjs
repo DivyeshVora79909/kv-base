@@ -25,7 +25,7 @@ export async function checkStore(store, catalog, tenant) {
     const incoming = await load(allIncomingPrefix(catalog, tenant));
     const claims = await load(allClaimsPrefix(catalog, tenant));
     ensure(roots.size === expected.trees.length, 'Root inventory size');
-    const sourceModels = new Map(sources.map(({value}) => [value.id, catalog.definition.models[value.model]]));
+    const sourceModels = new Map(sources.map(({value}) => [value.id, catalog.compiled.models[value.model]]));
     const physical = expected.references.filter(ref => !sourceModels.get(ref.sourceId).references
       .find(spec => spec.slot === ref.slot).reverseSlot);
     inventory(incoming, new Map(physical.map(ref => [incomingKey(catalog, tenant, ref.targetId, ref), ref])), 'Incoming');

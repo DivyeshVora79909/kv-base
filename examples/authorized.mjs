@@ -1,9 +1,9 @@
-import { activityIndexes, activityRecords, structuralActivityDefinition } from './structural.mjs';
+import { activityIndexes, activityRecords, activityDefinition } from './activity.mjs';
 
 export const movementIndex = activityIndexes.ownerEffective;
 
 export function authorizedDefinition() {
-  const definition = structuredClone(structuralActivityDefinition);
+  const definition = structuredClone(activityDefinition);
   definition.name = 'authorized-activity';
   definition.models.movement.access = true;
   definition.models.resource.access = true;
@@ -23,7 +23,7 @@ export function authorityDefinition() {
     principal('tenant', 'tenant', []),
     principal('administrator', 'user', ['tenant'], {}, true),
     principal('team', 'group', ['tenant'], {
-      movement: ['read', 'create', 'update'], resource: ['read', 'use'],
+      movement: ['read', 'create', 'update'], resource: ['read'],
     }),
     principal('alice', 'user', ['team']),
     principal('other-team', 'group', ['tenant']),

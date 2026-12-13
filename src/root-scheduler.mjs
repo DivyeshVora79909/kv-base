@@ -1,181 +1,204 @@
-import { prepareCatalog } from './catalog.mjs';
-import { createMemoryStore } from './memory.mjs';
 import { resolveIndex } from './index-declaration.mjs';
-import { insertPartition, readRoot, treePut, treeDelete } from './tree.mjs';
-import { treeReadWindow } from './read-window.mjs';
+import { readRoot } from './tree.mjs';
+import { rootIndexes } from './root-indexes.mjs';
 import { canonical, decodeDomain, fail } from './values.mjs';
 
-// The same AVL implementation indexes the durable roots in volatile storage.
-// Empty resource names are reserved for the combined view.
-const index = ['Schedule', ['resource'], ['wake', 'priority', 'turn']];
-const aggregate = (monoid, input) => ({ monoid, input });
-const runtime = prepareCatalog({ name:'root-schedule', version:'1', models:{ Schedule:{
-  schema:{type:'object',properties:{},additionalProperties:false},
-  indexes:[{
-    version:'1', partitionFields:index[1], orderFields:index[2],
-    roles:{resource:'string',wake:'integer',priority:'integer',turn:'integer'},
-    inputs:{count:'integer',due:'integer',wake:'integer'},
-    aggregates:{count:aggregate('sum','count'),nextDue:aggregate('min','due'),wake:aggregate('min','wake')},
-  }],
-} } });
-const scope = resource => ({tenant:'runtime',index,partition:[resource]});
-const positive = n => Number.isSafeInteger(n) && n > 0;
-const invalid = () => fail('INVALID_SCHEDULE', 'Invalid root schedule or budget');
-const maxTimer = 2147483647;
+const positive=n=>Number.isSafeInteger(n) && n>0;
+const invalid=()=>fail('INVALID_SCHEDULE','Invalid root schedule or budget');
+const maxTimer=2147483647;
 
-/** Trusted server registrations only. The scheduler never authorizes a task.
- * run must recheck membership, eligibility and lease ownership transactionally.
- * The clock uses integer milliseconds. Costs are bounded per dispatch, while
- * reconciliation covers the complete, explicitly registered root directory.
+function subscription({engine,index,partition,resource,run,priority=0,due='nextDue'}={}) {
+  if (typeof engine?.subscribeIndex!=='function' || typeof engine.read!=='function'
+    || typeof run!=='function' || !Number.isSafeInteger(priority)) invalid();
+  decodeDomain('id',resource);
+  const {view,contract,signature}=resolveIndex(engine.catalog,index);
+  const minimum=contract.aggregates[due];
+  if (minimum?.monoid!=='min' || contract.inputs[minimum.input]!=='integer') invalid();
+  const values=decodeDomain(contract.partition,partition), id=canonical([engine.tenant,view,values]);
+  return {id,engine,index:signature,resource,run,priority:BigInt(priority),due,
+    scope:{tenant:engine.tenant,view,partition:values},retryAt:0n};
+}
+
+/** Trusted host registrations only. Workers recheck durable membership,
+ * eligibility and lease ownership transactionally. All clocks use milliseconds.
  */
-export function createRootScheduler({ subscriptions, clock=Date.now, concurrency=4,
-  retryMs=1000, onError=()=>{}, capacity } = {}) {
+export function createRootScheduler({subscriptions=[],discover,projection,clock=Date.now,concurrency=4,
+  retryMs=1000,onError=()=>{},capacity,jobsPerWorker}={}) {
   if (!Array.isArray(subscriptions) || !positive(concurrency) || !positive(retryMs)
-    || typeof clock!=='function' || typeof onError!=='function' || capacity!==undefined && typeof capacity!=='function') invalid();
-  const now = () => {
+    || typeof clock!=='function' || typeof onError!=='function' || capacity!==undefined && typeof capacity!=='function'
+    || discover!==undefined && typeof discover!=='function' || jobsPerWorker!==undefined && !positive(jobsPerWorker)) invalid();
+  const capacityQuery=projection?.capacityQuery;
+  if (capacityQuery!==undefined && (!capacity || typeof capacityQuery!=='function')) invalid();
+  const now=()=>{
     const value=clock();
-    if (typeof value==='bigint' ? value<0n : !Number.isSafeInteger(value)||value<0) invalid();
+    if (typeof value==='bigint'?value<0n:!Number.isSafeInteger(value)||value<0) invalid();
     return BigInt(value);
   };
-  const memory=createMemoryStore(), groups=new Map(), watches=new Map(), dirty=new Set(), detach=[];
-  const active=new Map();
-  let reserved=0, initialized=false;
-  let turn=0n, chain=Promise.resolve(), closed=false, started=false, timer, polling=false, wakePending=false;
-  const report = error => { try { Promise.resolve(onError({code:error?.code??'SCHEDULER_ERROR'})).catch(()=>{}); } catch {} };
-  for (const {engine,index,partition,resource,run,priority=0,due='nextDue'} of subscriptions) {
-    if (!engine?.subscribeIndex || !engine.read || typeof run!=='function' || !Number.isSafeInteger(priority)) invalid();
-    decodeDomain('id',resource);
-    const {view,contract}=resolveIndex(engine.catalog,index);
-    const minimum=contract.aggregates[due];
-    if (minimum?.monoid!=='min' || contract.inputs[minimum.input]!=='integer') invalid();
-    const values=decodeDomain(contract.partition,partition), id=canonical([engine.tenant,view,values]);
-    if (groups.has(id)) invalid();
-    const group={id,engine,resource,run,priority:BigInt(priority),due,scope:{tenant:engine.tenant,view,partition:values},retryAt:0n};
-    groups.set(id,group);
-    if (!watches.has(engine)) watches.set(engine,new Map());
-    const byView=watches.get(engine);
-    if (!byView.has(view)) byView.set(view,{index,partitions:new Map()});
-    byView.get(view).partitions.set(canonical(values),group);
-  }
-  function mark(group) {
-    dirty.add(group);
-    if (started && !closed && !polling && !wakePending) arm(0);
-  }
-  for (const [engine,byView] of watches) for (const {index,partitions} of byView.values()) {
-    detach.push(engine.subscribeIndex(index,partition=>{
-      const group=partitions.get(canonical(partition));
-      if (!closed && group) mark(group);
-    }));
-  }
+  const indexes=rootIndexes(projection), {summary,first}=indexes;
+  const groups=new Map(), watches=new Map(), dirty=new Set(), active=new Map();
+  let reserved=0, sequence=0n, initialized=false, chain=Promise.resolve(), stopping;
+  let closed=false, started=false, timer, polling=false, wakePending=false;
+  const report=error=>{ try { Promise.resolve(onError({code:error?.code??'SCHEDULER_ERROR'})).catch(()=>{}); } catch {} };
   function serialize(fn) {
     if (closed) return Promise.reject(Object.assign(Error('Scheduler stopped'),{code:'SERVICE_CLOSED'}));
     const task=chain.then(fn);
     chain=task.catch(()=>{});
     return task;
   }
-  async function replace(group,root,initial) {
-    const previous=group.row;
-    let row;
-    if (root) {
-      const due=root.aggregates[group.due];
-      if (typeof due!=='bigint') fail('INVALID_SCHEDULE','A nonempty queue needs a minimum due time');
-      const wake=due>group.retryAt?due:group.retryAt;
-      const count=BigInt(root.size);
-      if (previous && previous.contributions.count===count && previous.contributions.nextDue===due
-        && previous.order[0]===wake && !group.ran) return;
-      row={sourceId:group.id,slot:'root',order:[wake,group.priority,++turn],contributions:{count,nextDue:due,wake}};
+  function wake() {
+    if (started && !closed && !polling && !wakePending) arm(0);
+  }
+  function mark(group) {
+    if (!closed && groups.get(group.id)===group) { dirty.add(group); wake(); }
+  }
+  function detach(group) {
+    const {engine,scope:{view,partition}}=group;
+    groups.delete(group.id); dirty.delete(group);
+    const views=watches.get(engine), watch=views.get(view);
+    watch.partitions.delete(canonical(partition));
+    if (!watch.partitions.size) {
+      views.delete(view);
+      if (!views.size) watches.delete(engine);
+      watch.unsubscribe();
     }
-    if (initial) {
-      if (row) initial.set(group,row);
-      else initial.delete(group);
-      return;
-    }
-    if (!previous && !row) return;
-    await memory.transact(async tx=>{
-      for (const resource of ['',group.resource]) {
-        const target=scope(resource);
-        if (previous) await treeDelete(tx,runtime,{...target,...previous});
-        if (row) await treePut(tx,runtime,{...target,...row});
+  }
+  function attach(entries,discovered=false) {
+    const added=[];
+    try {
+      for (const group of entries) {
+        if (groups.has(group.id)) invalid();
+        const {engine,index,scope:{view,partition}}=group;
+        const views=watches.get(engine)??new Map();
+        if (!views.has(view)) {
+          const partitions=new Map();
+          const unsubscribe=engine.subscribeIndex(index,key=>{
+            const current=partitions.get(canonical(key));
+            if (current) mark(current);
+          });
+          if (typeof unsubscribe!=='function') invalid();
+          views.set(view,{partitions,unsubscribe});
+          watches.set(engine,views);
+        }
+        views.get(view).partitions.set(canonical(partition),group);
+        group.source=String(++sequence);
+        group.discovered=discovered;
+        groups.set(group.id,group);
+        added.push(group);
+        dirty.add(group);
       }
-    });
-    group.row=row;
-    group.ran=false;
-    if (!row) group.retryAt=0n;
-  }
-  // Build each volatile tree bottom-up on the first pass. Later refreshes
-  // touch only roots whose summaries or dispatch order changed.
-  async function initialize(rows) {
-    const trees=new Map();
-    for (const [group,row] of rows) for (const resource of ['',group.resource]) {
-      if (!trees.has(resource)) trees.set(resource,[]);
-      trees.get(resource).push({...scope(resource),...row});
+      return added;
+    } catch(error) {
+      added.forEach(detach);
+      throw error;
     }
-    await memory.transact(async tx=>{
-      for (const members of trees.values()) await insertPartition(tx,runtime,members);
-    });
-    for (const [group,row] of rows) group.row=row;
-    initialized=true;
   }
-  // Capture dirty roots before the read. A concurrent commit re-adds its root.
-  // Each engine supplies one snapshot. Refreshes serialize to prevent an old
-  // snapshot overtaking a more recent one. Failed tenants stay out until repair.
-  async function refresh(all=false) {
-    const batch=new Map(), initial=initialized?undefined:new Map();
-    for (const group of all||initial?groups.values():dirty) {
+  attach(subscriptions.map(subscription));
+  async function remove(entries) {
+    await indexes.publish(entries.filter(g=>g.row).map(group=>({group})));
+    entries.forEach(detach);
+  }
+  // A complete host snapshot owns only discovered registrations. Do not
+  // detach existing tenants on a truncated read or a conflicting entry.
+  async function syncDirectory() {
+    const requested=new Map(), additions=[];
+    for await (const entry of await discover()) {
+      const group=subscription(entry), old=groups.get(group.id);
+      if (requested.has(group.id) || old && (!old.discovered || old.engine!==group.engine ||
+        old.priority!==group.priority || old.resource!==group.resource || old.due!==group.due)) invalid();
+      requested.set(group.id,group);
+      if (!old) additions.push(group);
+    }
+    const removed=[...groups.values()].filter(g=>g.discovered && !requested.has(g.id));
+    attach(additions,true);
+    try { await remove(removed); }
+    catch (error) { additions.forEach(detach); throw error; }
+    for (const [key,group] of requested) groups.get(key).run=group.run;
+  }
+
+  // Clear dirty flags before awaiting the snapshot. A commit during the read
+  // adds its root again. All views share the snapshot and publish together.
+  async function refresh(all=false,selected) {
+    let discoveryError;
+    if (!selected && (all || !initialized) && discover) {
+      try { await syncDirectory(); }
+      catch (error) { report(error); discoveryError=error?.code??'DISCOVERY_ERROR'; }
+    }
+    const batch=new Map(), changes=[];
+    for (const group of selected??(all?groups.values():dirty)) {
+      dirty.delete(group);
       if (!batch.has(group.engine)) batch.set(group.engine,[]);
       batch.get(group.engine).push(group);
     }
-    dirty.clear();
     let failed=0, roots=0;
     const pending=batch.entries();
     async function read() {
-      for (const [engine,selected] of pending) {
-        roots+=selected.length;
+      for (const [engine,entries] of pending) {
+        roots+=entries.length;
         try {
-          const heads=await engine.read(tx=>Promise.all(selected.map(group=>readRoot(tx,engine.catalog,group.scope))));
-          for (const [i,group] of selected.entries()) await replace(group,heads[i],initial);
+          const heads=await engine.read(async tx=>{
+            const values=[];
+            for(let i=0;i<entries.length;i+=128) {
+              values.push(...await Promise.all(entries.slice(i,i+128).map(g=>readRoot(tx,engine.catalog,g.scope))));
+            }
+            return values;
+          });
+          for (const [i,group] of entries.entries()) {
+            try {
+              const change=indexes.plan(group,heads[i]);
+              if (change) changes.push(change);
+            } catch(error) { failed++; report(error); if (group.row) changes.push({group}); }
+          }
         } catch(error) {
-          failed+=selected.length;
+          failed+=entries.length;
           report(error);
-          for (const group of selected) await replace(group,undefined,initial);
+          for (const group of entries) if (group.row) changes.push({group});
         }
       }
     }
     await Promise.all(Array.from({length:Math.min(concurrency,batch.size)},read));
-    if (initial) await initialize(initial);
-    return {roots,failed};
+    await indexes.publish(changes);
+    if (!selected) initialized=true;
+    return discoveryError?{roots,failed,discoveryError}:{roots,failed};
   }
-  const summary = resource => memory.read(async tx=>{
-    const root=await readRoot(tx,runtime,scope(resource));
-    return root?{groups:root.size,...root.aggregates}:{groups:0,count:0n,nextDue:null,wake:null};
-  });
-  async function first(resource,limit) {
-    if (!positive(limit)) invalid();
-    const {occurrences}=await memory.read(tx=>treeReadWindow(tx,runtime,scope(resource),{
-      ranks:{start:0,end:limit}, limits:{maxNodes:100000,maxBatches:10000,maxBytes:16*1024*1024,maxOutput:limit,batchKeys:64},
-    }));
-    return occurrences.map(o=>groups.get(o.sourceId));
+  function register(entries) {
+    return serialize(async()=>{
+      if (!Array.isArray(entries) || !entries.length) invalid();
+      const added=attach(entries.map(subscription));
+      try { await refresh(false,added); }
+      catch(error) { added.forEach(detach); throw error; }
+      wake();
+      let draining;
+      // Never wait for an external handler while holding the scheduler lock.
+      return ()=>draining??=closed?stop():serialize(async()=>{
+        await remove(added);
+        return added.map(group=>active.get(group.id)).filter(Boolean);
+      }).then(tasks=>Promise.allSettled(tasks)).then(()=>{});
+    });
   }
-  // Reserve work under the scheduler lock. Provider calls settle independently
-  // so a stalled tenant cannot hold the lock or consume a second worker slot.
   function launch(group,jobs) {
     reserved+=jobs;
     const outcome={tenant:group.engine.tenant,resource:group.resource};
     const task=Promise.resolve().then(()=>group.run({maxJobs:jobs})).then(result=>{
+      group.failures=0;
       group.retryAt=result?.outcomes?.length?0n:now()+BigInt(retryMs);
       return {...outcome,result};
     },error=>{
-      group.retryAt=now()+BigInt(retryMs);
+      // Keep a persistently failing root from monopolizing the ready prefix.
+      const step=group.failures??0;
+      group.failures=Math.min(step+1,6);
+      group.retryAt=now()+(BigInt(retryMs)<<BigInt(step));
       const code=error?.code??'WORKER_ERROR';
       report({code});
       return {...outcome,error:code};
     }).finally(()=>{
       reserved-=jobs;
-      active.delete(group);
+      active.delete(group.id);
       group.ran=true;
-      mark(group);
+      const current=groups.get(group.id);
+      if (current) mark(current);
+      else wake();
     });
-    active.set(group,task);
+    active.set(group.id,task);
     return task;
   }
   async function admit({maxJobs=100,resource=''}={},automatic=false) {
@@ -183,14 +206,28 @@ export function createRootScheduler({ subscriptions, clock=Date.now, concurrency
     await refresh();
     const current=now(), info=await summary(resource);
     if (info.wake===null || info.wake>current || active.size>=concurrency) return [];
-    const budget=capacity?capacity({...info,resource,now:current,maxJobs}):maxJobs;
+    const load=capacity||jobsPerWorker?await indexes.demand(resource,current):undefined;
+    // Fold the host's chosen time window in this same serialized decision.
+    // Calling the public aggregate() from inside capacity would queue behind it.
+    if (capacityQuery) {
+      const query=capacityQuery({resource,now:current});
+      if (query!==undefined) load.aggregates=await indexes.aggregate(query);
+    }
+    const budget=capacity?capacity({...info,...load,resource,now:current,maxJobs,activeWorkers:active.size,reserved}):maxJobs;
     if (!Number.isSafeInteger(budget)||budget<0||budget>maxJobs) invalid();
     const available=budget-reserved;
     if (available<=0) return [];
-    const limit=Math.min(concurrency-active.size,available);
+    let limit=Math.min(concurrency-active.size,available);
+    if (jobsPerWorker) {
+      const target=BigInt(jobsPerWorker);
+      const lanes=Number((load.queuedInReadyGroups+target-1n)/target);
+      const running=resource?[...active.keys()].filter(id=>groups.get(id)?.resource===resource).length:active.size;
+      limit=Math.min(limit,lanes-running,load.readyGroups);
+      if (limit<=0) return [];
+    }
     const page=await first(resource,active.size+limit);
     if (closed) return [];
-    const ready=page.filter(group=>!active.has(group) && !dirty.has(group) && group.row.order[0]<=current).slice(0,limit);
+    const ready=page.filter(g=>!active.has(g.id) && !dirty.has(g) && g.row.order[0]<=current).slice(0,limit);
     // Automatic runs leave room for new arrivals even when just one root is due.
     const shares=automatic?Math.min(concurrency-active.size,available):ready.length;
     return ready.map((group,i)=>launch(group,Math.floor(available/shares)+(i<available%shares?1:0)));
@@ -226,7 +263,7 @@ export function createRootScheduler({ subscriptions, clock=Date.now, concurrency
         if (active.size>=concurrency || reserved>=maxJobs) return;
         // Skip active roots in the ordered prefix. Completion signals another
         // pass even when a handler did not mutate its queue.
-        const next=(await first('',active.size+1)).find(group=>!active.has(group));
+        const next=(await first('',active.size+1)).find(group=>!active.has(group.id));
         if (next) {
           const wait=Number(next.row.order[0]-now());
           delay=Math.min(delay,wait>0?wait:retryMs);
@@ -240,21 +277,26 @@ export function createRootScheduler({ subscriptions, clock=Date.now, concurrency
     started=true;reconcileMs=interval;maxJobs=budget;nextCheck=0;
     arm(0);
   }
-  async function stop() {
+  function stop() {
+    if (stopping) return stopping;
     closed=true;
     clearTimeout(timer);
-    for (const unsubscribe of detach.splice(0)) unsubscribe();
-    await chain;
-    await Promise.allSettled([...active.values()]);
+    return stopping=chain.then(async()=>{
+      for (const group of groups.values()) detach(group);
+      await Promise.allSettled([...active.values()]);
+      indexes.close();
+    });
   }
   return Object.freeze({
-    start,stop,
+    start,stop,register,dispatch,
     reconcile:()=>serialize(()=>refresh(true)),
     flush:()=>serialize(()=>refresh()),
     summary:(resource='')=>serialize(()=>summary(resource)),
-    dispatch,
-    peek:({resource='',limit=10}={})=>serialize(async()=>(await first(resource,limit)).map(group=>({
-      tenant:group.engine.tenant,resource:group.resource,partition:structuredClone(group.scope.partition),...group.row.contributions,
-    }))),
+    aggregate:query=>serialize(()=>indexes.aggregate(query)),
+    window:(query,options)=>serialize(()=>indexes.window(query,options)),
+    peek:({resource='',limit=10}={})=>serialize(async()=>(await first(resource,limit)).map(group=>{
+      const {count,nextDue,wake}=group.row.contributions;
+      return {tenant:group.engine.tenant,resource:group.resource,partition:structuredClone(group.scope.partition),count,nextDue,wake};
+    })),
   });
 }

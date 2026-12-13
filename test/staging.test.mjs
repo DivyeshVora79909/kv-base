@@ -1,3 +1,4 @@
+import { activityIndexes } from '../examples/activity.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { prepareCatalog } from '../src/catalog.mjs';
@@ -21,7 +22,7 @@ test('stage sources and trees in overlay and resolve forward references only at 
     const mutation = await createMutation(tx, catalog, 'tenant');
     await mutation.stage(records.slice(1).map(put));
     assert.deepEqual(await tx.get(sourceKey('tenant', 'add')), records[1]);
-    assert.equal((await readRoot(tx, catalog, { tenant: 'tenant', view: 'resourceEffective', partition: ['resource'] })).size, 3);
+    assert.equal((await readRoot(tx, catalog, { tenant: 'tenant', index:activityIndexes.resourceEffective, partition: ['resource'] })).size, 3);
     await mutation.stage([put(records[0])]);
     assert.equal((await mutation.finish()).changedSources, 4);
   });
@@ -42,7 +43,7 @@ test('cross-stage uniqueness swaps release first-old claims before final acquisi
 
 test('temporarily invalid ordered balances can be jointly repaired by later stages', async () => {
   const definition = structuredClone(activityDefinition);
-  definition.contracts.resource.validators = [{ scope: 'allPrefixes', use: 'prefix' }];
+  definition.models.resource.indexes[0].validators = [{ scope: 'allPrefixes', use: 'prefix' }];
   const { catalog, store, records } = await setup(definition, { validators: { prefix: { version: '1', validate: a => a.prefix.minPrefix >= 0n } } });
   const use = structuredClone(records[2]), add = structuredClone(records[1]);
   use.data.effective = '0'; add.data.effective = '-1';
@@ -136,7 +137,7 @@ test('staged joint deletion and retargeting enforce only final incoming referenc
 
 test('final validation excludes transient-only scopes but validates emptied original scopes', async () => {
   const definition = structuredClone(activityDefinition);
-  definition.contracts.owner.validators = [{ scope: 'root', use: 'positive' }];
+  for (const index of definition.models.resource.indexes.slice(1)) index.validators = [{ scope: 'root', use: 'positive' }];
   const { catalog, store, records } = await setup(definition, { validators: { positive: { version: '1', validate: a => a.total > 0n } } });
   const before = await snapshot(store), temporary = { ...records[3], owner: 'temporary-owner' };
   const result = await store.transact(async tx => {

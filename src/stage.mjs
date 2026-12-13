@@ -2,7 +2,7 @@ import { readBatches } from './kv-data.mjs';
 import { validateRecord, projectRecord } from './catalog.mjs';
 import { canonical, decodeDomain, selectValue } from './values.mjs';
 import { sourceKey, catalogKey, incomingPrefix, incomingKey, claimKey, activeGenerationKey, initialGeneration } from './keys.mjs';
-import { insertPartition, treePut, treeDelete, readRoot, treeGet } from './tree.mjs';
+import { partitionEdits, readRoot } from './tree.mjs';
 import { affectedPathContributors, loadPathSources } from './reference-path.mjs';
 
 // The engine collects scopes across composed mutations. Only the transaction
@@ -106,30 +106,6 @@ function occurrencesBySlot(occurrences) {
   return new Map(occurrences.map(o => [canonical([o.view, o.slot]), o]));
 }
 
-async function reconcileMemberships(tx, catalog, oldRows, nextRows, additions) {
-  const old = occurrencesBySlot(oldRows);
-  const next = occurrencesBySlot(nextRows);
-  for (const key of new Set([...old.keys(), ...next.keys()])) {
-    const a = old.get(key), b = next.get(key);
-    const samePosition = a && b && equal(a.partition, b.partition) && equal(a.order, b.order);
-    if (samePosition) {
-      const node = await treeGet(tx, catalog, a, a);
-      if (!node || node.sourceId !== a.sourceId || node.slot !== a.slot || !equal(node.order, a.order) || !equal(node.contributions, a.contributions)) fail('CORRUPT_STATE', 'Missing or invalid old membership');
-      if (equal(a, b)) continue;
-      await treePut(tx, catalog, b);
-      continue;
-    }
-    if (a) {
-      if (!await treeDelete(tx, catalog, a)) fail('CORRUPT_STATE', 'Missing old membership');
-    }
-    if (b) {
-      const target = canonical(scopeOf(b));
-      if (!additions.has(target)) additions.set(target, []);
-      additions.get(target).push(b);
-    }
-  }
-}
-
 function membershipTransitions(oldRows, nextRows) {
   const old = occurrencesBySlot(oldRows);
   const next = occurrencesBySlot(nextRows);
@@ -204,15 +180,15 @@ export async function createMutation(tx, catalog, tenant) {
       const finals = new Map();
       for (const id of affected) finals.set(id, byId.has(id) ? byId.get(id).next : originals.get(id));
       const finalContext = await loadPathSources(tx, catalog, tenant, [...finals.values()], referenceWork);
-      const projections = [], additions = new Map();
+      const projections = [], edits = partitionEdits(catalog);
       for (const [id, record] of finals) {
         const rows = record ? projectRecord(catalog, record, finalContext) : [];
-        await reconcileMemberships(tx, catalog, before.get(id), rows, additions);
+        edits.add(before.get(id),rows);
         const entry = entries.get(id);
         entry.next = record; entry.header ??= record; entry.nextOccurrences = rows;
         projections.push({ sourceId: id, old: before.get(id), next: rows });
       }
-      for (const rows of additions.values()) await insertPartition(tx,catalog,rows);
+      await edits.apply(tx);
       state = 'open';
       return { sources: commands.map(command => ({ old: command.old, next: command.next })), projections, oldContext, finalContext };
     } catch (error) { state = 'failed'; throw error; }

@@ -4,14 +4,14 @@ import { prepareCatalog } from '../src/catalog.mjs';
 import { prepareAuthority, resolveAuthority, permits } from '../src/authority.mjs';
 
 const schema={type:'object',properties:{},additionalProperties:false};
-const catalog=prepareCatalog({name:'authority-test',version:'1',contracts:{},views:{},models:{item:{schema,access:true},secret:{schema}}});
+const catalog=prepareCatalog({name:'authority-test',version:'1',models:{item:{schema,access:true},secret:{schema}}});
 const grants=(actions=[],admin=false)=>({admin,resources:{item:actions}});
 const principal=(id,kind,parents,actions=[],active=true,admin=false)=>({id,kind,parents,active,grants:grants(actions,admin)});
 function fixture() {
   return {tenant:'t',principals:[
     principal('t','tenant',[],['read']),principal('admin','user',['t'],[],true,true),
     principal('g0','group',['t'],['create']),principal('g1','group',['g0'],['update']),
-    principal('gi','group',['t'],['delete'],false),principal('p','user',['t'],['use']),
+    principal('gi','group',['t'],['delete'],false),principal('p','user',['t'],['read']),
     principal('u','user',['g1','gi','p','t']),principal('child','user',['u']),principal('leaf','group',['child']),
     principal('peer','user',['g1']),principal('other','user',['t']),
   ]};
@@ -29,13 +29,12 @@ test('hand-drawn owner DAG separates direct group scope, descendants and action 
     assert.equal(permits(scope,record(owner),'update'),['u','child','leaf'].includes(owner),owner);
     assert.equal(permits(scope,record(owner),'create'),false,'grandparent grant must not inherit');
     assert.equal(permits(scope,record(owner),'delete'),false,'inactive parent grant must not inherit');
-    assert.equal(permits(scope,record(owner),'use'),false,'User-parent grant must not inherit');
   }
   for(const owner of ['t','g0','p','peer','other','absent']) assert.equal(permits(scope,record(owner),'read'),false,owner);
   assert.equal(permits(scope,record('u','item','different'),'read'),false);
 });
 
-test('delete excludes group parents, admin preserves owner scope, and Use requires effective explicit grant',()=>{
+test('delete excludes group parents, admin preserves owner scope, and obsolete actions are rejected',()=>{
   const graph=fixture(), user=graph.principals.find(p=>p.id==='u');
   user.grants=grants(['delete']);
   let scope=resolveAuthority(prepareAuthority(catalog,graph),{tenant:'t',actor:'u'});
@@ -45,10 +44,9 @@ test('delete excludes group parents, admin preserves owner scope, and Use requir
   scope=resolveAuthority(prepareAuthority(catalog,graph),{tenant:'t',actor:'u'});
   assert.equal(permits(scope,record('g1'),'create'),false);
   assert.equal(permits(scope,record('peer'),'read'),false);
-  assert.equal(permits(scope,record(),'use'),false);
-  graph.principals.find(p=>p.id==='g1').grants.resources.item.push('use');
-  scope=resolveAuthority(prepareAuthority(catalog,graph),{tenant:'t',actor:'u'});
-  assert.equal(permits(scope,record(),'use'),true,'raw explicit direct Group grant inherits');
+  assert.equal(permits(scope,record(),'delete'),false,'administrator status grants no resource action');
+  throws(()=>permits(scope,record(),'use'));
+  assert.equal(permits(scope,record(),'read'),true);
   assert.equal(permits(scope,record('u','secret'),'read'),false,'private model remains private for admin');
 });
 
@@ -70,7 +68,7 @@ test('principal and parent input permutations preserve the truth table',()=>{
   assert.equal(preparedA.identity,preparedB.identity);
   const a=resolveAuthority(preparedA,{tenant:'t',actor:'u'}),b=resolveAuthority(preparedB,{tenant:'t',actor:'u'});
   assert.deepEqual(sorted(a.accessible),sorted(b.accessible));
-  for(const owner of graph.principals.map(p=>p.id)) for(const action of ['read','create','update','delete','use']) assert.equal(permits(a,record(owner),action),permits(b,record(owner),action));
+  for(const owner of graph.principals.map(p=>p.id)) for(const action of ['read','create','update','delete']) assert.equal(permits(a,record(owner),action),permits(b,record(owner),action));
 });
 
 test('authority validates malformed graph controls and retains an active effective administrator',()=>{
@@ -128,4 +126,11 @@ test('diamond descendants appear once without including cousins through a shared
   assert.equal(scope.descendants.filter(id=>id==='diamond').length,1);
   assert.equal(permits(scope,record('tail'),'read'),true);
   assert.equal(permits(scope,record('peer'),'read'),false);
+});
+
+test('administrator status never substitutes for resource grants, even on a self-owned record',()=>{
+  const scope=resolveAuthority(prepareAuthority(catalog,fixture()),{tenant:'t',actor:'admin'});
+  assert.equal(scope.grants.admin,true);
+  for (const action of ['create','update','delete'])assert.equal(permits(scope,record('admin'),action),false);
+  assert.equal(permits(scope,record('admin'),'read'),true); // inherited from the tenant
 });

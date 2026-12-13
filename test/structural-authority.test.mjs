@@ -52,7 +52,7 @@ function definition() {
 function policy(revoked = false) {
   const principal = (id, kind, parents, resources = {}, admin = false) => ({ id, kind, parents, active: true, grants: { admin, resources } });
   return { tenant: 't', principals: [
-    principal('t', 'tenant', []), principal('admin', 'user', ['t'], { Invoice: ['use'] }, true),
+    principal('t', 'tenant', []), principal('admin', 'user', ['t'], { Invoice: ['read'], Entry: ['update'] }, true),
     principal('visible', 'group', ['admin'], revoked ? {} : { Invoice: ['read'], Entry: ['read', 'update'], Credit: ['read'] }),
     principal('hidden', 'group', ['admin']),
     principal('reader', 'user', ['visible']), principal('other-reader', 'user', ['hidden']),
@@ -269,6 +269,7 @@ test('R3/R4 ancestor retarget and contributor owner transfer settle tied invento
   const p = policy();
   for (const node of p.principals) {
     delete node.grants.resources.Entry; delete node.grants.resources.Credit;
+    if (node.id === 'admin') Object.assign(node.grants.resources,{Issue:['read','update'],Tax:['update']});
     if (node.id === 'visible') node.grants.resources.Tax = ['read'];
   }
   await store.transact(tx => tx.set('fixture-policy', p));

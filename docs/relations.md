@@ -33,12 +33,12 @@ distinct readable source records sorted by UTF-8 ID, with no raw counts or summa
 Repeated array positions are deduplicated. Work metrics go only to a trusted host
 callback; see [the API contract](api.md#js-p4b2-authorized-request-composition).
 
-By default authorized mutations require explicit Use for new/retargeted reference positions,
-including original/proposed/final target owners and final authority. Existing
-references and engine-managed repairs retain their separate integrity obligations.
+Authorized mutations require read access to all supplied target IDs, including
+retained references. Check original, proposed and final owners and final authority.
 The independent [authorized read](../test/authorized-read.test.mjs) and
-[mutation](../test/authorized-mutate.test.mjs) witnesses cover hidden contributors,
-missing Use, owner transfers, retargeting and atomic rollback. The full source-derived checker independently reconstructs the final graph.
+[mutation](../test/authorized-mutate.test.mjs) tests cover hidden contributors,
+revoked access, owner transfers, retargeting and atomic rollback. The checker
+reconstructs the final graph from sources.
 
 Under the accepted R3 contract, finite explicitly typed scalar reference paths can
 change a membership when an intermediate record changes and the contributor stays
@@ -70,9 +70,9 @@ check only requires the root. The independent checker counts logical references
 and verifies the exact physical representation. Array and other nonqualifying
 references retain separate incoming entries.
 
-The optional `permission: 'read'` relationship requires the target to be readable
-on every authored replacement, including a retained ID. Credential execution
-continues to require explicit Use. See [the example](../examples/dimensions.mjs).
+Reference permissions follow the ordinary read rule.
+[Invoice example](../examples/dimensions.mjs) shows reverse reuse.
+Credential execution also verifies request proofs, expiry and quotas.
 
 ## Performance and adapter boundary
 

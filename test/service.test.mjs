@@ -82,7 +82,7 @@ test('primary FoundationDB HTTP: transfers require both owners and fresh queries
   await expectError(mutate(f, 'forbidden-transfer', [moved]), 403, 'FORBIDDEN'); assert.deepEqual(await f.sourceRows(), before);
   const admin = await f.httpLogin('admin'); assert.deepEqual((await mutate(f, 'admin-transfer', [moved], admin)).body, { applied: 1 });
   const response = await f.call('/v1/query', { kind: 'index', query: { model: 'Entry', index: ownerIndex, partition: ['ledger'], limit: 10 } }, f.token); assert.deepEqual(response.body, { records: [] }); assert.equal(response.text.includes('hidden-entry'), false);
-  const revoked = pipelinePolicy(); revoked.principals.find(node => node.id === 'reader').active = false; await f.identity.replacePolicy(revoked); await expectError(f.call('/v1/echo', { echo: 'safe' }, f.token), 401, 'UNAUTHENTICATED');
+  const revoked = pipelinePolicy(); revoked.principals.find(node => node.id === 'reader').active = false; await f.identity.changePrincipals({put:revoked.principals}); await expectError(f.call('/v1/echo', { echo: 'safe' }, f.token), 401, 'UNAUTHENTICATED');
 });
 
 test('primary FoundationDB HTTP: public Object queries remain available while generic writes cannot bypass file lifecycle', { skip }, async t => {

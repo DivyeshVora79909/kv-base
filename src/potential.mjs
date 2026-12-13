@@ -1,7 +1,7 @@
 import { canonical, fingerprint, decodeDomain, compareDomain, fail } from './values.mjs';
 import { projectRecord } from './catalog.mjs';
 import { rootKey, nodeKey, occurrenceToken, potentialOwnerKey } from './keys.mjs';
-import { treeGet, treePut, treeDelete } from './tree.mjs';
+import { partitionEdits } from './tree.mjs';
 import { normalizeRange, belowRange, aboveRange } from './range.mjs';
 import { normalizeScope } from './index-declaration.mjs';
 import { loadPathSources } from './reference-path.mjs';
@@ -39,23 +39,13 @@ export async function outputPathSources(tx,catalog,tenant,outputs,overrides=new 
 export async function replacePotential(tx,catalog,tenant,producerId,oldOutputs,newOutputs,{oldSources=new Map()}={}) {
   decodeDomain('id',tenant);decodeDomain('id',producerId);
   const before=inventory(catalog,tenant,oldOutputs,await outputPathSources(tx,catalog,tenant,oldOutputs,oldSources)), after=inventory(catalog,tenant,newOutputs,await outputPathSources(tx,catalog,tenant,newOutputs)), internal=potentialCatalog(catalog);
-  // All guards precede writes, including no-op guards and orphan node checks.
+  // Validate owners first. The shared edit path verifies reachability and absence, even on no-ops.
   for(const id of before.ids)check(owner(await tx.get(potentialOwnerKey(catalog,tenant,id)))===producerId);
   for(const id of after.ids)if(!before.ids.has(id))check(await tx.get(potentialOwnerKey(catalog,tenant,id))===undefined);
-  for(const o of before.occurrences.values()) {
-    const stored=await tx.get(nodeKey(internal,o,occurrenceToken(o))), reachable=await treeGet(tx,internal,o,o);
-    check(stored && reachable && equal(stored.order,o.order) && equal(stored.contributions,{}));
-  }
-  for(const [key,o] of after.occurrences) {
-    const old=before.occurrences.get(key);
-    if(old && equal(old.order,o.order))continue;
-    const stored=await tx.get(nodeKey(internal,o,occurrenceToken(o)));
-    // A move in this very scope has the same physical token; all other rows must be absent.
-    check(old ? stored && equal(stored.order,old.order) : stored===undefined);
-  }
-  for(const [key,o] of before.occurrences)if(!equal(o,after.occurrences.get(key)))check(await treeDelete(tx,internal,o));
+  const edits=partitionEdits(internal);
+  edits.add(before.occurrences.values(),after.occurrences.values());
+  await edits.apply(tx);
   for(const id of before.ids)if(!after.ids.has(id))await tx.delete(potentialOwnerKey(catalog,tenant,id));
-  for(const [key,o] of after.occurrences)if(!equal(o,before.occurrences.get(key)))await treePut(tx,internal,o);
   for(const id of after.ids)if(!before.ids.has(id))await tx.set(potentialOwnerKey(catalog,tenant,id),{producer:producerId});
 }
 export async function potentialPredecessors(tx,catalog,tenant,reads,{maxVisits=Infinity}={}) {

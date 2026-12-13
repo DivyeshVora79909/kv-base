@@ -68,7 +68,7 @@ export async function writeBackup({ runtime, objectRoot, directory: target, keyr
     const staging = `${target}.staging-${randomUUID()}`; let created = false;
     try {
       await mkdir(staging, { mode: 0o700 }); created = true;
-      await runtime.engine.check(); const before = await runtime.objects.checkFiles({ maxFiles: caps.maxFiles, maxBytes: caps.maxFileBytes });
+      await runtime.identity.checkAuthority(); await runtime.engine.check(); const before = await runtime.objects.checkFiles({ maxFiles: caps.maxFiles, maxBytes: caps.maxFileBytes });
       const snapshot = await (runtime.storage??runtime.engine.store).captureCheckpoint(checkpointLimits), encoded = serialize(snapshot); if (encoded.length > caps.maxSnapshotBytes) fail('BACKUP_LIMIT', 'Checkpoint artifact exceeds byte limit');
       await privateWrite(join(staging, 'snapshot.bin'), encoded);
       const files = await copyFiles(objectRoot, join(staging, 'files'), before.files, caps), afterFiles = await runtime.objects.checkFiles({ maxFiles: caps.maxFiles, maxBytes: caps.maxFileBytes });
@@ -128,6 +128,7 @@ export async function prepareRestoration({ backupDirectory, keyring, target, cat
   if(runtime.storage!==target.store)fail('RESTORE_TARGET_MISMATCH','Candidate opener replaced the selected storage handle');
   if (runtime.engine.catalog.identity !== catalog.identity || runtime.engine.tenant !== tenant) fail('BACKUP_SCOPE', 'Candidate runtime differs');
   try {
+    await runtime.identity.checkAuthority();
     const engine = await runtime.engine.check(), objects = await runtime.objects.checkFiles({ maxFiles: loaded.limits.maxFiles, maxBytes: loaded.limits.maxFileBytes });
     const expected = loaded.manifest.files.map(({ mode, ...file }) => file); const ordered=files=>[...files].sort((a,b)=>Buffer.compare(Buffer.from(fileIdentity(a)),Buffer.from(fileIdentity(b)))); if (canonical(ordered(objects.files)) !== canonical(ordered(expected))) fail('BACKUP_INTEGRITY', 'Restored complete file inventory differs');
     const descriptor = { version: '1', clusterFile, prefix, objectRoot, tenant, catalogIdentity: catalog.identity, incarnation,previousIncarnations:ancestors, backupId: loaded.manifest.backupId, backupDigest: loaded.digest };
@@ -150,6 +151,7 @@ export async function activateRestoration({ handle, deploymentFile, operationId,
   await stopPrevious();
   return await held.runtime.quiesce(async()=>{
   const captured=await held.runtime.storage.captureCheckpoint(held.checkpointLimits);if(!isDeepStrictEqual(captured,held.loaded.snapshot))fail('RESTORE_CANDIDATE_CHANGED','Candidate differs from the authenticated checkpoint');
+  await held.runtime.identity.checkAuthority();
   await held.runtime.engine.check();const checkedFiles=await held.runtime.objects.checkFiles({maxFiles:held.loaded.limits.maxFiles,maxBytes:held.loaded.limits.maxFileBytes});const order=files=>[...files].sort((a,b)=>Buffer.compare(Buffer.from(fileIdentity(a)),Buffer.from(fileIdentity(b))));if(canonical(order(checkedFiles.files))!==canonical(order(held.loaded.manifest.files.map(({mode,...file})=>file))))fail('RESTORE_CANDIDATE_CHANGED','Candidate file inventory differs from signed backup');for(const file of held.loaded.manifest.files){const info=await lstat(join(held.descriptor.objectRoot,fileIdentity(file)));if((info.mode&0o777)!==file.mode)fail('RESTORE_CANDIDATE_CHANGED','Candidate file mode differs');}
   const descriptor = { ...prior, ...held.descriptor, restoreOperationId: operationId }, staging = `${deploymentFile}.staging-${randomUUID()}`; let created = false;
   try {

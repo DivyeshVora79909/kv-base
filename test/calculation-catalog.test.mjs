@@ -5,7 +5,7 @@ import { fingerprint } from '../src/values.mjs';
 import { createMemoryStore } from '../src/memory.mjs';
 import { mutate } from '../src/mutate.mjs';
 import { checkStore } from '../src/check.mjs';
-const definition = () => ({ name:'calc',version:'1',contracts:{},views:{},models:{source:{schema:{type:'object',properties:{},additionalProperties:false},calculations:[{slot:'result',use:'derive'}]},output:{managed:true,schema:{type:'object',properties:{},additionalProperties:false}}} });
+const definition = () => ({ name:'calc',version:'1',models:{source:{schema:{type:'object',properties:{},additionalProperties:false},calculations:[{slot:'result',use:'derive'}]},output:{managed:true,schema:{type:'object',properties:{},additionalProperties:false}}} });
 const implementation = () => ({version:'1',resolve:async()=>({}),evaluate:()=>({})});
 const prepare = (d=definition(), impl=implementation()) => prepareCatalog(d,{calculations:{derive:impl}});
 
@@ -52,7 +52,7 @@ test('identity pins used versions and declarations without hashing callback sour
   const b=definition(); b.models.source.calculations[0].slot='other'; assert.notEqual(a.identity,prepare(b).identity);
   assert.equal(a.identity,prepareCatalog(d,{calculations:{derive:implementation(),unused:{version:'9'}}}).identity);
   delete d.models.source.calculations; delete d.models.output.managed;
-  const p=prepareCatalog(d); assert.equal(p.identity,fingerprint({representationVersion:2,declaration:d,monoids:{},validators:{}})); assert.equal(p.identity,prepare(d).identity);
+  const p=prepareCatalog(d); assert.equal(p.identity,fingerprint({representationVersion:3,declaration:{...d,contracts:{},views:{}},monoids:{},validators:{}})); assert.equal(p.identity,prepare(d).identity);
   for(const model of Object.values(p.models)){assert.equal(model.managed,false);assert.deepEqual(model.calculations,[]);}
 });
 
@@ -71,9 +71,10 @@ test('malformed calculation declarations, managed anchors and implementations re
 });
 
 test('contract and view calculations and all nonempty dependencies remain unsupported',()=>{
-  for(const location of ['catalog','contract','view'])for(const key of ['calculations','dependencies']){
-    const d={name:'placement',version:'1',contracts:{c:{version:'1',partition:[],order:'integer',inputs:{},aggregates:{}}},views:{v:{contract:'c'}},models:{}};
-    const target=location==='catalog'?d:location==='contract'?d.contracts.c:d.views.v;target[key]=[{slot:'result',use:'derive'}];
+  for(const location of ['catalog','index'])for(const key of ['calculations','dependencies']){
+    const d=definition();
+    d.models.source.indexes=[{version:'1',partitionFields:[],orderFields:['at'],roles:{at:'integer'},inputs:{},aggregates:{}}];
+    const target=location==='catalog'?d:d.models.source.indexes[0];target[key]=[{slot:'result',use:'derive'}];
     assert.throws(()=>prepare(d),{code:'INVALID_CATALOG'});
   }
 });

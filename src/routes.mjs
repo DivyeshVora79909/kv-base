@@ -1,7 +1,7 @@
 import { canonical, fingerprint, decodeDomain, compareDomain, fail } from './values.mjs';
 import { normalizeRange, containsRange } from './range.mjs';
 import { nodeKey, occurrenceToken } from './keys.mjs';
-import { treePut, treeDelete, treeGet, readRoot } from './tree.mjs';
+import { partitionEdits, readRoot } from './tree.mjs';
 import { normalizeScope } from './index-declaration.mjs';
 
 const own = (o,k) => Object.hasOwn(o,k);
@@ -79,17 +79,16 @@ export async function replaceRoutes(tx,catalog,tenant,subscriber,registrations) 
   for(const r of previous) {
     check(equal(await tx.get(rowKey(catalog,tenant,subscriber,r.slot)),r));
     if(r.kind==='field')check(equal(await tx.get(directKey(catalog,tenant,subscriber,r)),{subscriber,slot:r.slot}));
-    else {
-      const o=occurrence(catalog,tenant,subscriber,r), n=await treeGet(tx,internal,o,o);
-      check(n && equal(n.contributions,o.contributions));
-    }
   }
+  const ranges=rows=>rows.filter(r=>r.kind==='range').map(r=>occurrence(catalog,tenant,subscriber,r));
+  const edits=partitionEdits(internal);
+  edits.add(ranges(previous),ranges(next));
+  await edits.apply(tx);
   const beforeBySlot=new Map(previous.map(r=>[r.slot,r]));
   const afterBySlot=new Map(next.map(r=>[r.slot,r]));
   for(const r of previous) {
     if(equal(r,afterBySlot.get(r.slot)))continue;
     if(r.kind==='field')await tx.delete(directKey(catalog,tenant,subscriber,r));
-    else check(await treeDelete(tx,internal,occurrence(catalog,tenant,subscriber,r)));
     await tx.delete(rowKey(catalog,tenant,subscriber,r.slot));
   }
   for(const r of next) {
@@ -97,7 +96,6 @@ export async function replaceRoutes(tx,catalog,tenant,subscriber,registrations) 
     check(await tx.get(rowKey(catalog,tenant,subscriber,r.slot))===undefined);
     await tx.set(rowKey(catalog,tenant,subscriber,r.slot),r);
     if(r.kind==='field')await tx.set(directKey(catalog,tenant,subscriber,r),{subscriber,slot:r.slot});
-    else await treePut(tx,internal,occurrence(catalog,tenant,subscriber,r));
   }
   if(next.length)await tx.set(listKey(catalog,tenant,subscriber),next);
   else await tx.delete(listKey(catalog,tenant,subscriber));

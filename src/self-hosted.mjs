@@ -70,7 +70,7 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
   const deliveryContext = suppliedDeliveryContext ?? { tenant: descriptor.tenant, actor: deliveryActor }; fields(deliveryContext, ['tenant', 'actor']); if (deliveryContext.tenant !== descriptor.tenant) fail('INVALID_DEPLOYMENT', 'Delivery scope differs');
   const keyring = suppliedKeyring ?? createKeyring({ keys, activeKey }), storage = suppliedStorage ?? await openFoundationDbStore({ clusterFile: descriptor.clusterFile, prefix: descriptor.prefix });
   if (storage.location?.adapter !== 'foundationdb' || storage.location.clusterFile !== descriptor.clusterFile || storage.location.prefix !== descriptor.prefix) { if (!suppliedStorage) await storage.close(); fail('INVALID_DEPLOYMENT', 'Storage must bind the selected FoundationDB target'); }
-  let service, scheduler, closing = false, closed = false, draining = false, serving = false, starting = false, closePromise, pausePromise, startPromise, quiescePromise, maintenance;
+  let service, stopScheduler, closing = false, closed = false, draining = false, serving = false, starting = false, closePromise, pausePromise, startPromise, quiescePromise, maintenance;
   const work = new Set(), maintenanceWork = new Set(), token = Symbol('runtime admission');
   function track(callback, mode) {
     const context = { token, mode, active: true }, tasks = mode === 'maintenance' ? maintenanceWork : work;
@@ -133,14 +133,14 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
       for (const credential of request.providerCredentials) await custody.storeRevision(tx, deliveryContext, credential);
       await tx.set(claimKey, { ...claim, phase: 'complete' }); return { bootstrapped: true, catalogIdentity: catalog.identity, actors: request.credentials.length, sources: request.sources.length, providerCredentials: request.providerCredentials.length };
     }, { receipt: { id: operationKey(request.operationId), digest }, beforeCommit: getRestoreFence, afterCommit: () => onBootstrapPhase('seeded') });
-    await engine.check(); await objects.checkFiles(objectCheckLimits); return result;
+    await engine.check(); await identity.checkAuthority(); await objects.checkFiles(objectCheckLimits); return result;
   }
   async function health() {
     if (closed || closing || draining) return { status: 'stopped' };
     try { await getRestoreFence(); const ready = await engine.read(async tx => { const claim = await tx.get(claimKey); if (claim?.phase !== 'complete') return false; await identity.getAuthorityInTransaction(tx); return true; }); return { status: ready ? 'ready' : 'uninitialized' }; }
     catch { return { status: 'unavailable' }; }
   }
-  const safeIdentity = guarded(identity, ['getAuthorityInTransaction', 'inspectActorInTransaction']), safeProofs = guarded(proofs), safeObjects = guarded(objects, ['checkFiles', 'inspectFiles', 'reconcile']);
+  const safeIdentity = guarded(identity, ['getAuthorityInTransaction', 'inspectActorInTransaction','checkAuthority']), safeProofs = guarded(proofs), safeObjects = guarded(objects, ['checkFiles', 'inspectFiles', 'reconcile']);
   const safeEngine = guarded(engine, ['read', 'getReceipt', 'check'], ['releaseCursor']), safeCustody = guarded(custody, [], ['open', 'sealRequest', 'openRequest', 'requestDigest']), safeWorker = guarded(worker);
   const operations = {
     '/v1/proof/begin': { authenticated: false, handle: (_token, input) => { fields(input, ['username', 'channel', 'operationId'], undefined, 'BAD_REQUEST'); const actor = Object.hasOwn(logins, input.username) ? logins[input.username] : 'unmapped-public'; return safeProofs.begin({ actor, channel: input.channel, operationId: input.operationId }); } },
@@ -150,7 +150,7 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
   function stopAdmission() {
     if (!pausePromise) {
       draining = true;
-      pausePromise = (async () => { await startPromise?.catch(() => {}); await scheduler?.stop(); await service?.close(); serving = false; await settle(work); })();
+      pausePromise = (async () => { await startPromise?.catch(() => {}); await stopScheduler?.(); await service?.close(); serving = false; await settle(work); })();
     }
     return pausePromise;
   }
@@ -164,26 +164,39 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
     if (typeof callback !== 'function' || closed || closing || quiescePromise) return Promise.reject(Object.assign(Error('One trusted quiesced operation required'), { code: 'SERVICE_CLOSED' }));
     quiescePromise = (async () => { await stopAdmission(); try { maintenance = track(callback, 'maintenance'); const result = await maintenance; await settle(maintenanceWork); return result; } finally { await settle(maintenanceWork); await close(); } })(); return quiescePromise;
   }
-  function start({ host = '127.0.0.1', port = 0, workerIntervalMs = 60000, maxJobs = 1 } = {}) {
+  function start({ host = '127.0.0.1', port = 0, audit = false, scheduler:shared, workerIntervalMs = shared ? 0 : 60000, maxJobs = 1 } = {}) {
     if (contexts.getStore()?.token === token && contexts.getStore().active) return Promise.reject(Object.assign(Error('Cannot start inside admitted runtime work'), { code: 'NESTED_RUNTIME' }));
     if (closing || closed || draining || serving || starting) return Promise.reject(Object.assign(Error('Runtime cannot admit another start'), { code: 'SERVICE_CLOSED' }));
+    if (typeof audit!=='boolean') return Promise.reject(Object.assign(Error('Expected boolean audit option'), { code:'INVALID_DEPLOYMENT' }));
+    if (shared!==undefined && (typeof shared?.register!=='function' || workerIntervalMs!==0 || maxJobs!==1)) return Promise.reject(Object.assign(Error('A shared scheduler owns its own budget and interval'), { code: 'INVALID_DEPLOYMENT' }));
     if (!Number.isSafeInteger(workerIntervalMs) || workerIntervalMs < 0 || workerIntervalMs > 2147483647 || !Number.isSafeInteger(maxJobs) || maxJobs < 1) return Promise.reject(Object.assign(Error('Finite worker schedule required'), { code: 'INVALID_DEPLOYMENT' }));
     starting = true;
     startPromise = admit(async () => {
       try {
-        await getRestoreFence(); if ((await health()).status !== 'ready') fail('IDENTITY_UNINITIALIZED', 'Bootstrap must complete before service start'); await engine.check(); await objects.checkFiles(objectCheckLimits);
+        await getRestoreFence(); if ((await health()).status !== 'ready') fail('IDENTITY_UNINITIALIZED', 'Bootstrap must complete before service start');
+        if (audit) { await identity.checkAuthority(); await engine.check(); await objects.checkFiles(objectCheckLimits); }
         if (closing || draining || closed) fail('SERVICE_CLOSED', 'Startup lost admission');
         service = createService({ engine: safeEngine, inbox, identity: safeIdentity, objects: safeObjects, logins, publicModels, operations, getHealth: admittedHealth, admitRequest: callback => admit(callback), clock, onError, ...serviceLimits });
-        if (workerIntervalMs) {
-          const subscriptions = [...effectSubscriptions(engine, { drain:drainEffects }), ...(inbox?.subscriptions() ?? [])];
-          scheduler = createRootScheduler({ subscriptions, clock, onError });
+        const address=await service.listen({ host, port });
+        try {
+          if (closing || draining || closed) fail('SERVICE_CLOSED', 'Startup lost admission');
+          if (shared || workerIntervalMs) {
+            const subscriptions=[...effectSubscriptions(engine,{ drain:drainEffects }),...(inbox?.subscriptions()??[])];
+            if (shared) stopScheduler=await shared.register(subscriptions);
+            else {
+              const scheduler=createRootScheduler({ subscriptions, clock, onError });
+              stopScheduler=scheduler.stop;
+              scheduler.start({ reconcileMs:workerIntervalMs, maxJobs });
+            }
+          }
+          if (closing || draining || closed) fail('SERVICE_CLOSED', 'Startup lost admission');
+          serving=true;
+        } catch(error) {
+          await stopScheduler?.();
+          stopScheduler=undefined;
+          await service.close();
+          throw error;
         }
-        let address;
-        try { address = await service.listen({ host, port }); }
-        catch (error) { await scheduler?.stop(); scheduler = undefined; throw error; }
-        if (closing || draining || closed) { await service.close(); fail('SERVICE_CLOSED', 'Startup lost admission'); }
-        serving = true;
-        if (scheduler) scheduler.start({ reconcileMs:workerIntervalMs, maxJobs });
         return { ...address, url: 'http://' + (address.host.includes(':') ? '[' + address.host + ']' : address.host) + ':' + address.port };
       } finally { starting = false; }
     }); return startPromise;

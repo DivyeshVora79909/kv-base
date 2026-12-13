@@ -1,3 +1,5 @@
+import { activityIndexes } from '../examples/activity.mjs';
+import { indexId } from '../src/index-declaration.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createMemoryStore, prepareCatalog, projectRecord, sourceOracle } from '../src/index.mjs';
@@ -14,8 +16,8 @@ test('prepared views, source oracle and transaction overlay compose with forward
   assert.deepEqual(result, expected);
   assert.equal(result.trees.reduce((count, tree) => count + tree.count, 0), 9);
   assert.equal(records.reduce((count, record) => count + projectRecord(catalog, record).length, 0), 9);
-  const effective = result.trees.find(tree => tree.view === 'ownerEffective' && tree.partition[1] === 'team');
-  const created = result.trees.find(tree => tree.view === 'ownerCreated' && tree.partition[1] === 'team');
+  const effective = result.trees.find(tree => tree.view === indexId(activityIndexes.ownerEffective) && tree.partition[1] === 'team');
+  const created = result.trees.find(tree => tree.view === indexId(activityIndexes.ownerCreated) && tree.partition[1] === 'team');
   assert.deepEqual(effective.aggregates.prefix, { sum: 6n, minPrefix: 0n });
   assert.deepEqual(created.aggregates.prefix, { sum: 6n, minPrefix: -4n });
   const baseline = await store.read(tx => tx.scan());

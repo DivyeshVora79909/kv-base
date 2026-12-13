@@ -48,8 +48,8 @@ channels and provider clients. The opener admits no HTTP or workers by default.
 policy, enrolled credentials, initial ordinary sources and provider credentials.
 It retains private request identity and resumes its original phases after restart;
 a different request cannot take over the same initialized namespace. Provider
-credentials require a delivery principal with explicit Credential Use. No public
-bootstrap, enrollment, policy or secret endpoint exists.
+credentials require a delivery principal with read access to the credential.
+Bootstrap, principal edits, enrollment and secrets remain operator-only.
 
 After bootstrap, call `start({host:'127.0.0.1',port:8080})`. A service manager can run
 an operator-owned ordinary ESM entry module that imports these functions and the
@@ -61,18 +61,25 @@ the next due root or the next reconciliation, by default every 60 seconds.
 The default `maxJobs: 1` admits one job. Increase it to allow independent
 queues to make progress while a provider is busy. The built-in scheduler
 permits up to four concurrent queues. Set `workerIntervalMs: 0` to disable
-automatic dispatch. Periodic repair visits
-the registered roots. The separate startup integrity audit still scans sources
-and files. Optional [signed webhooks](api.md#authenticated-webhook-inbox) use
-the same scheduling and shutdown boundary.
+automatic dispatch. Periodic repair visits the registered roots. Normal
+restart checks readiness and the restore fence. Pass `audit:true` to `start`
+for full graph, source and file checks before ingress. Optional
+[signed webhooks](api.md#authenticated-webhook-inbox) share the same workers.
+
+To pool workers, start one `createRootScheduler` in a trusted host. Open one
+runtime per tenant with its own descriptor, credentials and listener. Pass
+`scheduler` to each runtime's `start` and set worker budgets and intervals
+on the shared scheduler. Close the runtimes before stopping that scheduler.
+See [registration and discovery](api.md#scheduling-from-durable-roots).
 The runtime stops admission and drains admitted HTTP,
 uploads and registered provider work before closing storage. Health exposes only a
 sanitized status. Keep privileged source/worker/inspection APIs inside that process;
 use the runtime's registered worker admission when serving requests.
-Configure `objectCheckLimits` on `openSelfHosted` for retained inventories and file
-bytes at bootstrap/start. The four positive bounds are `maxSources`, `maxRows`,
-`maxFiles` and `maxBytes`; defaults are10000 and256MiB. Cleaned version history
-still consumes row budget. Source/row scans use at most128-key pages per snapshot.
+Configure `objectCheckLimits` on `openSelfHosted` for retained inventories and
+bytes during bootstrap and audits. The four positive bounds are `maxSources`,
+`maxRows`, `maxFiles` and `maxBytes` with defaults of 10,000 entries and 256 MiB.
+Cleaned history still consumes row budget. Source and row scans use pages of
+up to 128 keys per snapshot.
 Increase these declared budgets before growth reaches them; native transaction
 lifetime, total memory and full engine checks remain separate limits.
 

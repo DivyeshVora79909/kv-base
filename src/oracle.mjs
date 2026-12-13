@@ -30,7 +30,7 @@ export function sourceOracle(prepared, records) {
     sources.set(key, record);
   }
   for (const record of sources.values()) {
-    const model = prepared.definition.models[record.model];
+    const model = prepared.compiled.models[record.model];
     for (const reference of model.references ?? []) {
       if (!own(record.data, reference.field)) continue;
       const value = record.data[reference.field];
@@ -45,7 +45,7 @@ export function sourceOracle(prepared, records) {
     }
     for (const unique of model.uniqueness ?? []) {
       const values = unique.fields.map(selector => {
-        const selected = select(record, selector, sources, prepared.definition.models);
+        const selected = select(record, selector, sources, prepared.compiled.models);
         if (!selected.present) reject('MISSING_CLAIM', `Missing claim value ${unique.slot}`);
         return selected.value;
       });
@@ -55,12 +55,12 @@ export function sourceOracle(prepared, records) {
       claims.push({ tenant: record.tenant, model: record.model, slot: unique.slot, values, sourceId: record.id });
     }
     for (const binding of model.memberships ?? []) {
-      const contractId = prepared.definition.views[binding.view].contract;
-      const declaration = prepared.definition.contracts[contractId];
+      const contractId = prepared.compiled.views[binding.view].contract;
+      const declaration = prepared.compiled.contracts[contractId];
       const contract = prepared.contracts[contractId];
       let missing = false;
       const read = (selector, domain) => {
-        const selected = select(record, selector, sources, prepared.definition.models);
+        const selected = select(record, selector, sources, prepared.compiled.models);
         if (!selected.present) { missing = true; return undefined; }
         return decodeDomain(domain, selected.value);
       };
@@ -80,8 +80,8 @@ export function sourceOracle(prepared, records) {
   }
   const trees = [...groups.values()];
   for (const tree of trees) {
-    const declaration = prepared.definition.contracts[prepared.definition.views[tree.view].contract];
-    const contract = prepared.contracts[prepared.definition.views[tree.view].contract];
+    const declaration = prepared.compiled.contracts[prepared.compiled.views[tree.view].contract];
+    const contract = prepared.contracts[prepared.compiled.views[tree.view].contract];
     tree.members.sort((a, b) => compareDomain(declaration.order, a.order, b.order) || textCompare(a.sourceId, b.sourceId) || textCompare(a.slot, b.slot));
     tree.count = tree.members.length;
     tree.aggregates = Object.create(null);

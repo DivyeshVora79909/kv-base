@@ -1,3 +1,4 @@
+import { causalIndex } from '../examples/causal.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { prepareCatalog, createMemoryStore, mutate, checkStore, settlementOracle, canonical, fingerprint } from '../src/index.mjs';
@@ -42,7 +43,7 @@ test('resolver parent and changed dependency with equal output install final rou
 test('final range bounds reverse old causal ordering in both command orders',async()=>{
   for(const reverse of [false,true]){
     const c=config(),resolve=c.calculations.derive.resolve;
-    c.calculations.derive.resolve=async args=>{const shape=await resolve(args);shape.reads=[{slot:'range',kind:'range',view:'effective',partition:[args.record.data.sources[0]],aggregate:'total',lower:{value:0n},upper:{value:BigInt(args.record.data.at)}}];return shape;};
+    c.calculations.derive.resolve=async args=>{const shape=await resolve(args);shape.reads=[{slot:'range',kind:'range',index:causalIndex,partition:[args.record.data.sources[0]],aggregate:'total',lower:{value:[0n]},upper:{value:[BigInt(args.record.data.at)]}}];return shape;};
     const {store,catalog}=setup(c),base=causalDiamond()[0];
     await mutate(store,catalog,'t',[base,causalAnchor('A',['base'],'2'),causalAnchor('B',['A'],'3',{at:'2'})].map(put));assert.equal(await amount(store,'B'),'60');
     const changes=[causalAnchor('B',['base'],'3'),causalAnchor('A',['B'],'2',{at:'2'})];await mutate(store,catalog,'t',(reverse?changes.toReversed():changes).map(put));
@@ -52,7 +53,7 @@ test('final range bounds reverse old causal ordering in both command orders',asy
 
 test('old managed positions are withdrawn before a query can consume a moved predecessor',async()=>{
   const c=config(),resolve=c.calculations.derive.resolve;
-  c.calculations.derive.resolve=async args=>{const shape=await resolve(args);if(args.record.data.range){shape.reads=[{slot:'range',kind:'range',view:'effective',partition:['inputs'],aggregate:'total',upper:{value:2n}}];shape.outputs[0].data.group='results';}return shape;};
+  c.calculations.derive.resolve=async args=>{const shape=await resolve(args);if(args.record.data.range){shape.reads=[{slot:'range',kind:'range',index:causalIndex,partition:['inputs'],aggregate:'total',upper:{value:[2n]}}];shape.outputs[0].data.group='results';}return shape;};
   const {store,catalog}=setup(c),base=causalDiamond()[0],a=causalAnchor('A',['base'],'2',{group:'inputs',at:'1'}),reader=causalAnchor('R',[],'1',{range:true});
   await mutate(store,catalog,'t',[base,a,reader].map(put));assert.equal(await amount(store,'R'),'20');
   a.data.at='9';await mutate(store,catalog,'t',[put(a)]);assert.equal(await amount(store,'R'),'0');await verify(store,catalog);
@@ -98,7 +99,7 @@ test('authored managed and generated identity create update delete commands reje
 });
 
 test('live empty potential scope validates identity even when actual output is null',async()=>{
-  const c=config();c.definition.contracts.amounts.validators=[{scope:'root',use:'positive'}];
+  const c=config();for(const index of c.definition.models.fact.indexes)index.validators=[{scope:'root',use:'positive'}];
   const {store,catalog}=setup(c,{validators:{positive:{version:'1',validate:s=>s.total>0n}}});
   await rejectsAtomic(store,()=>mutate(store,catalog,'t',[put(causalAnchor('A',[],'1',{enabled:false}))]),'VALIDATION_FAILED');
 });

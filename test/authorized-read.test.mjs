@@ -15,7 +15,6 @@ const index = ['Entry', ['account','owner','active'], ['effective']];
 function definition() {
   return {
     name: 'authorized-read-witness', version: '1',
-    contracts: {}, views: {},
     models: {
       Entry: {
         schema: { type: 'object', additionalProperties: false, properties: {
@@ -158,12 +157,13 @@ test('authorized pages track independently modeled payload, order, owner and lif
 
 test('shared business summaries retain hidden contributions without disclosing hidden rows or summary values', async () => {
   const declaration = definition();
-  declaration.contracts.shared = { version: '1', partition: ['string'], order: 'integer', inputs: { amount: 'integer' }, aggregates: { total: { monoid: 'sum', input: 'amount' } } };
-  declaration.views.sharedEffective = { contract: 'shared' };
-  declaration.models.Entry.memberships.push({ slot: 'shared', view: 'sharedEffective', partition: [{ field: 'account' }], order: { field: 'effective' }, inputs: { amount: { field: 'amount' } }, onMissing: 'reject' });
+  const sharedIndex=['Entry',['account'],['effective']];
+  declaration.models.Entry.indexes.push({version:'1',partitionFields:sharedIndex[1],orderFields:sharedIndex[2],
+    roles:{account:'string',effective:'integer'},inputs:{amount:'integer'},aggregates:{total:{monoid:'sum',input:'amount'}}});
+  declaration.models.Entry.memberships.push({ slot: 'shared', index:sharedIndex, partition: [{ field: 'account' }], order: [{ field: 'effective' }], inputs: { amount: { field: 'amount' } }, onMissing: 'reject' });
   const rows = [anchor(), record('visible', 'u', 1, { amount: '7' }), record('hidden-contributor', 'x', 2, { amount: '900000000000000000000', label: 'hidden body' })];
   const f = await fixture(rows, declaration);
-  const shared = await f.store.read(tx => treeAggregate(tx, f.catalog, { tenant: 't', view: 'sharedEffective', partition: ['book'] }));
+  const shared = await f.store.read(tx => treeAggregate(tx, f.catalog, { tenant: 't', index:sharedIndex, partition: ['book'] }));
   assert.equal(shared.total, 900000000000000000007n);
   const page = await read(f);
   assert.deepEqual(page, { records: [rows[1]] });
@@ -369,4 +369,25 @@ test('protected empty owner roots and empty incoming ranges remain in the read e
   assert.deepEqual(await readIncomingAuthorized(capture(guards => { incomingGuards = guards; }), f.catalog, context,
     { targetId: 'anchor', model: 'Entry', slot: 'target', limit: 10 }, f.options), { records: [] });
   assert.ok(incomingGuards.some(guard => guard.type === 'range' && guard.prefix === incomingPrefix(f.catalog, 't', 'anchor')));
+});
+
+test('automatic owner merge uses observed group sizes, applies residual predicates before the limit and rejects incompatible orders',async()=>{
+  const d=definition(), model=d.models.Entry;
+  const byLabel=['Entry',['owner','label'],['effective']];
+  model.indexes.push({version:'1',partitionFields:byLabel[1],orderFields:byLabel[2],
+    roles:{owner:'id',label:'string',effective:'integer'},inputs:{},aggregates:{}});
+  model.memberships.push({slot:'label',index:byLabel,partition:[{header:'owner'},{field:'label'}],
+    order:[{field:'effective'}],inputs:{},onMissing:'reject'});
+  const rows=[anchor(),record('unrelated','u',0,{account:'else',label:'wanted'}),record('first','g',1,{label:'wanted'}),
+    record('last','d',5,{label:'wanted'}),record('private','x',-1,{label:'wanted'})];
+  for(let i=0;i<30;i++)rows.push(record('row'+i,'u',i));
+  const f=await fixture(rows,d), plans=[];
+  const run=query=>readAuthorized(f.store,f.catalog,context,query,{...f.options,onMetrics:m=>plans.push(m.index)});
+  const q={model:'Entry',where:{account:'book',active:true,label:'wanted'},orderBy:['effective'],limit:1};
+  assert.deepEqual((await run(q)).records.map(r=>r.id),['first']);
+  assert.deepEqual(plans.pop(),byLabel);
+  assert.deepEqual((await run({...q,where:{...q.where,account:'else'}})).records.map(r=>r.id),['unrelated']);
+  assert.deepEqual(plans.pop(),index);
+  for (const bad of [{range:{lower:{value:['1'],sourceId:'first',slot:'label'}}},{orderBy:['amount']},{where:{}},{where:{redacted:'secret'}},{index}])
+    await assert.rejects(run({...q,...bad}),{code:'INVALID_READ'});
 });

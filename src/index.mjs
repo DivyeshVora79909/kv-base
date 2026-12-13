@@ -21,7 +21,7 @@ export { createKeyring } from './keyring.mjs';
 export { createIdentity } from './identity.mjs';
 export { createWebhookInbox, webhookModel, WEBHOOK_QUEUE } from './webhooks.mjs';
 export { createRootScheduler } from './root-scheduler.mjs';
-export { effectModels, effectRevisionId, effectSubscriptions, EFFECT_QUEUE, EFFECT_STARTS, EFFECT_OWNER_STARTS, createCredentialCustody, acceptEffectInTransaction, createEffectWorker } from './effects.mjs';
+export { effectModels, messagingOperations, effectRevisionId, effectSubscriptions, EFFECT_QUEUE, EFFECT_STARTS, EFFECT_OWNER_STARTS, createCredentialCustody, acceptEffectInTransaction, createEffectWorker } from './effects.mjs';
 export { createEmailProvider, createSmsProvider, createFakeEmailClient, createFakeSmsClient, createFakeProviderServer } from './providers.mjs';
 export { createIdentityProofs } from './identity-proofs.mjs';
 export { objectModel, openObjectStore } from './objects.mjs';

@@ -1,3 +1,4 @@
+import { activityIndexes } from '../examples/activity.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { prepareCatalog, projectRecord } from '../src/catalog.mjs';
@@ -21,7 +22,7 @@ test('activity final graph supports forward references and three independent vie
   assert.equal(result.changedSources, 4); assert.equal(result.changedMemberships, 9);
   assert.equal(result.trees.length, 5);
   await store.read(async tx => {
-    const root = await readRoot(tx, catalog, { tenant: 'tenant', view: 'resourceEffective', partition: ['resource'] });
+    const root = await readRoot(tx, catalog, { tenant: 'tenant', index:activityIndexes.resourceEffective, partition: ['resource'] });
     assert.equal(root.size, 3); assert.equal(root.aggregates.total, 8n);
     assert.equal((await tx.scan({ prefix: incomingPrefix(catalog, 'tenant', 'resource') })).length, 3);
   });
@@ -68,7 +69,7 @@ test('trusted owner transfer and parent retarget reconcile source references and
     assert.deepEqual(await tx.get(sourceKey('tenant', 'add')), movement);
     assert.equal((await tx.scan({ prefix: incomingPrefix(catalog, 'tenant', 'second') }))[0].value.sourceId, 'add');
     assert.equal((await tx.scan({ prefix: incomingPrefix(catalog, 'tenant', 'resource') })).length, 2);
-    assert.equal(await readRoot(tx, catalog, { tenant: 'tenant', view: 'ownerEffective', partition: ['resource', 'team'] }).then(r => r.aggregates.total), -4n);
+    assert.equal(await readRoot(tx, catalog, { tenant: 'tenant', index:activityIndexes.ownerEffective, partition: ['resource', 'team'] }).then(r => r.aggregates.total), -4n);
   });
 });
 
@@ -85,17 +86,17 @@ test('multiple memberships in the same view retain separate slots', async () => 
   definition.models.movement.memberships.push({ ...structuredClone(definition.models.movement.memberships[0]), slot: 'repeat' });
   const { catalog, store, records } = await setup(definition);
   await store.read(async tx => {
-    const root = await readRoot(tx, catalog, { tenant: 'tenant', view: 'resourceEffective', partition: ['resource'] });
+    const root = await readRoot(tx, catalog, { tenant: 'tenant', index:activityIndexes.resourceEffective, partition: ['resource'] });
     assert.equal(root.size, 5); assert.equal(root.aggregates.total, 14n);
   });
   await mutate(store, catalog, 'tenant', [del(records[1].id)]);
-  const root = await store.read(tx => readRoot(tx, catalog, { tenant: 'tenant', view: 'resourceEffective', partition: ['resource'] }));
+  const root = await store.read(tx => readRoot(tx, catalog, { tenant: 'tenant', index:activityIndexes.resourceEffective, partition: ['resource'] }));
   assert.equal(root.size, 3); assert.equal(root.aggregates.total, -6n);
 });
 
 test('root total can pass while ordered running-prefix validator rejects, with full rollback', async () => {
   const definition = structuredClone(activityDefinition);
-  definition.contracts.resource.validators = [{ scope: 'root', use: 'total' }, { scope: 'allPrefixes', use: 'prefix' }];
+  definition.models.resource.indexes[0].validators = [{ scope: 'root', use: 'total' }, { scope: 'allPrefixes', use: 'prefix' }];
   let calls = 0;
   const options = { validators: {
     total: { version: '1', validate: aggregates => { calls++; return aggregates.total >= 0n; } },
@@ -149,7 +150,7 @@ test('catalog identity mismatch and asynchronous summary validators reject witho
   const definition = structuredClone(activityDefinition); definition.version = 'different';
   await assert.rejects(mutate(store, prepareCatalog(definition), 'tenant', []), { code: 'CATALOG_MISMATCH' });
   assert.deepEqual(await snapshot(store), before);
-  definition.contracts.resource.validators = [{ scope: 'root', use: 'async' }];
+  definition.models.resource.indexes[0].validators = [{ scope: 'root', use: 'async' }];
   const catalog = prepareCatalog(definition, { validators: { async: { version: '1', validate: async () => true } } });
   const empty = createMemoryStore();
   await assert.rejects(mutate(empty, catalog, 'tenant', records.map(put)), { code: 'VALIDATION_FAILED' });
@@ -191,7 +192,7 @@ test('contribution-only edit upserts membership without changing tree topology',
       for (const field of ['left', 'right', 'size', 'height', 'sourceId', 'slot', 'order']) assert.deepEqual(updated[field], value[field]);
     }
   }
-  const root = await store.read(tx => readRoot(tx, catalog, { tenant: 'tenant', view: 'resourceEffective', partition: ['resource'] }));
+  const root = await store.read(tx => readRoot(tx, catalog, { tenant: 'tenant', index:activityIndexes.resourceEffective, partition: ['resource'] }));
   assert.equal(root.aggregates.total, 18n);
 });
 
@@ -213,6 +214,6 @@ test('payload edits keep relation guards, read shared targets once and never res
   assert.equal(reads.filter(relation).length,6);
   assert.deepEqual(writes.filter(relation),[]);
   assert.equal(result.metrics.guards.filter(g=>g.key&&relation(g.key)).length,6);
-  const root=await store.read(tx=>readRoot(tx,catalog,{tenant:'tenant',view:'resourceEffective',partition:['resource']}));
+  const root=await store.read(tx=>readRoot(tx,catalog,{tenant:'tenant',index:activityIndexes.resourceEffective,partition:['resource']}));
   assert.equal(root.aggregates.total,8n);
 });

@@ -2,7 +2,7 @@ import { mutateInTransaction } from './mutate.mjs';
 import { timingSafeEqual } from 'node:crypto';
 import { validateRecord } from './catalog.mjs';
 import { sourceKey } from './keys.mjs';
-import { resolveRequestAuthority, permits } from './authority.mjs';
+import { resolveRequestAuthority, permitsRecord, dominates } from './authority.mjs';
 import { treeAggregate } from './tree.mjs';
 import { treeReadWindow } from './read-window.mjs';
 import { indexId } from './index-declaration.mjs';
@@ -29,14 +29,18 @@ const smsRequest=schema({to:{type:'string',pattern:'^\\+[1-9][0-9]{7,14}$'},text
 const grantBody=schema({tenant:string,actor:string,effectId:string,credentialId:string,revision:integer,provider:string,requestDigest:string,expiresAt:integer});
 grantBody.properties.incarnation=string;
 const activeStates=['pending','leased','started','unknown','succeeded'];
-const operations=['email.send','sms.send'];
+export const messagingOperations=freezeDeep({'email.send':emailRequest,'sms.send':smsRequest});
 export const EFFECT_QUEUE=freezeDeep(['Effect',['operation','state'],['dueAt','priority']]);
 export const EFFECT_OWNER_STARTS=freezeDeep(['CredentialRevision',['credentialId','revision','owner'],['startedAt']]);
-const queuePartitions=freezeDeep(operations.flatMap(op=>activeStates.map(state=>[op,state])));
+function queuePartitions(catalog) {
+  const operations=catalog.models.Effect?.schema.properties.operation?.enum;
+  if (!operations?.length) fail('INVALID_EFFECT','Expected declared effect operations');
+  return operations.flatMap(op=>activeStates.map(state=>[op,state]));
+}
 
 /** One registration per durable root. Use the same dispatcher for custom models. */
 export function effectSubscriptions(engine, worker) {
-  return queuePartitions.map(partition=>({
+  return queuePartitions(engine.catalog).map(partition=>({
     engine, index:EFFECT_QUEUE, partition, resource:partition[0],
     run:({maxJobs})=>worker.drain({partition,maxJobs}),
   }));
@@ -52,8 +56,11 @@ function ordinary(value,allowed,required=allowed){
 }
 
 /** Ordinary model declarations, merged into the application's one prepared catalog. */
-export function effectModels(){
-  if (arguments.length) fail('INVALID_EFFECT','effectModels takes no options');
+export function effectModels(requestSchemas=messagingOperations){
+  if (!requestSchemas || typeof requestSchemas!=='object' || Array.isArray(requestSchemas)) fail('INVALID_EFFECT','Expected operation schemas');
+  assertJson(requestSchemas);
+  const operations=Object.keys(requestSchemas).sort();
+  if (!operations.length || operations.some(op=>!op || requestSchemas[op]?.type!=='object')) fail('INVALID_EFFECT','Declare a request object schema per operation');
   const rate=schema({limit:{type:'integer',minimum:1},windowMs:{type:'integer',minimum:1},
     ownerLimit:{type:'integer',minimum:1}},['limit','windowMs']);
   const starts={
@@ -67,7 +74,7 @@ export function effectModels(){
   };
   const effect=schema({
     provider:string,protocolVersion:string,operation:{enum:[...operations]},credentialId:string,
-    credentialRevision:integer,revisionId:string,request:{oneOf:[emailRequest,smsRequest]},requestEnvelope:envelope,
+    credentialRevision:integer,revisionId:string,request:{type:'object'},requestEnvelope:envelope,
     requestDigest:string,providerOperationId:string,grant:schema({body:grantBody,proof:string}),
     state:{enum:[...activeStates,'rejected','applied','isolated','cancelled']},cancelRequested:{type:'boolean'},
     incarnation:string,dispatchIncarnation:string,dispatchFence:integer,leaseIncarnation:string,dueAt:integer,
@@ -77,7 +84,10 @@ export function effectModels(){
     'providerOperationId','grant','state','dueAt','epoch','rate','priority']);
   // Validate plaintext before sealing. Persist exactly one encrypted request.
   effect.oneOf=[{properties:{request:{}},required:['request']},{properties:{requestEnvelope:{}},required:['requestEnvelope']}];
-  effect.allOf=[{if:{properties:{operation:{const:'sms.send'}},required:['operation']},then:{properties:{request:smsRequest}},else:{properties:{request:emailRequest}}}];
+  effect.allOf=operations.map(operation=>({
+    if:{properties:{operation:{const:operation}},required:['operation']},
+    then:{properties:{request:cloneData(requestSchemas[operation])}},
+  }));
   return {
     Credential:{access:true,schema:schema({provider:string,activeRevision:integer,status:{enum:['active','revoked']}})},
     CredentialRevision:{
@@ -119,12 +129,12 @@ async function load(tx,catalog,tenant,id,model){
   try{const record=validateRecord(catalog,value);if(record.id!==id||record.tenant!==tenant||model&&record.model!==model)throw Error();return record;}catch{fail('CORRUPT_STATE','Invalid service source');}
 }
 function configured(providers,effect){
-  const provider=providers[effect.data?.provider??effect.provider];
   const data=effect.data??effect;
+  const provider=providers && own(providers,data.provider) && providers[data.provider];
   return provider&&provider.version===data.protocolVersion&&provider.operation===data.operation?provider:undefined;
 }
 
-/** Encrypted custody with explicit request-bound Use, including retained revisions. */
+/** Encrypted custody with request-bound authorization, including retained revisions. */
 export function createCredentialCustody({catalog,keyring,getAuthority,clock=Date.now,grantMs=300000,getRestoreFence,getPreviousRestoreFence}){
   if(!catalog?.models?.Credential||!keyring?.seal||!keyring?.open||!keyring?.digest||typeof getAuthority!=='function'||!positive(grantMs)||getRestoreFence!==undefined&&typeof getRestoreFence!=='function'||getPreviousRestoreFence!==undefined&&typeof getPreviousRestoreFence!=='function')fail('INVALID_EFFECT','Invalid credential custody');
   const scope=(tx,context)=>resolveRequestAuthority(tx,catalog,context,getAuthority);
@@ -137,25 +147,25 @@ export function createCredentialCustody({catalog,keyring,getAuthority,clock=Date
     const now=time(clock),authority=await scope(tx,context),old=await load(tx,catalog,context.tenant,input.id,'Credential');
     const owner=input.owner??old?.owner??context.actor,revision=old?BigInt(old.data.activeRevision)+1n:1n;
     const credential=row(context.tenant,input.id,owner,'Credential',old?.createdAt??now,{provider:input.provider,activeRevision:String(revision),status:'active'});
-    if(old&&!permits(authority,old,'update')||!permits(authority,credential,old?'update':'create'))forbidden();
+    if(old&&!await permitsRecord(authority,old,'update')||!await permitsRecord(authority,credential,old?'update':'create'))forbidden();
     if(old&&old.data.provider!==input.provider)fail('INVALID_CREDENTIAL','Provider is immutable');
     const secretEnvelope=keyring.seal({secret:input.secret},binding(context.tenant,'provider-credential',input.id,revision));
     const version=row(context.tenant,effectRevisionId(input.id,revision),owner,'CredentialRevision',now,{credentialId:input.id,revision:String(revision),provider:input.provider,status:'active',envelope:secretEnvelope,...(input.rate?{rate:input.rate}:{})});
     await mutateInTransaction(tx,catalog,context.tenant,[put(credential),put(version)]);
-    const finalAuthority=await scope(tx,context);if(old&&!permits(finalAuthority,old,'update')||!permits(finalAuthority,credential,old?'update':'create'))forbidden();
+    const finalAuthority=await scope(tx,context);if(old&&!await permitsRecord(finalAuthority,old,'update')||!await permitsRecord(finalAuthority,credential,old?'update':'create'))forbidden();
     return {id:input.id,revision:String(revision)};
   }
   async function revoke(tx,context,{id,revision}){
     const authority=await scope(tx,context),credential=await load(tx,catalog,context.tenant,id,'Credential');
-    if(!credential||!permits(authority,credential,'update'))forbidden();
+    if(!credential||!await permitsRecord(authority,credential,'update'))forbidden();
     const version=await load(tx,catalog,context.tenant,effectRevisionId(id,revision??credential.data.activeRevision),'CredentialRevision');if(!version)fail('INVALID_CREDENTIAL','Unknown credential revision');
     const changes=[put({...version,data:{...version.data,status:'revoked'}})];
     if(revision===undefined||String(revision)===credential.data.activeRevision)changes.push(put({...credential,data:{...credential.data,status:'revoked'}}));
-    await mutateInTransaction(tx,catalog,context.tenant,changes);if(!permits(await scope(tx,context),credential,'update'))forbidden();return {revoked:true};
+    await mutateInTransaction(tx,catalog,context.tenant,changes);if(!await permitsRecord(await scope(tx,context),credential,'update'))forbidden();return {revoked:true};
   }
   async function grant(tx,context,effect){
     const authority=await scope(tx,context),credential=await load(tx,catalog,context.tenant,effect.credentialId,'Credential'),version=await load(tx,catalog,context.tenant,effectRevisionId(effect.credentialId,effect.credentialRevision),'CredentialRevision');
-    if(!credential||!version||credential.data.status!=='active'||version.data.status!=='active'||credential.data.provider!==effect.provider||!permits(authority,credential,'use')||!permits(authority,{...credential,owner:version.owner},'use'))forbidden();
+    if(!credential||!version||credential.data.status!=='active'||version.data.status!=='active'||credential.data.provider!==effect.provider||!await permitsRecord(authority,credential,'read')||!await permitsRecord(authority,{...credential,owner:version.owner},'read'))forbidden();
     const body={tenant:context.tenant,actor:context.actor,effectId:effect.id,credentialId:effect.credentialId,revision:String(effect.credentialRevision),provider:effect.provider,requestDigest:effect.requestDigest,...(effect.incarnation===undefined?{}:{incarnation:effect.incarnation}),expiresAt:String(time(clock)+BigInt(grantMs))};
     const proof=keyring.digest(body,binding(context.tenant,'credential-use-grant',effect.id,effect.credentialRevision));
     return {grant:{body,proof},rate:version.data.rate};
@@ -164,8 +174,8 @@ export function createCredentialCustody({catalog,keyring,getAuthority,clock=Date
     const {body,proof}=effect.data.grant,expected={tenant:effect.tenant,actor:body.actor,effectId:effect.id,credentialId:effect.data.credentialId,revision:effect.data.credentialRevision,provider:effect.data.provider,requestDigest:effect.data.requestDigest,...(effect.data.incarnation===undefined?{}:{incarnation:effect.data.incarnation}),expiresAt:body.expiresAt};
     if(!same(body,expected)||!proofMatches(proof,keyring.digest(body,binding(effect.tenant,'credential-use-grant',effect.id,body.revision),proof.split(':')[0]))||BigInt(body.expiresAt)<=time(clock))forbidden();
     const authority=await scope(tx,{tenant:effect.tenant,actor:body.actor}),credential=await load(tx,catalog,effect.tenant,body.credentialId,'Credential'),version=await load(tx,catalog,effect.tenant,effect.data.revisionId,'CredentialRevision');
-    if(!credential||!version||credential.data.status!=='active'||version.data.status!=='active'||version.data.provider!==body.provider||version.data.credentialId!==credential.id||version.data.revision!==body.revision||!permits(authority,credential,'use')||!permits(authority,{...credential,owner:version.owner},'use'))forbidden();
-    if (effect.owner!==authority.actor && !authority.descendants.includes(effect.owner)) forbidden();
+    if(!credential||!version||credential.data.status!=='active'||version.data.status!=='active'||version.data.provider!==body.provider||version.data.credentialId!==credential.id||version.data.revision!==body.revision||!await permitsRecord(authority,credential,'read')||!await permitsRecord(authority,{...credential,owner:version.owner},'read'))forbidden();
+    if (!await dominates(authority,effect.owner)) forbidden();
     if (version.data.rate && !same(version.data.rate,effect.data.rate)) forbidden();
     const sealed={envelope:version.data.envelope,binding:binding(effect.tenant,'provider-credential',credential.id,body.revision)};
     const checked=keyring.open(sealed.envelope,sealed.binding);if(typeof checked.secret!=='string')fail('INVALID_CREDENTIAL','Provider secret must be text');
@@ -212,7 +222,7 @@ export async function acceptEffectInTransaction(tx,catalog,context,input,{custod
 /** Durable leases and start proofs fence effects; provider calls are outside tx. */
 export function createEffectWorker({engine,custody,providers,workerId='worker',clock=Date.now,leaseMs=30000,apply}={}){
   if(!engine?.transact||!custody?.resolveForStart||!positive(leaseMs)||typeof workerId!=='string'||!workerId.length||apply!==undefined&&typeof apply!=='function')fail('INVALID_EFFECT','Invalid effect worker');
-  const {catalog,tenant}=engine;
+  const {catalog,tenant}=engine, partitions=queuePartitions(catalog);
   const failedLeases=new WeakMap(),rememberFailure=(error,token)=>{if(error&&typeof error==='object')failedLeases.set(error,token);return error;};
   const get=(tx,id,model='Effect')=>load(tx,catalog,tenant,id,model);
   const save=(tx,records)=>mutateInTransaction(tx,catalog,tenant,records.map(put));
@@ -327,7 +337,7 @@ export function createEffectWorker({engine,custody,providers,workerId='worker',c
   async function drain({maxJobs=100,partition,limits={maxNodes:1000,maxBatches:1000,maxBytes:4*1024*1024,maxOutput:32,batchKeys:32}}={}){
     if(!Number.isSafeInteger(maxJobs)||maxJobs<0||!positive(limits?.maxOutput))fail('INVALID_EFFECT','Invalid worker budget');
     const outcomes=[];
-    const queues=queuePartitions.filter(p=>partition===undefined||same(p,partition));
+    const queues=partitions.filter(p=>partition===undefined||same(p,partition));
     if(!queues.length)fail('INVALID_EFFECT','Unknown worker partition');
     while(outcomes.length<maxJobs){
       const now=time(clock), end=queues.length===1?Math.min(limits.maxOutput,maxJobs-outcomes.length):1;

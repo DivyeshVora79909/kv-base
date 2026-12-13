@@ -1,5 +1,5 @@
 import { prepareCatalog, createMemoryStore, createEngine, populateAdaptive, runSeededWorkload } from '../src/index.mjs';
-import { structuralActivityDefinition } from './structural.mjs';
+import { activityDefinition } from './activity.mjs';
 import { sourcePrefix } from '../src/keys.mjs';
 
 export const workloadIndex = ['resource', ['id'], ['effective', 'tie']];
@@ -7,7 +7,7 @@ export const workloadIndex = ['resource', ['id'], ['effective', 'tie']];
 /** Small reproducible workload using the activity schemas and real transaction
  * outcomes. Importing this module does no work. All diagnostics are privileged. */
 export async function runWorkloadExample({ seed = 20261119, steps = 80, population = 64 } = {}) {
-  const definition = structuredClone(structuralActivityDefinition);
+  const definition = structuredClone(activityDefinition);
   definition.version = 'workload-1';
   for (const index of definition.models.resource.indexes) {
     if (index.orderFields[0] !== 'effective') continue;

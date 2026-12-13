@@ -1,7 +1,7 @@
-import { resolveRequestAuthority, permits } from './authority.mjs';
+import { resolveRequestAuthority, permits, permitsRecord } from './authority.mjs';
 import { discloseSource } from './disclosure.mjs';
 import { createOwnerStream } from './owner-stream.mjs';
-import { catalogKey, incomingPrefix, incomingKey, sourceKey } from './keys.mjs';
+import { catalogKey, rootKey, nodeKey, incomingPrefix, incomingKey, sourceKey } from './keys.mjs';
 import { loadPathSources } from './reference-path.mjs';
 import { validateRecord, projectRecord } from './catalog.mjs';
 import { resolveIndex } from './index-declaration.mjs';
@@ -67,8 +67,8 @@ function work(tx, limits) {
   function output(record) { charge('outputBytes', Buffer.byteLength(canonical(record))); metrics.outputs++; }
   return { metrics, charge, fetch, readBytes, output };
 }
-async function authority(tx, catalog, context, limits, meter) {
-  const scope = await resolveRequestAuthority(tx, catalog, context, limits.getAuthority, amount => meter.charge('discovery', amount));
+async function authority(tx, catalog, context, limits, meter, enumerate=false) {
+  const scope = await resolveRequestAuthority(tx, catalog, context, limits.getAuthority, amount => meter.charge('discovery', amount),enumerate);
   const [identity] = await meter.fetch([catalogKey(scope.tenant)]);
   if (identity !== undefined && identity !== catalog.identity) fail('CATALOG_MISMATCH', 'Store catalog identity differs');
   return scope;
@@ -122,7 +122,7 @@ export async function readAnchorSummaryAuthorizedInTransaction(tx, catalog, requ
     meter.charge('candidates');
     const id = decodeDomain('id', query.memberId);
     const stored = await readTx.get(sourceKey(scope.tenant, id));
-    if (!stored || stored.model !== publication.memberModel || !permits(scope, stored, 'read')) forbidden();
+    if (!stored || stored.model !== publication.memberModel || !await permitsRecord(scope, stored, 'read')) forbidden();
     const record = validateRecord(catalog, stored);
     if (record.id !== id) corrupt();
     const sources = await loadPathSources(readTx, catalog, scope.tenant, [record]);
@@ -148,25 +148,95 @@ export async function readAnchorSummaryAuthorizedInTransaction(tx, catalog, requ
   return { summary };
 }
 
+// Restrict automatic selection to equivalent one-row-per-record projections.
+// Every partition field besides the trusted owner must be bound. Remaining
+// equalities are checked on the disclosed source before applying the limit.
+async function chooseIndex(catalog,scope,model,query,meter) {
+  const {where={},orderBy}=query;
+  // A complete occurrence cut names a slot owned by one particular index.
+  if (query.range?.lower?.sourceId!==undefined || query.range?.upper?.sourceId!==undefined) invalid();
+  if (own(query,'partition') || !Array.isArray(orderBy) || !orderBy.length
+    || !where || Array.isArray(where) || typeof where!=='object') invalid();
+  for (const [field,value] of Object.entries(where)) {
+    if (field==='redacted' || !own(model.schema.properties,field) || !['boolean','string'].includes(typeof value)) invalid();
+  }
+  const choices=[];
+  let ordering;
+  for (const binding of model.memberships) {
+    const {view}=binding, plan=model.ownerPlans[view];
+    if (!plan || binding.onMissing!=='reject' || Object.keys(plan.slots).length!==1 || !own(plan.slots,binding.slot)) continue;
+    const {contract,signature}=catalog.indexes[view];
+    if (binding.order.length!==orderBy.length || !binding.order.every((sel,i)=>
+      !sel.path && (sel.field??sel.header)===orderBy[i])) continue;
+    if (binding.partition.some((sel,i)=>i!==plan.ownerPartition && (sel.path || !sel.field || !own(where,sel.field)))) continue;
+    // A wire string can represent either text or an exact integer. The
+    // chosen access path must never change how two records compare.
+    const semantics=canonical([binding.order,contract.order]);
+    if (ordering && semantics!==ordering) invalid();
+    ordering=semantics;
+    meter.charge('discovery',scope.accessible.length);
+    const values=binding.partition.map((sel,i)=>i===plan.ownerPartition?null:decodeDomain(contract.partition[i],where[sel.field]));
+    const targets=scope.accessible.map(owner=>{
+      const partition=[...values]; partition[plan.ownerPartition]=owner;
+      return {tenant:scope.tenant,view,partition};
+    });
+    choices.push({signature,targets,values,plan});
+  }
+  if (!choices.length) invalid();
+  // A single compatible path needs no estimates or extra reads.
+  if (choices.length===1) {
+    const {signature,values,plan}=choices[0];
+    meter.metrics.index=signature;
+    return {index:signature,partition:values.filter((_,i)=>i!==plan.ownerPartition)};
+  }
+  const keys=[],targets=choices.flatMap(choice=>choice.targets);
+  for (const target of targets) keys.push(rootKey(catalog,target));
+  const headers=await meter.fetch(keys), heads=[], cached=new Map();
+  headers.forEach((header,i)=>{
+    cached.set(keys[i],header);
+    if (header===undefined) return;
+    if (typeof header?.head!=='string') corrupt();
+    heads.push(nodeKey(catalog,targets[i],header.head));
+  });
+  const nodes=await meter.fetch(heads,true);
+  nodes.forEach((row,i)=>{
+    if (!Number.isSafeInteger(row?.size) || row.size<1) corrupt();
+    cached.set(heads[i],row);
+  });
+  for (const choice of choices) {
+    choice.size=0n;
+    for (const target of choice.targets) {
+      const header=cached.get(rootKey(catalog,target));
+      if (header) choice.size+=BigInt(cached.get(nodeKey(catalog,target,header.head)).size);
+    }
+  }
+  choices.sort((a,b)=>a.size<b.size?-1:a.size>b.size?1:b.values.length-a.values.length);
+  const {signature,values,plan}=choices[0];
+  meter.metrics.index=signature;
+  const fetch=(keys,nodes)=>keys.every(key=>cached.has(key))?keys.map(key=>cached.get(key)):meter.fetch(keys,nodes);
+  return {index:signature,partition:values.filter((_,i)=>i!==plan.ownerPartition),fetch};
+}
+
 /** Same-snapshot owner merge. Heads and iterator paths survive each heap pop;
  * no cross-request continuation or visible rank is implied. */
 export async function readAuthorized(store, catalog, context, query, options = {}) {
-  const fixed = prepare(context, query, options, ['model', 'index', 'partition', 'range', 'limit']);
+  const fixed = prepare(context, query, options, ['model', 'index', 'partition', 'where', 'orderBy', 'range', 'limit']);
   return store.read(tx => readAuthorizedInTransaction(tx, catalog, fixed.context, fixed.query, fixed.limits));
 }
 
 export async function readAuthorizedInTransaction(tx, catalog, requestContext, requestQuery, options = {}) {
-  const fixed = prepare(requestContext, requestQuery, options, ['model', 'index', 'partition', 'range', 'limit']);
+  const fixed = prepare(requestContext, requestQuery, options, ['model', 'index', 'partition', 'where', 'orderBy', 'range', 'limit']);
   const { context, query, limits } = fixed, meter = work(tx, limits);
-  const scope = await authority(tx, catalog, context, limits, meter);
+  const scope = await authority(tx, catalog, context, limits, meter, limits.maxDiscovery);
   const model = resource(catalog, scope, query.model);
-  if (query.index === undefined) invalid();
-  const { view, contract } = resolveIndex(catalog, query.index);
+  if (own(query,'index') && (own(query,'where') || own(query,'orderBy'))) invalid();
+  const chosen=own(query,'index')?query:await chooseIndex(catalog,scope,model,query,meter);
+  const { view, contract } = resolveIndex(catalog, chosen.index);
   const plan = model.ownerPlans[view];
   if (!plan) invalid();
-  if (!Array.isArray(query.partition) || query.partition.length !== contract.partition.length - 1) invalid();
+  if (!Array.isArray(chosen.partition) || chosen.partition.length !== contract.partition.length - 1) invalid();
   const partition = []; let position = 0;
-  contract.partition.forEach((domain, index) => { partition.push(index === plan.ownerPartition ? null : decodeDomain(domain, query.partition[position++])); });
+  contract.partition.forEach((domain, index) => { partition.push(index === plan.ownerPartition ? null : decodeDomain(domain, chosen.partition[position++])); });
   if (own(query, 'range') && query.range === undefined) invalid();
   const range = own(query, 'range') ? normalizeRange(contract.order, query.range) : {};
   const records = [], heap = [];
@@ -215,6 +285,7 @@ export async function readAuthorizedInTransaction(tx, catalog, requestContext, r
       if (validatedSource.model !== query.model || !own(plan.slots, node.slot)) continue;
       if (validatedSource.owner !== item.partition[plan.ownerPartition]) corrupt();
       if (!record) corrupt();
+      if (query.where && Object.entries(query.where).some(([field,value])=>!own(record.data,field)||record.data[field]!==value)) continue;
       push({ ...item, head: node, record });
       return;
     }
@@ -227,7 +298,7 @@ export async function readAuthorizedInTransaction(tx, catalog, requestContext, r
       meter.charge('discovery', owners.length); meter.charge('streams', owners.length);
       const heads = await Promise.allSettled(owners.map(async owner => {
         const streamPartition = [...partition]; streamPartition[plan.ownerPartition] = owner;
-        const stream = await createOwnerStream(catalog, { tenant: scope.tenant, view: plan.view, partition: streamPartition }, range, meter.fetch);
+        const stream = await createOwnerStream(catalog, { tenant: scope.tenant, view: plan.view, partition: streamPartition }, range, chosen.fetch??meter.fetch);
         await advance({ stream, partition: streamPartition }, false);
       }));
       const failure = heads.find(head => head.status === 'rejected');

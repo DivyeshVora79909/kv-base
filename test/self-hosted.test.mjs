@@ -1,3 +1,4 @@
+import { createRootScheduler } from '../src/root-scheduler.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
@@ -112,4 +113,29 @@ test('primary FDB runtime restores the shared proof session object attachment pu
  const visible=await f.call('/v1/query',{kind:'index',query:{model:'Entry',index:ownerIndex,partition:['ledger'],limit:10}},fresh.token);assert.deepEqual(visible.body.records.map(row=>row.id),['visible-entry','second-entry']);assert.equal(visible.body.records[0].data.attachment,'attachment');assert.deepEqual((await f.call('/v1/query',{kind:'summary',query:{index:ledgerIndex,partition:['ledger']}},fresh.token)).body,{summary:{balance:'20'}});
  const downloaded=await fetch(f.url+'/v1/objects/attachment/data',{headers:{authorization:`Bearer ${fresh.token}`}});assert.equal(downloaded.status,200);assert.deepEqual(Buffer.from(await downloaded.arrayBuffer()),bytes);assert.equal((await f.call('/v1/objects/remove',{operationId:'still-attached',id:'attachment'},fresh.token)).status,409);await f.runtime.engine.check();await f.runtime.objects.checkFiles();
  const physical=serialize(await f.runtime.storage.captureCheckpoint());for(const plaintext of [prior.token,fresh.token,f.password,'runtime-email-secret','runtime-sms-secret',oldCode])assert.equal(physical.includes(Buffer.from(plaintext)),false);
+});
+
+test('two FDB hosts share worker slots but retain private logins, deliveries and shutdown', {skip}, async t=>{
+  const scheduler=createRootScheduler({clock:()=>1000,concurrency:2});
+  t.after(scheduler.stop);
+  const a=await runtimeFixture(t,{tenant:'east'}), b=await runtimeFixture(t,{tenant:'west'});
+  for (const f of [a,b]) {
+    await f.runtime.bootstrap(f.bootstrap);
+    await f.start({scheduler});
+    const response=await f.call('/v1/proof/begin',{username:'reader',channel:'email',operationId:'same-id'});
+    assert.equal(response.status,200);
+  }
+  await scheduler.flush();
+  assert.equal((await scheduler.summary()).count,2n);
+  const token=await a.login();
+  const query={kind:'summary',query:{index:ledgerIndex,partition:['ledger']}};
+  assert.equal((await a.call('/v1/query',query,token)).status,200);
+  assert.equal((await b.call('/v1/query',query,token)).status,401);
+  await a.runtime.close();
+  assert.deepEqual((await scheduler.peek()).map(r=>r.tenant),['west']);
+  assert.equal((await scheduler.dispatch({maxJobs:1}))[0].tenant,'west');
+  assert.equal((await a.email.ledger()).length,0);
+  assert.equal((await b.email.ledger()).length,1);
+  await b.runtime.close();
+  assert.deepEqual(await scheduler.reconcile(),{roots:0,failed:0});
 });

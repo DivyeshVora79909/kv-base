@@ -1,3 +1,5 @@
+import { activityIndexes } from '../examples/activity.mjs';
+import { indexId } from '../src/index-declaration.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createMemoryStore, prepareCatalog, sourceOracle, mutate, checkStore, canonical } from '../src/index.mjs';
@@ -39,7 +41,7 @@ test('independent inventory rejects forged summaries, missing tables and orphane
   ];
   for (const corrupt of corruptions) {
     const { catalog, store, records } = await fixture();
-    const tree = sourceOracle(catalog, records).trees.find(tree => tree.view === 'resourceEffective');
+    const tree = sourceOracle(catalog, records).trees.find(tree => tree.view === indexId(activityIndexes.resourceEffective));
     await store.transact(tx => corrupt(tx, catalog, tree, tree.members[0]));
     await assert.rejects(checkStore(store, catalog, 'tenant'));
   }
@@ -47,7 +49,7 @@ test('independent inventory rejects forged summaries, missing tables and orphane
 
 test('mixed incremental commands agree with flat final-state validation and preserve rejected state', async () => {
   const definition = structuredClone(activityDefinition);
-  definition.contracts.resource.validators = [{ scope: 'allPrefixes', use: 'nonnegative' }];
+  definition.models.resource.indexes[0].validators = [{ scope: 'allPrefixes', use: 'nonnegative' }];
   const catalog = prepareCatalog(definition, { validators: { nonnegative: { version: '1', validate: aggregate => aggregate.prefix.minPrefix >= 0n } } });
   const store = createMemoryStore();
   const seed = activityRecords();
@@ -69,7 +71,7 @@ test('mixed incremental commands agree with flat final-state validation and pres
     const candidate = new Map(sources);
     if (command.type === 'put') candidate.set(command.record.id, command.record); else candidate.delete(command.id);
     const expected = sourceOracle(catalog, [...candidate.values()]);
-    const valid = expected.trees.filter(tree => tree.view === 'resourceEffective').every(tree => tree.aggregates.prefix.minPrefix >= 0n);
+    const valid = expected.trees.filter(tree => tree.view === indexId(activityIndexes.resourceEffective)).every(tree => tree.aggregates.prefix.minPrefix >= 0n);
     const before = await snapshot(store);
     if (valid) { await mutate(store, catalog, 'tenant', [command]); sources = candidate; }
     else { await assert.rejects(mutate(store, catalog, 'tenant', [command]), { code: 'VALIDATION_FAILED' }); assert.equal(canonical(await snapshot(store)), canonical(before)); rejected++; }
@@ -95,7 +97,7 @@ test('fault after full settlement preserves all source, root, node, reference an
 
 test('writer and independent checker supply the same bounded validator context', async () => {
   const definition = structuredClone(activityDefinition);
-  definition.contracts.resource.validators = [{ scope: 'root', use: 'scopeShape' }];
+  definition.models.resource.indexes[0].validators = [{ scope: 'root', use: 'scopeShape' }];
   const catalog = prepareCatalog(definition, { validators: { scopeShape: { version: '1', validate: (_, { scope }) => canonical(Object.keys(scope).sort()) === canonical(['partition', 'tenant', 'view']) } } });
   const store = createMemoryStore();
   await mutate(store, catalog, 'tenant', activityRecords().map(put));
@@ -104,7 +106,7 @@ test('writer and independent checker supply the same bounded validator context',
 
 test('no-op membership checks resolve the root path rather than accept orphan node data', async () => {
   const { catalog, store, records } = await fixture();
-  const tree = sourceOracle(catalog, records).trees.find(tree => tree.view === 'resourceEffective');
+  const tree = sourceOracle(catalog, records).trees.find(tree => tree.view === indexId(activityIndexes.resourceEffective));
   await store.transact(tx => tx.delete(rootKey(catalog, tree)));
   const before = await snapshot(store);
   await assert.rejects(mutate(store, catalog, 'tenant', [put(records[1])]), { code: 'CORRUPT_STATE' });

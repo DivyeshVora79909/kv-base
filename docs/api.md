@@ -1,7 +1,7 @@
 # Engine API guide
 
 Use one prepared catalog for validation, indexing, authorization, calculations
-and background work. The [handoff](../CONTEXT.md) describes the current release.
+and background work. The [design brief](../CONTEXT.md) summarizes the target.
 [Checkpoints](checkpoints.md) preserve the scope and results of earlier runs.
 See [deployment](deployment.md) for the self-hosted Node service.
 
@@ -10,8 +10,8 @@ Use Node 24+ and `npm ci` at the repository root. There is no custom command par
 
 ```js
 const engine = await import('./src/index.mjs');
-const example = await import('./examples/structural.mjs');
-const catalog = engine.prepareCatalog(example.structuralActivityDefinition);
+const example = await import('./examples/activity.mjs');
+const catalog = engine.prepareCatalog(example.activityDefinition);
 const records = example.activityRecords();
 const store = engine.createMemoryStore();
 await engine.mutate(store, catalog, 'tenant',
@@ -54,7 +54,7 @@ contains a model name, never a record ID; an anchor is an explicit partition val
 Unanchored country/year partitions work identically. Each populated partition owns
 its rotating AVL head. Stable source/slot identities distinguish repeated memberships.
 An anchor creates no automatic opening: only explicitly authored memberships enter
-the fold. See `examples/structural.mjs` for an importable example.
+the fold. See `examples/activity.mjs` for an importable example.
 
 R2 carries typed lexicographic tuples through all structural indexes, including
 singleton orders as `[value]`. Comparison appends source ID and stable slot after
@@ -63,11 +63,10 @@ tuple group; adding both `sourceId` and `slot` cuts at one complete occurrence.
 Range calculations, reverse subscription intervals, potential inventories, rank/
 select, raw pages and owner merges preserve this order. Identical projections and
 payload-only edits perform no occurrence writes. Prepared catalogs expose
-`representationVersion: 2`, included in identity; mutations and authorized requests
-reject incompatible catalog state. Privileged transaction tree primitives assume
-caller-established catalog identity. R5 supplies explicit lifecycle opening/rebuild.
-Low-level scalar views remain available for internal calculations and tests. Reference paths,
-structural owner publication and the lifecycle are described in the accepted R3–R5 contracts.
+`representationVersion: 3`, included in identity. Start with a fresh namespace.
+Declare indexes on their models. Top-level `contracts` and `views` are rejected.
+`catalog.definition` is a detached structural declaration you can prepare again.
+The compiler and independent inspectors use generated contracts internally.
 
 ### Grouped orderings and bulk writes
 
@@ -101,9 +100,11 @@ remain significant. Each ordering has an independent sparse AVL root and one
 node per actual occurrence. There is no durable directory shared by tenants.
 
 Pass all source commands to a single `mutate` or `mutateAuthorized` call.
-Staging batches previous source reads and builds new partitions bottom-up,
-sorting by the complete occurrence key. Existing partitions use incremental
-AVL edits. The same validation and transaction boundaries cover both paths.
+The engine batches previous source reads and sorts changes by complete key
+within each partition. It splits the batch at existing nodes, builds empty
+branches bottom-up and joins the results. Moved occurrences use their original
+and final positions. One edit stages each affected node at most once. A later
+reactive settlement stage can revisit the same node.
 
 ## Reference-path participation (R3)
 
@@ -151,7 +152,7 @@ pre-existing omission.
   and adapter metrics. Reactive catalogs also return `settlement` metrics; see below.
   The optional `beforeCommit` fault hook runs before publication.
 - `readAuthorized`, `readIncomingAuthorized`, `mutateAuthorized`: transaction-owned
-  fixture-policy enforcement with current authority, safe result shapes and protected
+  permission checks with current authority, safe result shapes and protected
   disclosure; see [JS-P4b.2](#js-p4b2-authorized-request-composition) for exact contracts.
 - `checkStore(store, catalog, tenant)`: independently reconstruct complete active-generation
   inventories from source facts, then check ordering, links, AVL balance, heights,
@@ -237,8 +238,8 @@ loaded identities and expanded local structure but trusts summaries in pruned
 subtrees. Use `checkStore` for independent full integrity checking.
 
 This raw API neither hydrates sources nor authorizes disclosure. Use the separate
-JS-P4b.2 functions below for fixture-authorized reads. Cross-request cursor fencing
-remains a later gate. Fixture authority alone does not authorize this raw API.
+JS-P4b.2 functions below for authorized reads. The R5 page API covers
+cross-request cursor fencing.
 JS-P4a acceptance: 152 tests passed on Node 24.22.1, zero failed/skipped; see
 [evidence](https://github.com/DivyeshVora79909/next-base/blob/76b6e84/docs/checkpoints/js-p4a.json).
 
@@ -378,7 +379,7 @@ retained reservations. Its full scans are deliberate. A missing retired reservat
 cannot always be inferred from present facts alone; historical ledger completeness
 remains a precondition. See [JS-P3b.2 evidence](https://github.com/DivyeshVora79909/next-base/blob/76b6e84/docs/checkpoints/js-p3b-settlement.json)
 Acceptance: 140 Node tests passed on Node 24.22.1, zero failed/skipped.
-Subsequent checkpoints added raw windows and fixture-authorized owner-stream reads.
+Subsequent checkpoints added raw windows and authorized owner-stream reads.
 Cross-request continuations and generation lifecycle remain open under R5.
 
 ## Explicit boundaries
@@ -491,19 +492,13 @@ See [JS-P3a evidence](https://github.com/DivyeshVora79909/next-base/blob/76b6e84
 [historical JS-P1 evidence](https://github.com/DivyeshVora79909/next-base/blob/76b6e84/docs/checkpoints/js-p1.json) and
 [remaining gates](checkpoints.md).
 
-## JS-P4b.1 fixture authority
+## Principals and resource permissions
 
-`prepareAuthority(catalog, { tenant, principals }, { maxPrincipals?, maxEdges? }?)`
-prepares an acyclic fixture principal graph with optional work budgets. Both caps
-default to `Infinity`; finite caps must be nonnegative safe integers. They bound
-principal/edge counts, not earlier input cloning or total heap allocation.
-Each principal has exactly
-`id`, `kind` (`tenant`, `group`, `user`), `parents`, `active`, and
-`grants: { admin, resources: { model: [actions] } }`. Actions are lowercase
-`read`, `create`, `update`, `delete`, `use`. Require one active tenant root and retain
-an active User administrator. `resolveAuthority(prepared, { tenant, actor })` returns
-a branded scope for an active actor. `permits(scope, record, action)` checks an
-opted-in model, tenant, action grant and owner scope; it does not validate the source.
+Each principal has `id`, `kind` (`tenant`, `group` or `user`), `parents`, `active`
+and `grants: { admin, resources: { model: [actions] } }`. Actions are `read`,
+`create`, `update` and `delete`. Maintain one active tenant root and at least
+one active enrolled user administrator. The administrator flag protects
+operator enrollment. Every resource action still needs its own grant.
 
 Models are private by default. Add `access: true` to enable authorized
 operations on a model. Action grants and owner scope still apply.
@@ -512,35 +507,34 @@ memberships. An owner role must use the trusted source owner header exactly
 once with domain `id`. Conflicting positions make the query ineligible.
 The same tree may include contributions from other slots and private models.
 
-Read and explicitly granted Use include self, strict descendants and immediate
-Group parents. Create, Update and Delete require self or strict descendants.
-Both owners must qualify for a transfer. Immediate Tenant parents are
-excluded from ordinary owner scope. Only Users inherit raw grants from active
-immediate Group/Tenant parents; grants do not transitively propagate. Admin satisfies
-ordinary action checks except Use, without widening owners. Both-owner update checks
-and reference authorization are enforced by the separate JS-P4b.2 functions below.
-These pure fixtures do not change `mutate` or raw reads. WeakMap branding is handle authenticity,
-not isolation from trusted JavaScript in the process. No login, session, network or
-production authentication is supplied.
+Reads include self, descendants and immediate group parents. A readable
+target may be referenced or used. Create, update and delete require self or
+descendants. Both owners must qualify for a transfer. An immediate tenant
+parent stays outside ordinary read scope. A user inherits only the direct
+grants of active immediate group or tenant parents.
 
-Preparation builds adjacency and checks cycles without an all-pairs descendant
-table. Graph work is `O(V+E)` plus grant validation and canonical sorting. Resolving
-one actor walks its reachable descendants/edges and direct parents, and copies its
-effective grants. The prepared graph is immutable fixture input: request
-wrappers must obtain current authority within their transaction; a long-lived
-handle is not a revocation or current-session guarantee. Changing access declarations
-changes the catalog identity. Use a fresh namespace for a different catalog.
+Durable identity stores individual principals, direct links and a lookup per
+reachable pair. A point permission check reads the actor, direct parents and
+any required pair. Listing accessible owners scans that actor's descendants.
+See [operator changes](#editing-the-principal-graph) for incremental maintenance.
+
+For an immutable in-memory example, `prepareAuthority(catalog, {tenant, principals},
+{maxPrincipals?, maxEdges?}?)` checks the graph in `O(V+E)` plus grant validation
+and sorting. The optional nonnegative safe integer caps default to `Infinity`.
+`resolveAuthority(prepared, {tenant, actor})` walks the reachable graph in
+memory and returns a scope for `permits(scope, record, action)`. These helpers
+also support enrollment and independent checks. A static handle cannot track
+revocations.
 
 ## JS-P4b.2 authorized request composition
 
 `readAuthorized`, `readIncomingAuthorized` and `mutateAuthorized` each own one adapter
 transaction. They require `{ tenant, actor }` and a trusted host option
-`getAuthority: async tx => preparedAuthority`. The provider must return current
-fixture policy for that transaction, prepared against the same catalog identity.
-Load mutable policy through `tx`; a constant provider is appropriate only for an
-explicitly immutable fixture. The provider and diagnostic/fault callbacks are trusted
-application code, never executable request input. These APIs enforce fixture policy;
-they do not authenticate a claimed actor or create sessions.
+`getAuthority: identity.getAuthorityInTransaction` or an equivalent trusted
+provider for the same catalog. A durable handle is valid only inside the
+transaction that loaded it. A constant provider is suitable for immutable
+examples. Only host code can supply these functions and diagnostics. The host
+must authenticate the actor before calling the authorized entry points.
 
 Executable composition from a repository-root Node REPL:
 
@@ -551,10 +545,8 @@ const catalog = engine.prepareCatalog(example.authorizedDefinition());
 const store = engine.createMemoryStore();
 await engine.mutate(store, catalog, 'tenant',
   example.authorizedRecords().map(record => ({ type: 'put', record })));
-// Host-owned fixture data; this key is not a production policy persistence API.
-await store.transact(tx => tx.set('fixture-authority/tenant', example.authorityDefinition()));
-const getAuthority = async tx => engine.prepareAuthority(catalog,
-  await tx.get('fixture-authority/tenant'));
+const immutable = engine.prepareAuthority(catalog, example.authorityDefinition());
+const getAuthority = async () => immutable;
 const context = { tenant: 'tenant', actor: 'alice' };
 const page = await engine.readAuthorized(store, catalog, context,
   { model: 'movement', index: example.movementIndex, partition: ['resource'], limit: 10 },
@@ -570,14 +562,37 @@ await engine.readIncomingAuthorized(store, catalog, context,
 await engine.checkStore(store, catalog, 'tenant');
 ```
 
-`readAuthorized(store, catalog, context, query, options)` accepts exactly
-`{ model, index, partition, range?, limit }`. The `index` value is
+`readAuthorized(store, catalog, context, query, options)` accepts an explicit
+query `{ model, index, partition, range?, limit }`. The `index` value is
 `[declaringModel, partitionFields, orderFields]`. Supply only **non-owner**
 roles in `partition` in their declared order. Authority supplies the owner.
 A range uses typed tuple cuts, including `[value]` for one order role.
 Explicit null or undefined ranges reject.
 `limit` is a finite nonnegative safe integer. There is no filtered rank parameter.
 Private models or missing Read grants reject with `FORBIDDEN`.
+
+For automatic selection pass `{model, where?, orderBy, range?, limit}`.
+For example, the query below can use the owner and resource index above.
+
+```js
+await engine.readAuthorized(store, catalog, context,
+  {model:'movement', where:{resource:'resource'}, orderBy:['effective'], limit:10},
+  {getAuthority});
+```
+
+Use direct field equalities with string or boolean values. Each eligible
+index has one required contribution from this model, the trusted owner role,
+other partition fields bound by `where` and an exact match for the requested
+order fields or headers. Ambiguous comparison domains and missing plans reject.
+Use tuple bounds for automatic selection. A cut naming a particular source
+and slot or a continued page requires an explicit index.
+
+For multiple candidates the engine reads the owner root sizes in batches,
+chooses the smallest total and breaks ties by the number of bound dimensions.
+It reuses those root reads. Remaining predicates run on disclosed rows before
+the limit. This estimate counts all occurrences in those partitions, including
+other contributors and rows outside the requested range. The host can inspect
+the chosen signature in `onMetrics`. Budget for these reads and owner discovery.
 
 Resolve owner scope once, open each permitted owner stream, hydrate its head, and
 merge with a heap using exact order/source/slot comparison. Advancing a popped stream
@@ -639,13 +654,13 @@ Create requires Create on the requested owner, update requires Update on both ow
 and delete requires Delete on the existing owner. Missing and inaccessible deletes both
 reject with `FORBIDDEN`. No CAS protocol is introduced by this gate.
 
-By default new or retargeted reference positions require explicit Use on the
-target. Admin cannot substitute for Use. Check original and proposed target owners, then settled final
-targets. A fresh generated target may first appear during settlement and is checked
-before publication. Unchanged positions under this policy keep their prior grant.
-For ordinary relationships the developer can declare `permission: 'read'` on the
-reference. All supplied positions then require Read on the target, including
-unchanged ones. This permission never authorizes credential execution.
+Originals and settled values are read in batches of up to 128 keys.
+Each phase reads a shared target once for authorization, even when it
+appears at many positions. Each position retains its own type check.
+Every supplied reference needs read access, including a retained ID. Check
+original and proposed target owners and recheck the settled result under the
+initial and final permissions. Generated targets can first appear during
+settlement. Removing a position does not require reading its old target.
 See [reverse index reuse](relations.md#reuse-a-scalar-dimension).
 
 The entire top-level `record.data.redacted` property is write-only on authorized
@@ -657,15 +672,15 @@ it. Use encrypted custody for secrets and avoid copying sensitive values into
 other fields through trusted calculations.
 Managed repairs remain privileged; direct managed/reserved-identity commands reject.
 After settlement, reload authority through the **same** transaction and recheck the
-original/requested/final owners and changed reference targets. Denial, settlement
+original/requested/final owners and supplied reference targets. Denial, settlement
 failure or commit-hook failure rolls back sources, indexes, claims, routes, generated
 state and policy effects together. Results contain only `{ applied: changes.length }`,
 counting accepted authored commands, including no-ops; raw derived counts and guards
 are not returned. Raw `mutate`, adapter calls and low-level tree APIs remain trusted.
 
-Acceptance evidence is [JS-P4b.2](evidence/2026-11-14-js-p4b2.json). Explicit published
-anchor-summary policy, cross-request continuation fencing, persistent adapters and
-production identity/session enforcement remain outside this checkpoint.
+The [first request checkpoint](evidence/2026-11-14-js-p4b2.json) covers
+the original command boundary. See [current results](checkpoints.md) for
+the indexed graph, read requirements and batched checks.
 
 ## Structural owner queries and explicit anchor publication (R4)
 
@@ -731,16 +746,18 @@ monoid identity and protects its absent root.
 Trusted hosts can compose `readAuthorizedInTransaction(tx, catalog, context,
 query, options)` and `readAnchorSummaryAuthorizedInTransaction(tx, catalog,
 context, query, options)` within one `store.read` callback. The host owns the
-read-only transaction lifetime; each operation still loads current fixture
+read-only transaction lifetime. Each operation still loads current
 authority through that transaction and applies all disclosure checks. This permits
 public rows, a declared full summary and independent source-derived inspection to
 be checked in one snapshot.
 
-### Other explicit publication policies
+### Member and tenant summaries
 
-The same summary API and HTTP query accept two additional declarations. Choose
-exactly one proof type per index. Every mode publishes only the listed fields
-of the entire partition. No declaration means no authorized summary.
+An index with `partitionFields: []` inherits read access on the declaring
+resource when it and all contributing models have `access: true` and contributors
+have no reference paths. This exposes all its aggregates across owners.
+An explicit publication can narrow the list or specify another proof. Other
+indexes require an explicit publication. Choose one proof per index.
 
 - `publication: { memberModel: 'Line', aggregates: ['balance'] }` requires a
   query `memberId`. The actor needs Read on the declaring resource and the
@@ -781,7 +798,7 @@ Its partition omits the local owner role as in R4. Each request loads authority 
 source facts inside its active snapshot. Query identity includes both structural
 arrays, normalized bounds and page size. Continuations fence the complete tuple/
 source/slot position, catalog/generation, relevant source bodies and resolved
-fixture scope. Payload edits, owner transfers, revocation and query changes reject;
+current authority. Payload edits, owner transfers, revocation and query changes reject;
 unrelated partitions and hidden payload edits can allow authorized progress.
 No global source revision counter is used.
 
@@ -858,14 +875,27 @@ Original bearer results are retained only as authenticated ciphertext in receipt
 JavaScript string inputs remain transient host memory; this is not a memory-erasure
 or timing-noninterference claim.
 
-`initialize({ policy, credentials: [{ actor, password }] })` and
-`replacePolicy(policy)` are privileged operator functions. They persist the exact
-existing `prepareAuthority` principal graph; there is no second grant/schema DSL.
-Enrollment requires active User principals and at least one usable administrator.
-Policy replacement is not delegated principal CRUD. The credential/session keys
-are opaque private protocol metadata, outside source memberships and generation
-rotation. A model still requires declared access, the appropriate action grant and
-the existing source-owner scope.
+### Editing the principal graph
+
+Privileged operators call `identity.initialize({policy, credentials: [{actor,
+password}]})` once. The enrollment graph is validated, then stored as individual
+principals with direct parents, child links, descendant support counts and
+administrator markers. Credentials and sessions stay private across generation
+rotation.
+
+- `identity.enroll({principal, password})` enrolls an active user.
+- `identity.changePrincipals({put:[principal], remove:[id]})` replaces selected
+  rows and updates affected links atomically. Either array may be omitted.
+  `identity.changePrincipalsInTransaction(tx, edits)` composes with other changes.
+  A second path to a descendant preserves access after the first is removed.
+- Disable enrolled users with `active:false`. Removing another principal checks
+  for owned records with a source scan. Cycles, orphans and removal of the last
+  active enrolled administrator reject.
+- `identity.resolveInTransaction(tx, actor)` lists the actor's scope.
+  `identity.checkAuthority()` rebuilds the expected graph inventory and checks
+  every stored membership. Reserve that full scan for audits.
+
+### Sessions and authenticated operations
 
 `login({ actor, password, operationId }, hooks?)` returns
 `{ token, expiresAt }`. The opaque token contains a custody key identifier and 32
@@ -904,7 +934,7 @@ engine transactions. The provider checks the session and current persisted graph
 on every authority load; the transaction rechecks authentication before completion.
 `mutate(token, changes, { operationId, ...settlementCaps })` composes
 `mutateAuthorizedInTransaction` with that provider. It preserves both-owner checks,
-explicit Use on changed references, hidden atomic settlement, and final authority.
+read checks on all supplied references, hidden atomic settlement and final authority.
 The direct `mutateAuthorized` wrapper still detaches its context/commands before
 awaiting transaction admission. Its in-transaction counterpart leaves commit hooks
 to the transaction owner.
@@ -921,7 +951,7 @@ and is not supplied merely by this handoff.
 
 The service selects one tenant, maps its admitted username to an actor, and supplies
 clock, custody keys, fences and work budgets as host configuration. Public handlers
-expose authorized operations only. Raw engine transactions, policy replacement,
+expose authorized operations only. Raw engine transactions, principal changes,
 credentials, diagnostic callbacks, inspection, generation controls and secret/worker
 helpers remain privileged imports. KDF/read/receipt budgets are explicit work
 limits, not whole-process heap or deployment-capacity evidence.
@@ -937,11 +967,31 @@ same session. The callback and fence values are never wire query/options fields.
 
 ## Durable effects and provider custody (D3)
 
-Merge `...effectModels()` into the application's one `prepareCatalog` definition.
-`Credential`, `CredentialRevision`, `Effect`, `EffectAttempt` and `EffectFact` are
-ordinary private source models. `EFFECT_QUEUE` and `EFFECT_STARTS` are structural
-signatures with tuple order bounds. Explicit Credential Use is required; Admin
-does not grant Use. Retained revisions keep their original owners and encryption keys.
+Merge `...effectModels()` into the application's one catalog. The default
+`messagingOperations` contains email and SMS. Supply your own mapping of
+operation names to request object schemas to replace or extend that set.
+
+```js
+const models = engine.effectModels({
+  ...engine.messagingOperations,
+  'report.render': {
+    type:'object', properties:{format:{const:'pdf'}},
+    required:['format'], additionalProperties:false,
+  },
+});
+```
+
+The [pipeline example](../examples/pipeline.mjs) accepts the same mapping.
+Register a trusted provider with matching `operation`, `version`, validation,
+delivery and any recovery functions. A declaration alone cannot contact a
+provider. The [custom operation test](../test/root-scheduler.test.mjs) follows
+a report request through acceptance and dispatch.
+
+Only `Credential` metadata opts in to resource access. `CredentialRevision`,
+`Effect`, `EffectAttempt` and `EffectFact` remain private. The actor needs read
+access to the credential under both its current and retained owners. Request
+proofs, expiry, quotas and ownership are checked independently. Retained
+revisions keep their original owners and encryption keys.
 
 `createCredentialCustody({catalog,keyring,getAuthority,clock,grantMs})` supplies
 privileged `storeRevision(tx,context,{id,owner?,provider,secret,rate?})`,
@@ -1048,9 +1098,38 @@ can have one active handler. The scheduler serializes decisions and lets the
 handlers run independently. Manual dispatch awaits its own handlers.
 Automatic dispatch reserves a share of the budget per worker, leaving slots
 for later arrivals. `stop()` drains admitted handlers. A synchronous
-optional `capacity({groups,count,nextDue,wake,now,resource,maxJobs})` may return
-a smaller integer budget down to zero. Empty or failed work backs off for
-`retryMs` (default 1000). `onError` receives a code. The host bounds callback I/O.
+optional `capacity({groups,count,nextDue,wake,now,resource,maxJobs,readyGroups,
+queuedInReadyGroups,activeWorkers,reserved,aggregates})` can lower the budget to zero.
+With `jobsPerWorker` the scheduler divides the backlog in ready groups by that
+positive target, rounding up and accounting for active workers in that scope.
+These counts include
+future tasks inside a ready group. Empty work delays a group by `retryMs`
+(default 1000). Repeated errors double the delay up to 64 times that base.
+`onError` receives a code. The host bounds callback I/O.
+
+`const unregister = await scheduler.register(entries)` adds groups immediately.
+`await unregister()` removes them and waits for their active handlers. An
+optional `discover()` supplies a complete trusted iterable or async iterable
+of subscriptions during initial and full refresh. Keep engine identity,
+resource, priority and due selector stable until removal. Static registrations
+cannot overlap this directory. A failed discovery preserves the previous
+directory and adds `discoveryError` to the refresh result.
+
+For additional runtime indexes supply `projection: {catalog, model, project}`.
+`project({tenant,index,partition,resource,priority,count,nextDue,wake,aggregates})`
+receives detached values. Return model data, converting exact integers to
+decimal strings, or `undefined` to skip this root. Use ordinary memberships,
+orderings and monoids on a pure model without paths, references, uniqueness,
+calculations, managed sources or validators. Query with
+`await scheduler.aggregate({index,partition,range})` (range optional) or
+`await scheduler.window({index,partition},options)` with normal window limits.
+With a capacity callback you can also supply
+`projection.capacityQuery({resource,now})`. Return an aggregate query over a
+projected index or `undefined`. The scheduler passes that range's summaries
+to `capacity` as `aggregates` during the same decision. For example, a sum of
+weights for groups due in the next minute can determine the budget. The
+built-in due order still controls dispatch. See the
+[working example and checks](../test/root-scheduler.test.mjs).
 
 `engine.subscribeIndex(signature, listener)` returns an unsubscribe function.
 A successful local transaction signals each affected partition once. Signals
@@ -1078,8 +1157,8 @@ same prepared catalog, the D2a identity graph and the D3 effects pipeline. Conta
 are operator-selected `{ actor: { email?, phone? } }` for already enrolled users;
 this does not enroll or manage principals. Channels bind each delivery kind to its
 provider registry key, credential ID and exact revision. Email also declares `from`.
-The fixed delivery principal requires current owner scope and explicit Credential
-Use. Recipient actors and delivery authority have separate roles.
+The delivery principal needs current owner scope and read access to Credential.
+Recipient actors and delivery authority have separate roles.
 
 `begin({ actor, channel: 'email' | 'phone', operationId }, hooks?)` privately admits
 one delivery and returns only `{ proofId, expiresAt }`. The service maps admitted
@@ -1135,7 +1214,7 @@ establish whole-process memory, live-provider delivery or deployment capacity.
 and effect models before preparing the one catalog. Its fields are
 `{state:'pending'|'ready',bytes,sha256}`, with exact safe integer byte sizes up to
 256MiB, a lowercase SHA256 and no additional fields. Optional typed attachments
-require explicit Object Use when added or retargeted. Reference deletion policy
+require read access to every supplied Object. Reference deletion policy
 still applies; remove attachments before tombstoning a referenced Object.
 
 `await openObjectStore({engine,identity,keyring,getRestoreFence,directory,model,
@@ -1277,8 +1356,8 @@ current identity policy. Candidate open starts no listener or worker. Service an
 worker tuning fields cannot replace those fixed components. Host clock, password,
 proof, engine/object limits and private callbacks remain trusted configuration.
 `objectCheckLimits:{maxFiles,maxBytes,maxSources,maxRows}` supplies finite positive
-overrides for bootstrap/start integrity checks. Defaults remain10000 inventories
-and256MiB files; increase these explicit check budgets as retained state grows.
+overrides for bootstrap and explicit audits. Defaults are 10,000 entries
+and 256 MiB of files. Increase these budgets as retained state grows.
 Paged checks still accumulate bounded inventories and obey native lifetime limits.
 
 `runtime.bootstrap({operationId,policy,credentials,sources,providerCredentials})`
@@ -1286,13 +1365,21 @@ is privileged initial enrollment. A private HMAC claim binds the entire original
 request and catalog. Interrupted claim/identity/seed phases resume under that exact
 identity; final seed/provider changes and original receipt commit together. Completed
 bootstrap never reseeds or rotates provider revisions on replay. A different request
-cannot take over the namespace. Bootstrap and current complete source/file checks
-must pass before ingress. Credentials and provider secrets never persist as plaintext.
+cannot take over the namespace. Bootstrap includes source and file checks.
+Credentials and provider secrets never persist as plaintext.
 
-`runtime.start({host?,port?,workerIntervalMs?,maxJobs?})` owns one listener and a
-bounded worker schedule. Defaults are loopback, ephemeral port, a 60-second
-repair interval and one job per dispatch. Local commits wake the dispatcher
-immediately. Zero interval disables automatic worker admission.
+`runtime.start({host?,port?,workerIntervalMs?,maxJobs?,audit?,scheduler?})`
+checks readiness and the restore fence. The scheduler reads queue roots.
+Pass `audit:true` for complete authority, source and file checks before opening
+the listener. Defaults are loopback, ephemeral port, a 60-second repair
+interval and one job per dispatch. Local commits wake the dispatcher
+immediately. Zero interval disables local worker admission.
+
+To share workers across tenants, start one scheduler in the host and pass
+`{scheduler:shared}` when starting each runtime. The host owns the interval
+and job budget. Each runtime keeps its own descriptor, custody and listener.
+Close the runtimes to unregister and drain each tenant, then `await shared.stop()`.
+With the local scheduler the runtime owns the interval and budget.
 With `maxJobs` above one, up to four independent roots can run concurrently.
 Workers can progress alongside unrelated requests and uploads.
 HTTP health

@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { normalizeRange, compareKey, containsRange } from '../src/range.mjs';
 import { createMemoryStore } from '../src/memory.mjs';
 import { standardMonoids } from '../src/monoids.mjs';
-import { treePut, treeAggregate, readRoot } from '../src/tree.mjs';
+import { editPartition, treeAggregate, readRoot } from '../src/tree.mjs';
+const insert=(tx,catalog,row)=>editPartition(tx,catalog,row,[],[row]);
 
 const scope={tenant:'t',view:'v',partition:[]};
 const catalog={identity:'range-test',views:{v:{identity:'v',contract:{order:'integer',partition:[],aggregates:{sum:{implementation:standardMonoids.sum},prefix:{implementation:standardMonoids.prefix}}}}}};
@@ -23,7 +24,7 @@ test('scalar and complete cuts agree with flat oracle across ties, mixed cuts an
     items.push({...scope,order,sourceId:`${order}:${sourceId}`,slot,contributions:{sum:value,prefix:standardMonoids.prefix.lift(value)}});
   }
   const sorted=[...items].sort(cmp);
-  await store.transact(async tx=>{for(const o of [...items].reverse())await treePut(tx,catalog,o);});
+  await store.transact(async tx=>{for(const o of [...items].reverse())await insert(tx,catalog,o);});
   const cuts=[undefined];
   for(const value of [-2n,-1n,0n,1n,2n])for(const inclusive of [true,false])cuts.push({value,inclusive});
   for(const o of sorted.filter((_,i)=>i%4===0))for(const inclusive of [true,false])cuts.push({value:o.order.toString(),sourceId:o.sourceId,slot:o.slot,inclusive});
@@ -61,7 +62,7 @@ test('narrow complete cuts follow boundary spines at scale without scans',async(
   await store.transact(async tx=>{
     for(let i=0;i<2048;i++){
       const o={...scope,order:0n,sourceId:`s${String(i).padStart(5,'0')}`,slot:'m',contributions:{sum:1n,prefix:standardMonoids.prefix.lift(1n)}};
-      items.push(o);await treePut(tx,catalog,o);
+      items.push(o);await insert(tx,catalog,o);
     }
   });
   for(const [lo,hi,inclusive] of [[1000,1000,true],[1000,1000,false],[1000,1003,true],[1800,200,true]])await store.read(async tx=>{

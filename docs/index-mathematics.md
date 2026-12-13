@@ -53,10 +53,21 @@ dependent read depth to `O(h)` with adequate concurrency. Finite batch size, byt
 cloning and buffering still cost work; a batch is not a measured network RTT.
 Repeated rank-select per output would cost `O(kh)` and is not the window algorithm.
 
-For multiple changed memberships, charge `sum(h_i)` plus actual arithmetic, references,
-authority discovery, dependency closure and adapter work. Memory prefix scans are
-linear in store entries; routing may visit all subscriptions. Range folding computes
-a value; interval stabbing discovers affected subscribers and needs its own proof.
+For a partition with `b` changed memberships, budget `O(b log(b+1))` for sorting
+and `O(b)` for building a new tree. On a populated tree, charge for the union
+of visited paths, the sibling heads, binary searches splitting each edit run,
+and the spine lengths traversed by joins and minimum removal. Each pivot splits
+a run of `r` edits with `O(log(r+1))` comparisons. A join with a pivot takes
+`O(1 + |height(left) - height(right)|)` work on balanced children. Removing a
+pivot may first descend to the minimum of the right side. Moves can require
+two passes. Within one partition edit a map coalesces staged writes by stable
+occurrence. Reading independent children in batches shares work on common
+ancestors. These bounds do not prove an optimal bulk bound for all mixtures
+of inserts, rekeys and deletions.
+
+Account separately for arithmetic, references, authority discovery, dependency
+closure and adapter work. Memory prefix scans are linear in store entries.
+Range folding computes a value. Interval stabbing discovers affected subscribers.
 AVL balance alone does not establish `O(log R + matches)` stabbing. Reactive rank
 windows and clocks advancing without stored input require separate semantics.
 

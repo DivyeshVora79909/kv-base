@@ -163,11 +163,11 @@ witness('D3 external provider fence rejects a delayed obsolete non-idempotent st
   assert.equal((await f.source('late')).data.status,'delivered');assert.equal((await f.server.ledger())[0].value.deliveries,1);assert.equal((await independentlyCheckStarts(f)).length,2);
 });
 
-witness('D3 Use must be explicit, grant expiry prevents start and another tenant cannot use custody',async t=>{
+witness('D3 Read access is required, grant expiry prevents start and another tenant cannot use custody',async t=>{
   const f=await fixture(t,{grantMs:10}),before=await f.snapshot();f.providers.resend=createEmailProvider({protocol:'resend',baseUrl:f.server.baseUrl,maxRequestBytes:1});
   await assert.rejects(f.accept('oversized'),{code:'UNSUPPORTED_EFFECT'});assert.deepEqual(await f.snapshot(),before);assert.equal(f.server.stats().starts,0);f.providers.resend=f.provider;
   await f.accept('expires');f.advance(10);assert.equal((await f.worker().runOne('effect:expires')).error,'FORBIDDEN');assert.equal(f.server.stats().starts,0);assert.equal((await independentlyCheckStarts(f)).length,0);
-  await f.engine.transact(async tx=>{const policy=await tx.get('fixture-authority');policy.principals.find(node=>node.id==='alice').grants.resources.Credential=['create','read','update'];await tx.set('fixture-authority',policy);});
+  await f.engine.transact(async tx=>{const policy=await tx.get('fixture-authority');policy.principals.find(node=>node.id==='alice').grants.resources.Credential=['create','update'];await tx.set('fixture-authority',policy);});
   await assert.rejects(f.accept('use-denied'),{code:'FORBIDDEN'});assert.equal(await f.source('use-denied'),undefined);
   await assert.rejects(f.engine.transact(tx=>f.custody.storeRevision(tx,{tenant:'other',actor:'alice'},{id:'cross',provider:'resend',secret:'hidden'})),{code:'FORBIDDEN'});
 });
@@ -250,7 +250,7 @@ test('primary FoundationDB D3 overlapping starts protect exact quota and preserv
 test('primary FoundationDB D3 concurrent policy or credential revocation blocks staged start and charge',{skip:primarySkip},async t=>{
   for(const target of ['policy','revision']){
     const f=await prepareFixture(t,{backend:'foundationdb'});await f.accept(target);const gate=barrier(),staged=stagedWorker(f,gate),token=await f.worker('staged').claim('effect:'+target),loser=staged.worker.start(token),failed=assert.rejects(loser,{code:'STORAGE_CONFLICT'});await gate.entered;
-    if(target==='policy'){const graph=authority();graph.principals.find(row=>row.id==='alice').grants.resources.Credential=['create','read','update'];await f.engine.transact(tx=>tx.set('fixture-authority',graph));}
+    if(target==='policy'){const graph=authority();graph.principals.find(row=>row.id==='alice').grants.resources.Credential=['create','update'];await f.engine.transact(tx=>tx.set('fixture-authority',graph));}
     else await f.engine.transact(tx=>f.custody.revoke(tx,context,{id:'credential'}));
     gate.release();await failed;assert.equal(staged.calls(),1);assert.equal((await independentlyCheckStarts(f)).length,0);await assert.rejects(f.worker('staged').start(token),{code:'FORBIDDEN'});assert.equal(f.server.stats().starts,0);
   }

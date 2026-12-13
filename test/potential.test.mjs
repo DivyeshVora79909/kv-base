@@ -1,3 +1,5 @@
+import { indexId } from '../src/index-declaration.mjs';
+import { causalIndex } from '../examples/causal.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {prepareCatalog} from '../src/catalog.mjs';
@@ -9,14 +11,14 @@ const definition=structuredClone(causalDefinition);
 definition.models.result.memberships.push({...definition.models.result.memberships[0],slot:'second'});
 const catalog=prepareCatalog(definition,{calculations:causalCalculations()});
 const output=(id,at=0,group='g')=>({role:id,record:causalRecord(id,'result',{amount:'0',group,at:String(at)}),computed:['amount']});
-const query=(slot='q',cuts={})=>({slot,kind:'range',view:'effective',partition:['g'],aggregate:'total',...cuts});
+const query=(slot='q',cuts={})=>({slot,kind:'range',index:causalIndex,partition:['g'],aggregate:'total',...cuts});
 const field=id=>({slot:id,kind:'field',sourceId:id,selector:{field:'amount'}});
 const flat=(outputs,q)=>outputs.filter(o=>{
   for(const slot of ['main','second']) {
     let included=true;
     for(const [side,sign] of [['lower',-1],['upper',1]]) {
       const b=q[side];if(!b)continue;
-      let c=BigInt(o.record.data.at)<b.value?-1:BigInt(o.record.data.at)>b.value?1:0;
+      let c=BigInt(o.record.data.at)<b.value[0]?-1:BigInt(o.record.data.at)>b.value[0]?1:0;
       if(!c&&b.sourceId!==undefined)c=o.record.id<b.sourceId?-1:o.record.id>b.sourceId?1:slot<b.slot?-1:slot>b.slot?1:0;
       if(c===sign||(!c&&b.inclusive===false))included=false;
     }
@@ -33,7 +35,7 @@ test('seeded replace, move and removal queries agree with flat complete-cut orac
     await store.transact(tx=>replacePotential(tx,catalog,'t',`p${id}`,old?[old]:[],next?[next]:[]));
     if(next)outputs.set(id,next);else outputs.delete(id);
     await store.read(async tx=>{
-      const cut=()=>({value:BigInt(random()%8),inclusive:!!(random()%2),...(random()%2?{sourceId:`o${random()%17}`,slot:random()%2?'main':'second'}:{})});
+      const cut=()=>({value:[BigInt(random()%8)],inclusive:!!(random()%2),...(random()%2?{sourceId:`o${random()%17}`,slot:random()%2?'main':'second'}:{})});
       const reads=[query('all'),query('random',{lower:cut(),upper:cut()}),query('lower',{lower:cut()})];
       const safe={get:tx.get,scan:()=>assert.fail('Potential lookup scanned')};
       const got=await potentialPredecessors(safe,catalog,'t',reads);
@@ -52,7 +54,7 @@ test('potential templates remain predecessors with absent actual output; repeate
     await assert.rejects(potentialPredecessors(tx,catalog,'t',[field('a')],{maxVisits:0}),{code:'POTENTIAL_BUDGET'});
   });
   await store.transact(async tx=>{
-    let writes=0;const wrapped={get:tx.get,set:async()=>{writes++;},delete:async()=>{writes++;}};
+    let writes=0;const wrapped={get:tx.get,getMany:tx.getMany,set:async()=>{writes++;},delete:async()=>{writes++;}};
     await replacePotential(wrapped,catalog,'t','producer',[o],[o]);assert.equal(writes,0);
   });
   await assert.rejects(store.transact(tx=>replacePotential(tx,catalog,'t','intruder',[],[o])),{code:'CORRUPT_STATE'});
@@ -63,7 +65,7 @@ test('potential templates remain predecessors with absent actual output; repeate
 test('orphaned and missing tree positions reject guarded replacement and range reads',async()=>{
   const store=createMemoryStore(),o=output('a');
   await store.transact(tx=>replacePotential(tx,catalog,'t','p',[],[o]));
-  const scope={tenant:'t',view:'effective',partition:['g']},internal=potentialCatalog(catalog);
+  const scope={tenant:'t',view:indexId(causalIndex),partition:['g']},internal=potentialCatalog(catalog);
   await store.transact(tx=>tx.delete(nodeKey(internal,scope,occurrenceToken({sourceId:'a',slot:'main'}))));
   await assert.rejects(store.read(tx=>potentialPredecessors(tx,catalog,'t',[query()])),{code:'CORRUPT_STATE'});
   await assert.rejects(store.transact(tx=>replacePotential(tx,catalog,'t','p',[o],[o])),{code:'CORRUPT_STATE'});
@@ -75,7 +77,7 @@ test('narrow predecessor queries charge bounded height work and enforce exact bu
     for(let i=0;i<127;i++)await replacePotential(tx,catalog,'t',`p${i}`,[],[output(`o${String(i).padStart(3,'0')}`,i)]);
   });
   await store.read(async tx=>{
-    const reads=[query('narrow',{lower:{value:63n},upper:{value:63n}})];
+    const reads=[query('narrow',{lower:{value:[63n]},upper:{value:[63n]}})];
     const result=await potentialPredecessors(tx,catalog,'t',reads);
     assert.deepEqual(result.bySlot,[{slot:'narrow',producers:['p63']}]);
     assert.ok(result.visits<35,`logical visits ${result.visits}`);

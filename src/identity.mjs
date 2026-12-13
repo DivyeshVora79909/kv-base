@@ -1,3 +1,4 @@
+import { authorityStore } from './authority-store.mjs';
 import { randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 import { prepareAuthority, resolveAuthority } from './authority.mjs';
@@ -25,7 +26,7 @@ const revision = value => { const n = decodeDomain('integer', value); if (n < 1n
 const nextRevision = value => String(BigInt(revision(value)) + 1n);
 const wireTime = value => { if (!natural(value)) fail('INVALID_IDENTITY', 'Invalid trusted clock'); return String(value); };
 
-/** Password authentication over the existing owner graph. Policy replacement and
+/** Password authentication over the existing owner graph. Graph edits and
  * enrollment are trusted operator functions. All client context derives from a
  * live opaque session; password material and original bearer receipts stay sealed. */
 export function createIdentity(configuration) {
@@ -35,7 +36,6 @@ export function createIdentity(configuration) {
     || typeof keyring?.seal !== 'function' || typeof keyring?.open !== 'function' || typeof keyring?.digest !== 'function'
     || typeof getRestoreFence !== 'function' || typeof clock !== 'function') fail('INVALID_IDENTITY', 'A durable engine, custody keys and external restore fence are required');
   const tenant = engine.tenant, catalog = engine.catalog, prefix = `identity/v1/${canonical(tenant)}/`;
-  const stateKey = `${prefix}state`, policyKey = `${prefix}policy`;
   const credentialKey = actor => `${prefix}credential/${canonical(actor)}`;
   const failureKey = actor => `${prefix}failure/${canonical(actor)}`;
   const sessionKey = digest => `${prefix}session/${canonical(digest)}`;
@@ -81,14 +81,12 @@ export function createIdentity(configuration) {
     const rev = revision(stored.revision); decodeDomain('integer', stored.updatedAt);
     return { stored, revision: rev, password: keyring.open(stored.envelope, scope('identity-password', actor, rev)) };
   }
-  async function authority(tx) {
-    const [state, graph] = await tx.getMany([stateKey, policyKey]);
-    if (state === undefined && graph === undefined) fail('IDENTITY_UNINITIALIZED', 'Identity has not been initialized');
-    fields(state, ['version', 'tenant', 'catalog']);
-    if (state.version !== 'identity-1' || state.catalog !== catalog.identity || state.tenant !== tenant || !graph || graph.tenant !== tenant) fail('CORRUPT_IDENTITY', 'Identity authority scope differs');
-    return { graph, prepared: prepareAuthority(catalog, graph) };
+  const graphStore=authorityStore(catalog,tenant,prefix,credentialKey);
+  const {authority:getAuthorityInTransaction,user}=graphStore;
+  async function actorState(tx,actor) {
+    const [prepared,active,value]=await Promise.all([getAuthorityInTransaction(tx),user(tx,actor),tx.get(credentialKey(actor))]);
+    return {prepared,active,current:credential(actor,value)};
   }
-  const actorNode = (graph, actor) => graph.principals.find(node => node.id === actor && node.kind === 'user' && node.active);
   function tokenParts(token) {
     if (typeof token !== 'string') denied();
     const match = /^s1\.([A-Za-z0-9_-]{1,64})\.([A-Za-z0-9_-]{43})$/.exec(token);
@@ -106,8 +104,8 @@ export function createIdentity(configuration) {
     id(record.actor); revision(record.credentialRevision);
     if (issuedAt < 0n || expiresAt <= issuedAt) fail('CORRUPT_IDENTITY', 'Invalid session lifetime');
     if (record.version !== 'session-1' || record.tenant !== tenant || record.keyId !== parts.keyId || record.fence !== currentFence || expiresAt <= BigInt(now())) denied();
-    const { graph, prepared } = await authority(tx), current = credential(record.actor, await tx.get(credentialKey(record.actor)));
-    if (!actorNode(graph, record.actor) || !current || current.revision !== record.credentialRevision) denied();
+    const {prepared,active,current}=await actorState(tx,record.actor);
+    if (!active || !current || current.revision !== record.credentialRevision) denied();
     return { actor: record.actor, record, prepared, parts, fence: currentFence };
   }
   async function inspectSession(tx, token) { return sessionFromDigest(tx, tokenParts(token)); }
@@ -164,15 +162,14 @@ export function createIdentity(configuration) {
     if (!natural(lockedUntil)) fail('INVALID_IDENTITY', 'Authentication lock deadline overflow');
     await tx.set(failureKey(actor), { count, windowStart: start, lockedUntil });
   }
-  async function getAuthorityInTransaction(tx) { return (await authority(tx)).prepared; }
   async function inspectActorInTransaction(tx, actor) {
-    id(actor); const { graph } = await authority(tx), current = credential(actor, await tx.get(credentialKey(actor)));
-    if (!current || !actorNode(graph, actor)) denied();
+    id(actor); const {active,current}=await actorState(tx,actor);
+    if (!current || !active) denied();
     return Object.freeze({ tenant, actor, credentialRevision: current.revision });
   }
   async function issueSessionInTransaction(tx, actor) {
-    id(actor); const { graph } = await authority(tx), current = credential(actor, await tx.get(credentialKey(actor)));
-    if (!current || !actorNode(graph, actor)) denied();
+    id(actor); const {active,current}=await actorState(tx,actor);
+    if (!current || !active) denied();
     const time = now(), currentFence = await fence(), token = `s1.${keyring.activeKey}.${randomBytes(32).toString('base64url')}`, parts = tokenParts(token), expiresAt = wireTime(time + policy.sessionMs);
     await tx.set(sessionKey(parts.digest), { version: 'session-1', tenant, actor, keyId: parts.keyId, credentialRevision: current.revision, issuedAt: wireTime(time), expiresAt, fence: currentFence });
     return { token, expiresAt };
@@ -183,31 +180,45 @@ export function createIdentity(configuration) {
     const fixed = cloneData(input), preparedAuthority = prepareAuthority(catalog, fixed.policy);
     if (fixed.policy.tenant !== tenant || !Array.isArray(fixed.credentials) || !fixed.credentials.length) fail('INVALID_IDENTITY', 'Invalid enrollment scope');
     const seen = new Set(), prepared = [];
+    const actors=new Set(fixed.policy.principals.filter(p=>p.kind==='user' && p.active).map(p=>p.id));
     for (const entry of fixed.credentials) {
       fields(entry, ['actor', 'password']); id(entry.actor);
-      if (seen.has(entry.actor) || !actorNode(fixed.policy, entry.actor)) fail('INVALID_IDENTITY', 'Credential requires one active user');
+      if (seen.has(entry.actor) || !actors.has(entry.actor)) fail('INVALID_IDENTITY', 'Credential requires one active user');
       seen.add(entry.actor); prepared.push(await newCredential(entry.actor, entry.password));
     }
     if (!prepared.some(entry => resolveAuthority(preparedAuthority, { tenant, actor: entry.actor }).grants.admin)) fail('INVALID_IDENTITY', 'Enroll an active administrator');
     return engine.transact(async tx => {
-      if (await tx.get(stateKey) !== undefined) fail('IDENTITY_EXISTS', 'Identity is already initialized');
-      await tx.set(stateKey, { version: 'identity-1', tenant, catalog: catalog.identity }); await tx.set(policyKey, fixed.policy);
       for (const value of prepared) await tx.set(credentialKey(value.actor), value);
+      await graphStore.initialize(tx,preparedAuthority);
       return { enrolled: prepared.length };
     });
   }
-  async function replacePolicy(graph) {
-    assertJson(graph); const fixed = cloneData(graph); prepareAuthority(catalog, fixed);
-    if (fixed.tenant !== tenant) fail('FORBIDDEN', 'Identity tenant differs');
-    return engine.transact(async tx => { await authority(tx); await tx.set(policyKey, fixed); return { replaced: true }; });
+  async function enroll(input) {
+    fields(input,['principal','password']); assertJson(input);
+    const {principal,password}=cloneData(input);
+    if (principal?.kind!=='user' || principal.active!==true) fail('INVALID_IDENTITY','Enroll an active user');
+    const actor=id(principal.id), value=await newCredential(actor,password);
+    return engine.transact(async tx=>{
+      const key=credentialKey(actor);
+      if (await tx.get(key)!==undefined) fail('IDENTITY_EXISTS','User is already enrolled');
+      await tx.set(key,value);
+      await graphStore.change(tx,{put:[principal]},actor);
+      return {actor};
+    });
   }
+  async function changePrincipals(edits) {
+    assertJson(edits);
+    const fixed=cloneData(edits);
+    return engine.transact(tx=>graphStore.change(tx,fixed));
+  }
+  const checkAuthority=()=>engine.read(graphStore.check);
   async function login(input, options = {}) {
     fields(input, ['actor', 'password', 'operationId']); options = hooks(options); assertJson(input);
     const request = cloneData(input); id(request.actor); id(request.operationId); password(request.password);
     const operation = receiptId('login', request.actor, request.operationId), previous = await engine.getReceipt(operation);
     const candidate = await engine.read(async tx => {
-      const { graph } = await authority(tx), value = credential(request.actor, await tx.get(credentialKey(request.actor)));
-      return { value, active: !!actorNode(graph, request.actor), fence: await fence(), locked: value ? (await failureState(tx, request.actor, now())).locked : false };
+      const {active,current:value}=await actorState(tx,request.actor);
+      return { value, active, fence: await fence(), locked: value ? (await failureState(tx, request.actor, now())).locked : false };
     });
     const binding = resultBinding('login', request.actor, request.operationId, candidate.fence);
     const digest = requestDigest('login', request.actor, request, digestKey(previous, candidate.value?.stored.envelope.keyId ?? keyring.activeKey));
@@ -215,8 +226,8 @@ export function createIdentity(configuration) {
       unpack(previous.result, binding);
       const mismatchBinding = resultBinding('login-recovery', request.actor, request.operationId, candidate.fence);
       const mismatch = await engine.transact(async tx => {
-        const { graph } = await authority(tx), current = credential(request.actor, await tx.get(credentialKey(request.actor))), time = now();
-        if (!current || !actorNode(graph, request.actor)) denied();
+        const {active,current}=await actorState(tx,request.actor), time = now();
+        if (!current || !active) denied();
         const failures = await failureState(tx, request.actor, time); if (failures.locked) denied();
         await recordFailure(tx, request.actor, time, failures); return pack({ status: 'mismatch' }, mismatchBinding);
       }, { receipt: { id: operation + '/mismatch/' + digest, digest }, verifyReplay: async (_tx, receipt) => { unpack(receipt.result, mismatchBinding); }, beforeCommit: commitFence(candidate.fence, options.beforeCommit), ...(options.afterCommit ? { afterCommit: options.afterCommit } : {}) });
@@ -228,11 +239,11 @@ export function createIdentity(configuration) {
     try { matches = timingSafeEqual(hash, Buffer.from(specification.hash, 'base64url')); } finally { hash.fill(0); }
     if (!candidate.value || !candidate.active) denied();
     const result = await engine.transact(async tx => {
-      const { graph } = await authority(tx), current = credential(request.actor, await tx.get(credentialKey(request.actor))), currentFence = await fence(), time = now();
+      const {active,current}=await actorState(tx,request.actor), currentFence = await fence(), time = now();
       if (currentFence !== candidate.fence || current?.revision !== candidate.value?.revision) fail('AUTH_CHANGED', 'Credential changed during password verification');
       const failures = await failureState(tx, request.actor, time);
       if (failures.locked) denied();
-      if (!matches || !actorNode(graph, request.actor) || !current) {
+      if (!matches || !active || !current) {
         await recordFailure(tx, request.actor, time, failures);
         return pack({ status: 'denied' }, binding);
       }
@@ -315,5 +326,5 @@ export function createIdentity(configuration) {
     }, { receipt: { id: operation, digest }, verifyReplay: async (_tx, row) => { unpack(row.result, binding); }, beforeCommit: commitFence(currentFence, options.beforeCommit), ...(options.afterCommit ? { afterCommit: options.afterCommit } : {}) });
     const opened = unpack(result, binding); if (opened.status !== 'ok') denied(); return { changed: true };
   }
-  return Object.freeze({ tenant, initialize, replacePolicy, login, getAuthorityInTransaction, inspectActorInTransaction, authenticateInTransaction, authenticateBindingInTransaction, issueSessionInTransaction, read, authorizedPage, transact, mutate, logout, changePassword });
+  return Object.freeze({ tenant, initialize, enroll, changePrincipals, changePrincipalsInTransaction:(tx,edits)=>graphStore.change(tx,edits), resolveInTransaction:graphStore.resolve, checkAuthority, login, getAuthorityInTransaction, inspectActorInTransaction, authenticateInTransaction, authenticateBindingInTransaction, issueSessionInTransaction, read, authorizedPage, transact, mutate, logout, changePassword });
 }

@@ -1,0 +1,480 @@
+{
+  "checkpoint": "Indexed authority, structural declarations, populated AVL joins and multi-tenant scheduling",
+  "date": "2026-12-12",
+  "baseRevision": "1df18082e5971312c88dffad569530da1dd5d317",
+  "runtime": {
+    "node": "v24.22.1",
+    "npm": "11.9.0",
+    "platform": "linux",
+    "arch": "x64"
+  },
+  "sourceIdentity": {
+    "revision": "1df18082e5971312c88dffad569530da1dd5d317+verified-worktree",
+    "sourceHash": "a2861d110a245ffb4b1b9c9fdae3b94684cf698a1daf975bad7b080665e9db7c",
+    "lockHash": "d12b9b2e3c0f04faf380c321a41c8e10a189f1f1fe8411d4c7bb92899cce4599",
+    "catalogIdentity": "42696e70f301b574497fc349954cd23fc3acdcf52791bf8714d2959d6560c789"
+  },
+  "gitTrees": {
+    "src": "64078bb311e5959bd67079c506904a090646b632",
+    "examples": "b4b400bb3cc2e06f47b9cb66e87899de90194d50",
+    "test": "dc01dc0164964e679694a3009307dad4aa5e5dd5"
+  },
+  "native": {
+    "server": "FoundationDB 7.3 (v7.3.81)\nsource version d40f65d20e4ac102c788e9bdec4160c1c1306dd3\nprotocol fdb00b073000000",
+    "cli": "FoundationDB CLI 7.3 (v7.3.81)\nsource version d40f65d20e4ac102c788e9bdec4160c1c1306dd3\nprotocol fdb00b073000000"
+  },
+  "commands": [
+    "node test/helpers/verified-environment.mjs",
+    "npm test -- --test-reporter=spec (inside the helper with an isolated native cluster and checked installed package)",
+    "git diff --cached --check",
+    "node test/benchmarks/updates.mjs",
+    "KV_BASE_BENCH_MODULE=\"$baseline/src/index.mjs\" node test/benchmarks/updates.mjs",
+    "node test/benchmarks/contention.mjs",
+    "node --max-old-space-size=10000 test/benchmarks/scheduler.mjs",
+    "KV_BASE_BENCH_SIZE=10000000 node --max-old-space-size=6400 test/benchmarks/avl.mjs"
+  ],
+  "tests": {
+    "total": 659,
+    "passed": 659,
+    "failed": 0,
+    "skipped": 0,
+    "cancelled": 0,
+    "durationMs": 35957.840163,
+    "logSha256": "73f37609bdab63df671ec237ec90309e8e9750c253b3cb9f10f6b23a867fd2fe"
+  },
+  "verificationArchiveSha256": "7e59b0f3fd26a8dd2b5e81be92693967383ca4cabe5c0c88a5901f1ff494c3d6",
+  "limits": [
+    "The verified archive was built from the working tree before attaching this report. The source hash covers src and examples. Git tree IDs cover the exact source, examples and tests.",
+    "The SQLite measurements exercise only physical index edits. The fixture grows across sizes. Each build duration covers the increase from the previous size. Timings include commit and inspection. SQL reads and staging counters are captured before publication.",
+    "The benchmark samples four ranks and checks size and sum. Independent source inventory checks run separately on smaller mixed workloads. peakKiB is process peak RSS through each sample.",
+    "The in-memory comparison uses the same declarations and inputs with the base revision engine and the new engine. Key reads count gets and batchedKeys. Calls, staged writes and distinct touched entries describe different costs.",
+    "Native contention counts attempted operations including explicit retries on known conflicts. One isolated FoundationDB server supplies the local measurements.",
+    "Synthetic tenant roots exercise real volatile scheduling indexes and discovery. There are no live providers or network round trips in that benchmark. The two samples reflect local resource variation.",
+    "Single-machine tests do not measure replicated failure, power loss, live payment or storage delivery, or production capacity."
+  ],
+  "measurements": {
+    "updates": {
+      "before": [
+        {
+          "catalog": "b7c6b5da852434679d4c3964236557efc71ac028ed26242a452afc56c9f5d122",
+          "seed": {
+            "gets": 5,
+            "getMany": 9,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 1027,
+            "touchedEntries": 1027,
+            "batchedKeys": 1026
+          },
+          "incremental": {
+            "gets": 10315,
+            "getMany": 5,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 6572,
+            "touchedEntries": 1418,
+            "batchedKeys": 514
+          },
+          "check": {
+            "sources": 1024,
+            "trees": 1,
+            "occurrences": 1024,
+            "references": 0,
+            "claims": 0
+          },
+          "height": 11,
+          "sum": "-26",
+          "minPrefix": "-129"
+        },
+        {
+          "catalog": "1a3677c91f0ff25ffd735a9c848a3b48df499f0ef9e7529d8fcda53acb54cb28",
+          "sharedParent": {
+            "gets": 7762,
+            "getMany": 5,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 2459,
+            "touchedEntries": 512,
+            "batchedKeys": 387
+          },
+          "check": {
+            "sources": 129,
+            "trees": 3,
+            "occurrences": 384,
+            "references": 128,
+            "claims": 128
+          },
+          "total": "1408"
+        }
+      ],
+      "after": [
+        {
+          "catalog": "e36302cd88702592db7c377bc85e804937bf9860f97011989a9b806de112cfc2",
+          "seed": {
+            "gets": 5,
+            "getMany": 9,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 1027,
+            "touchedEntries": 1027,
+            "batchedKeys": 1026
+          },
+          "incremental": {
+            "gets": 5,
+            "getMany": 18,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 1418,
+            "touchedEntries": 1418,
+            "batchedKeys": 1532
+          },
+          "check": {
+            "sources": 1024,
+            "trees": 1,
+            "occurrences": 1024,
+            "references": 0,
+            "claims": 0
+          },
+          "height": 11,
+          "sum": "-26",
+          "minPrefix": "-129"
+        },
+        {
+          "catalog": "95928d303501056d32f74fc4e807647b80d15d3b5f2469c29e563da9be3d0574",
+          "sharedParent": {
+            "gets": 13,
+            "getMany": 26,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 512,
+            "touchedEntries": 512,
+            "batchedKeys": 768
+          },
+          "check": {
+            "sources": 129,
+            "trees": 3,
+            "occurrences": 384,
+            "references": 128,
+            "claims": 128
+          },
+          "total": "1408"
+        }
+      ]
+    },
+    "sqliteIndex": [
+      {
+        "size": 100000,
+        "from": 0,
+        "buildMs": 4389,
+        "bytes": 74936056,
+        "peakKiB": 585236,
+        "results": [
+          {
+            "count": 1,
+            "height": 18,
+            "ms": 2.79,
+            "updatesPerSecond": 358,
+            "checkMs": 2.42,
+            "gets": 2,
+            "getMany": 16,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 17,
+            "sqlReads": 33,
+            "touchedEntries": 17
+          },
+          {
+            "count": 100,
+            "height": 18,
+            "ms": 89.97,
+            "updatesPerSecond": 1112,
+            "checkMs": 2.03,
+            "gets": 2,
+            "getMany": 25,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 921,
+            "sqlReads": 1761,
+            "touchedEntries": 921
+          },
+          {
+            "count": 1000,
+            "height": 18,
+            "ms": 665.63,
+            "updatesPerSecond": 1502,
+            "checkMs": 2.39,
+            "gets": 2,
+            "getMany": 103,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 6531,
+            "sqlReads": 11961,
+            "touchedEntries": 6531
+          },
+          {
+            "count": 10000,
+            "height": 18,
+            "ms": 2821.1,
+            "updatesPerSecond": 3545,
+            "checkMs": 2.49,
+            "gets": 2,
+            "getMany": 448,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 33821,
+            "sqlReads": 56511,
+            "touchedEntries": 33821
+          }
+        ]
+      },
+      {
+        "size": 1000000,
+        "from": 100000,
+        "buildMs": 36663,
+        "bytes": 735472488,
+        "peakKiB": 977688,
+        "results": [
+          {
+            "count": 1,
+            "height": 21,
+            "ms": 3.01,
+            "updatesPerSecond": 332,
+            "checkMs": 2.43,
+            "gets": 2,
+            "getMany": 20,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 21,
+            "sqlReads": 41,
+            "touchedEntries": 21
+          },
+          {
+            "count": 100,
+            "height": 21,
+            "ms": 132.8,
+            "updatesPerSecond": 753,
+            "checkMs": 3.47,
+            "gets": 2,
+            "getMany": 32,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 1301,
+            "sqlReads": 2601,
+            "touchedEntries": 1301
+          },
+          {
+            "count": 1000,
+            "height": 21,
+            "ms": 984.53,
+            "updatesPerSecond": 1016,
+            "checkMs": 3.05,
+            "gets": 2,
+            "getMany": 150,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 9201,
+            "sqlReads": 17601,
+            "touchedEntries": 9201
+          },
+          {
+            "count": 10000,
+            "height": 21,
+            "ms": 6339.98,
+            "updatesPerSecond": 1577,
+            "checkMs": 3.34,
+            "gets": 2,
+            "getMany": 943,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 65301,
+            "sqlReads": 119601,
+            "touchedEntries": 65301
+          }
+        ]
+      },
+      {
+        "size": 10000000,
+        "from": 1000000,
+        "buildMs": 370255,
+        "bytes": 6927192768,
+        "peakKiB": 1349508,
+        "results": [
+          {
+            "count": 1,
+            "height": 24,
+            "ms": 20.93,
+            "updatesPerSecond": 48,
+            "checkMs": 5.59,
+            "gets": 2,
+            "getMany": 23,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 24,
+            "sqlReads": 47,
+            "touchedEntries": 24
+          },
+          {
+            "count": 100,
+            "height": 24,
+            "ms": 223.13,
+            "updatesPerSecond": 448,
+            "checkMs": 3.45,
+            "gets": 2,
+            "getMany": 38,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 1626,
+            "sqlReads": 3251,
+            "touchedEntries": 1626
+          },
+          {
+            "count": 1000,
+            "height": 24,
+            "ms": 1567.58,
+            "updatesPerSecond": 638,
+            "checkMs": 3.87,
+            "gets": 2,
+            "getMany": 214,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 13001,
+            "sqlReads": 26001,
+            "touchedEntries": 13001
+          },
+          {
+            "count": 10000,
+            "height": 24,
+            "ms": 10320.29,
+            "updatesPerSecond": 969,
+            "checkMs": 3.75,
+            "gets": 2,
+            "getMany": 1384,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 92001,
+            "sqlReads": 176001,
+            "touchedEntries": 92001
+          }
+        ]
+      }
+    ],
+    "foundationdb": [
+      [
+        {
+          "shared": false,
+          "rounds": 20,
+          "conflicts": 0,
+          "ms": 152.92,
+          "commitsPerSecond": 262,
+          "attempts": 40,
+          "peakKiB": 82408,
+          "nativeReads": 536,
+          "nativeReadBytes": 260404,
+          "nativeWrites": 274,
+          "nativeWriteBytes": 161166
+        },
+        {
+          "shared": true,
+          "rounds": 20,
+          "conflicts": 20,
+          "ms": 229.68,
+          "commitsPerSecond": 174,
+          "attempts": 60,
+          "peakKiB": 87016,
+          "nativeReads": 952,
+          "nativeReadBytes": 491625,
+          "nativeWrites": 449,
+          "nativeWriteBytes": 272714
+        }
+      ],
+      [
+        {
+          "shared": false,
+          "rounds": 20,
+          "conflicts": 0,
+          "ms": 147.35,
+          "commitsPerSecond": 271,
+          "attempts": 40,
+          "peakKiB": 82184,
+          "nativeReads": 536,
+          "nativeReadBytes": 260404,
+          "nativeWrites": 274,
+          "nativeWriteBytes": 161166
+        },
+        {
+          "shared": true,
+          "rounds": 20,
+          "conflicts": 20,
+          "ms": 190.1,
+          "commitsPerSecond": 210,
+          "attempts": 60,
+          "peakKiB": 85256,
+          "nativeReads": 952,
+          "nativeReadBytes": 491625,
+          "nativeWrites": 449,
+          "nativeWriteBytes": 272714
+        }
+      ]
+    ],
+    "runtimeGroups": [
+      [
+        {
+          "size": 1000,
+          "coldMs": 89.51,
+          "signalMs": 2.41,
+          "repairMs": 23.46,
+          "gets": 4002,
+          "signals": 1,
+          "peakKiB": 88916
+        },
+        {
+          "size": 10000,
+          "coldMs": 635.71,
+          "signalMs": 2.11,
+          "repairMs": 173.62,
+          "gets": 40002,
+          "signals": 1,
+          "peakKiB": 261756
+        },
+        {
+          "size": 100000,
+          "coldMs": 6424.29,
+          "signalMs": 2.75,
+          "repairMs": 1676.4,
+          "gets": 400002,
+          "signals": 1,
+          "peakKiB": 1096616
+        }
+      ],
+      [
+        {
+          "size": 1000,
+          "coldMs": 78.97,
+          "signalMs": 2.31,
+          "repairMs": 25.53,
+          "gets": 4002,
+          "signals": 1,
+          "peakKiB": 91664
+        },
+        {
+          "size": 10000,
+          "coldMs": 868.59,
+          "signalMs": 2.94,
+          "repairMs": 155.46,
+          "gets": 40002,
+          "signals": 1,
+          "peakKiB": 258336
+        },
+        {
+          "size": 100000,
+          "coldMs": 6740.63,
+          "signalMs": 2.82,
+          "repairMs": 1680.32,
+          "gets": 400002,
+          "signals": 1,
+          "peakKiB": 1085948
+        }
+      ]
+    ]
+  }
+}

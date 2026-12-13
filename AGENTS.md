@@ -20,11 +20,11 @@ status and the current commit before editing.
 - Address new indexes by `[declaringModel, partitionFields[], orderFields[]]`.
   Keep both ordered arrays intact. Stable occurrence slots identify repeated
   participation. Verify derived state against independently reconstructed source facts.
-- Models are private by default. The authorized entry points enforce fixture
-  policy. Raw APIs are privileged. Check tenant, action and source owner, including
-  both owners on transfer and final authority. Admin grants ordinary actions within
-  owner scope. Use requires an explicit grant. An anchor summary discloses only
-  the fields its publication contract permits.
+- Models are private by default. Raw APIs are privileged. Check tenant, resource
+  grant and owner, including both owners on transfer and final authority.
+  Administrator status protects enrollment only. Require read access for
+  references and execution. Preserve request-bound proofs, expiry, quotas,
+  credential secrecy and the declared scope of summary disclosure.
 - Verify changed behavior with appropriate independent tests. Record runtime,
   command, source identity and limits in fresh checkpoint evidence. Commit coherent
   verified checkpoints and follow the user's current push/continuation instruction.

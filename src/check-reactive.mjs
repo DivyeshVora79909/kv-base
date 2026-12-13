@@ -57,14 +57,14 @@ async function checkForest(tx,catalog,tenant,occurrences,label) {
 // Flat declaration projection, including missing input participation, independent of projectRecord.
 function potentialOccurrences(catalog,record,sources) {
   const result = [];
-  for (const binding of catalog.definition.models[record.model].memberships ?? []) {
-    const declaration = catalog.definition.contracts[catalog.definition.views[binding.view].contract];
+  for (const binding of catalog.compiled.models[record.model].memberships ?? []) {
+    const declaration = catalog.compiled.contracts[catalog.compiled.views[binding.view].contract];
     let missing = false;
     const select = (selector,domain) => {
       if (Object.hasOwn(selector,'constant')) return decodeDomain(domain,selector.constant);
       let source=record;
       for(const hop of selector.path??[]) {
-        const reference=catalog.definition.models[source.model].references.find(rule=>rule.slot===hop.reference);
+        const reference=catalog.compiled.models[source.model].references.find(rule=>rule.slot===hop.reference);
         if (!Object.hasOwn(source.data,reference.field)) {missing=true;return undefined;}
         const target=sources.get(source.data[reference.field]);
         if (!target) {missing=true;return undefined;}

@@ -52,7 +52,10 @@ function expandGroups(entries, binding) {
  */
 export function lowerIndexes(definition) {
   const declaration = cloneData(definition), indexes = Object.create(null);
-  declaration.contracts ??= {}; declaration.views ??= {};
+  if (Object.hasOwn(declaration,'contracts') || Object.hasOwn(declaration,'views'))
+    invalid('Declare indexes on their model');
+  declaration.contracts = Object.create(null);
+  declaration.views = Object.create(null);
   for (const [modelId, model] of Object.entries(declaration.models ?? {})) {
     if (model.indexes === undefined) continue;
     model.indexes = expandGroups(model.indexes, false);
@@ -78,7 +81,6 @@ export function lowerIndexes(definition) {
           || publication.aggregates.some(name => typeof name !== 'string' || !Object.hasOwn(spec.aggregates ?? {}, name))) invalid('Invalid anchor publication');
       }
       if (indexes[id]) invalid('Duplicate or conflicting structural index definition');
-      if (Object.hasOwn(declaration.views, id) || Object.hasOwn(declaration.contracts, id)) invalid('Conflicting structural index definition');
       const order = spec.orderFields.map(field => spec.roles[field]);
       declaration.contracts[id] = { version: spec.version, partition: spec.partitionFields.map(field => spec.roles[field]), order, inputs: spec.inputs, aggregates: spec.aggregates, ...(spec.validators === undefined ? {} : { validators: spec.validators }) };
       declaration.views[id] = { contract: id };
@@ -88,7 +90,7 @@ export function lowerIndexes(definition) {
   for (const model of Object.values(declaration.models ?? {})) {
     if (model.memberships !== undefined) model.memberships = expandGroups(model.memberships, true);
     for (const binding of model.memberships ?? []) {
-      if (binding.index === undefined) continue;
+      if (binding.index === undefined) invalid('Expected a structural index binding');
       if (binding.view !== undefined) invalid('Membership specifies two index identities');
       const id = indexId(binding.index);
       if (!indexes[id]) invalid('Unknown structural index declaration');

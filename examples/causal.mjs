@@ -2,7 +2,9 @@
 import { generatedId } from '../src/calculation-oracle.mjs';
 const integer = { type: 'string', pattern: '^(0|-?[1-9][0-9]*)$' };
 const field = name => ({ field: name });
-const member = (slot, view) => ({ slot, view, partition: [field('group')], order: field('at'), inputs: { amount: field('amount') }, onMissing: 'reject' });
+export const causalIndex=['fact',['group'],['effective']];
+export const repeatedIndex=['fact',['group'],['doubled']];
+const member = (slot, view) => ({ slot, index:view==='effective'?causalIndex:repeatedIndex, partition: [field('group')], order: [field('at')], inputs: { amount: field('amount') }, onMissing: 'reject' });
 const amountSchema = { type: 'object', additionalProperties: false, properties: { amount: integer, group: {type:'string'}, at: integer }, required: ['amount','group','at'] };
 const anchorSchema = { type:'object', additionalProperties:false, properties: {
   sources:{type:'array',items:{type:'string'}}, factor:integer, group:{type:'string'}, at:integer,
@@ -10,10 +12,11 @@ const anchorSchema = { type:'object', additionalProperties:false, properties: {
 }, required:['sources','factor','group','at','enabled'] };
 export const causalDefinition = {
   name:'causal',version:'1',
-  contracts:{ amounts:{version:'1',partition:['id'],order:'integer',inputs:{amount:'integer'},aggregates:{total:{monoid:'sum',input:'amount'},prefix:{monoid:'prefix',input:'amount'}}} },
-  views:{effective:{contract:'amounts'},doubled:{contract:'amounts'}},
   models:{
-    fact:{schema:amountSchema,memberships:[member('main','effective'),member('first','doubled'),member('second','doubled')]},
+    fact:{schema:amountSchema,indexes:[causalIndex,repeatedIndex].map(([,partitionFields,orderFields])=>({
+      version:'1',partitionFields,orderFields,roles:{group:'id',[orderFields[0]]:'integer'},inputs:{amount:'integer'},
+      aggregates:{total:{monoid:'sum',input:'amount'},prefix:{monoid:'prefix',input:'amount'}},
+    })),memberships:[member('main','effective'),member('first','doubled'),member('second','doubled')]},
     anchor:{schema:anchorSchema,calculations:[{slot:'main',use:'derive'}]},
     adjustment:{schema:anchorSchema,calculations:[{slot:'main',use:'derive'},{slot:'bonus',use:'bonus'}]},
     result:{managed:true,schema:structuredClone(amountSchema),memberships:[member('main','effective')]},
@@ -36,7 +39,7 @@ function implementation(multiplier) {
         if(parent.present) factor=BigInt(parent.value);
       }
       const reads=record.data.range
-        ? [{slot:'range',kind:'range',view:'effective',partition:[record.data.group],aggregate:'total'}]
+        ? [{slot:'range',kind:'range',index:causalIndex,partition:[record.data.group],aggregate:'total'}]
         : record.data.sources.map((sourceId,index)=>({slot:`source${index}`,kind:'field',sourceId,selector:{field:'amount'}}));
       return {parameters:{factor:factor*multiplier,enabled:record.data.enabled},reads,
         outputs:[{role:'value',model:'result',owner:record.owner,createdAt:record.createdAt,data:{amount:'0',group:record.data.group,at:record.data.at},computed:['amount']}]};

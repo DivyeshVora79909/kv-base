@@ -11,7 +11,7 @@ import { causalDefinition, causalCalculations, causalDiamond, causalOutput, caus
 
 const schema = { type: 'object', additionalProperties: false,
   properties: { label: { type: 'string' }, target: { type: 'string' }, links: { type: 'array', items: { type: 'string' } } }, required: ['label'] };
-const definition = { name: 'authorized-mutation', version: '1', contracts: {}, views: {}, models: {
+const definition = { name: 'authorized-mutation', version: '1', models: {
   item: { schema, access: true, references: [
     { slot: 'target', field: 'target', many: false, targets: ['target', 'secret'], onDelete: 'reject' },
     { slot: 'links', field: 'links', many: true, targets: ['target', 'secret'], onDelete: 'reject' },
@@ -19,7 +19,7 @@ const definition = { name: 'authorized-mutation', version: '1', contracts: {}, v
   target: { schema, access: true }, secret: { schema },
   policy: { schema: { type: 'object', additionalProperties: false, properties: { revoked: { type: 'boolean' } }, required: ['revoked'] }, access: true },
 } };
-const all = ['read', 'create', 'update', 'delete', 'use'];
+const all = ['read', 'create', 'update', 'delete'];
 const principal = (id, kind, parents, resources = {}, admin = false) => ({ id, kind, parents, active: true, grants: { admin, resources } });
 function graph(actions = all) {
   return { tenant: 't', principals: [
@@ -97,13 +97,14 @@ test('forward reference creation and valid retargets check final state in either
   }
 });
 
-test('added references require explicit target Use, including for admin', async () => {
+test('readable targets can be linked without an execution grant', async () => {
   for (const admin of [false, true]) {
     const authority = graph();
     const actor = authority.principals.find(p => p.id === 'u');
     actor.grants.admin = admin; actor.grants.resources.target = ['read', 'update'];
     const { store, write } = await setup([record('target', 'u', 'target')], authority);
-    await rejectsAtomic(store, () => write([put(record('linked', 'u', 'item', { label: 'linked', target: 'target' }))]));
+    await write([put(record('linked', 'u', 'item', { label: 'linked', target: 'target' }))]);
+    assert.ok(await store.read(tx=>tx.get(sourceKey('t','linked'))));
   }
 });
 
@@ -115,10 +116,10 @@ test('retargeting rejects hidden, private and missing targets without publishing
   ]));
 });
 
-test('reference removal and unchanged positions do not require newly acquiring Use', async () => {
+test('retained targets must still be readable, inaccessible links can be removed', async () => {
   const item = record('item', 'u', 'item', { label: 'item', target: 'hidden', links: ['hidden'] });
   const { store, write, catalog } = await setup([record('hidden', 'peer', 'target'), item], graph(['update']));
-  await write([put({ ...item, data: { ...item.data, label: 'changed' } })]);
+  await rejectsAtomic(store,()=>write([put({ ...item, data: { ...item.data, label: 'changed' } })]));
   await write([put({ ...item, data: { label: 'removed' } })]);
   await checkStore(store, catalog, 't');
 });
@@ -159,12 +160,12 @@ test('final scope loss rejects both original and proposed owner checks', async (
   assert.equal(calls, 2);
 });
 
-test('final Use loss rejects after successful staged reference and uniqueness repairs', async () => {
+test('final read permission loss rejects after successful staged reference and uniqueness repairs', async () => {
   const target = record('target', 'u', 'target'), { store, catalog } = await setup([target]);
   let calls = 0;
   const getAuthority = async () => {
     const authority = graph();
-    if (++calls === 2) authority.principals.find(p => p.id === 'u').grants.resources.target = ['read'];
+    if (++calls === 2) authority.principals.find(p => p.id === 'u').grants.resources.target = [];
     return prepareAuthority(catalog, authority);
   };
   await rejectsAtomic(store, () => mutateAuthorized(store, catalog, context, [put(record('item', 'u', 'item', { label: 'item', target: 'target' }))], { getAuthority }));
@@ -250,7 +251,7 @@ function generatedReferenceFixture(changeOwner = false) {
   }
   const catalog = prepareCatalog(declared, { calculations }), store = createMemoryStore(), authority = graph();
   for (const node of authority.principals) node.grants.resources = {};
-  authority.principals.find(p => p.id === 'u').grants.resources = { fact: all, anchor: all, item: all, result: ['use'] };
+  authority.principals.find(p => p.id === 'u').grants.resources = { fact: all, anchor: all, item: all, result: ['read'] };
   const getAuthority = async () => prepareAuthority(catalog, authority);
   return { catalog, store, authority, getAuthority };
 }
@@ -263,7 +264,7 @@ test('references to newly generated targets are authorized on settled rows in ei
     const changes = (reverse ? [anchor, item] : [item, anchor]).map(put);
     authority.principals.find(p => p.id === 'u').grants.resources.result = [];
     await rejectsAtomic(store, () => mutateAuthorized(store, catalog, context, changes, { getAuthority }));
-    authority.principals.find(p => p.id === 'u').grants.resources.result = ['use'];
+    authority.principals.find(p => p.id === 'u').grants.resources.result = ['read'];
     await mutateAuthorized(store, catalog, context, changes, { getAuthority });
     await checkStore(store, catalog, 't');
     authority.principals.find(p => p.id === 'u').grants.resources.result = all;
@@ -282,4 +283,31 @@ test('retarget authorization inspects settled generated target owner and aborts 
   ], { getAuthority }));
   assert.equal((await store.read(tx => tx.get(sourceKey('t', causalOutput('A'))))).owner, 'u');
   await checkStore(store, catalog, 't');
+});
+
+test('bulk authorization batches final checks and reads each shared target once per phase', async () => {
+  const { store, catalog, options } = await setup([record('shared', 'child', 'target')]);
+  const commands = Array.from({length:130}, (_, i) =>
+    put(record('b'+i, 'u', 'item', {label:'b'+i, links:['shared','shared']})));
+  const batches = [];
+  let final = false;
+  const measured = {transact: callback => store.transact(tx => callback({
+    ...tx,
+    getMany(keys) {
+      if (final) batches.push([...keys]);
+      return tx.getMany(keys);
+    },
+  }))};
+  let calls = 0;
+  const result = await mutateAuthorized(measured, catalog, context, commands, {
+    getAuthority(tx) {
+      final = ++calls === 2;
+      return options.getAuthority(tx);
+    },
+  });
+  assert.deepEqual(result, {applied:130});
+  assert.deepEqual(batches.map(keys => keys.length), [128,3]);
+  assert.equal(new Set(batches.flat()).size, 131);
+  assert.ok(batches.flat().includes(sourceKey('t','shared')));
+  assert.equal((await checkStore(store, catalog, 't')).references, 260);
 });

@@ -1,12 +1,13 @@
-import { permits, resolveRequestAuthority } from './authority.mjs';
+import { permitsRecord, resolveRequestAuthority } from './authority.mjs';
 import { validateRecord } from './catalog.mjs';
 import { mutateInTransaction } from './mutate.mjs';
 import { sourceKey } from './keys.mjs';
+import { readBatches } from './kv-data.mjs';
 import { GENERATED_PREFIX } from './calculation-identity.mjs';
 import { assertJson, cloneData, decodeDomain, fail } from './values.mjs';
 
 const forbidden = () => fail('FORBIDDEN', 'Operation is not permitted');
-const permit = (scope, record, action) => { if (!permits(scope, record, action)) forbidden(); };
+const permit = async (scope, record, action) => { if (!await permitsRecord(scope, record, action)) forbidden(); };
 
 function mutationOptions(options) {
   if (!options || typeof options !== 'object' || Array.isArray(options)
@@ -40,20 +41,20 @@ function parseChanges(changes) {
 }
 
 function references(catalog, record) {
-  const result = new Map();
+  const result = [];
   if (record) for (const spec of catalog.models[record.model].references) {
     if (!Object.hasOwn(record.data, spec.field)) continue;
     const value = record.data[spec.field];
     if (spec.many && !Array.isArray(value)) fail('INVALID_REFERENCE', 'Expected reference array');
-    (spec.many ? value : [value]).forEach((targetId, position) => {
+    (spec.many ? value : [value]).forEach(targetId => {
       decodeDomain('id', targetId);
-      result.set(JSON.stringify([spec.slot, position]), { targetId, targets: spec.targets, permission: spec.permission ?? 'use' });
+      result.push({targetId,targets:spec.targets});
     });
   }
   return result;
 }
 
-/** Fixture-authorized authored commands, including privileged settlement, publish once.
+/** Authorized commands and their privileged settlement publish once.
  * getAuthority is trusted host code and must read current policy through this tx. */
 export async function mutateAuthorized(store, catalog, context, changes, options) {
   const { getAuthority, beforeCommit, ...settlementOptions } = mutationOptions(options);
@@ -74,30 +75,34 @@ export async function mutateAuthorizedInTransaction(tx, catalog, context, change
 
 async function applyAuthorized(tx, catalog, request, commands, getAuthority, settlementOptions) {
   const initialScope = await resolveRequestAuthority(tx, catalog, request, getAuthority);
-  const originals = new Map(), entries = new Map(), uses = [];
-  async function readSource(id) {
-    const record = await tx.get(sourceKey(request.tenant, id));
-    if (record !== undefined) {
-      try { validateRecord(catalog, record); } catch { fail('CORRUPT_STATE', 'Invalid stored source'); }
-      if (record.id !== id || record.tenant !== request.tenant) fail('CORRUPT_STATE', 'Source key mismatch');
-    }
-    return record;
+  const entries = new Map(), uses = [];
+  // Keep absences in the snapshot too. Shared targets need one read per
+  // phase, even when several commands or array positions point to them.
+  async function readSources(ids, snapshot = new Map()) {
+    const missing = [...new Set(ids)].filter(id => !snapshot.has(id));
+    const rows = await readBatches(tx, missing.map(id => sourceKey(request.tenant, id)));
+    missing.forEach((id, i) => {
+      const record = rows[i];
+      if (record !== undefined) {
+        try { validateRecord(catalog, record); } catch { fail('CORRUPT_STATE', 'Invalid stored source'); }
+        if (record.id !== id || record.tenant !== request.tenant) fail('CORRUPT_STATE', 'Source key mismatch');
+      }
+      snapshot.set(id, record);
+    });
+    return snapshot;
   }
-  async function original(id) {
-    if (!originals.has(id)) originals.set(id, await readSource(id));
-    return originals.get(id);
+  async function authorize(scope, entry, next = entry.next) {
+    if (entry.old) await permit(scope, entry.old, entry.action);
+    if (next) await permit(scope, next, entry.action);
   }
-  function authorize(scope, entry, next = entry.next) {
-    if (entry.old) permit(scope, entry.old, entry.action);
-    if (next) permit(scope, next, entry.action);
-  }
+  const originals = await readSources(commands.map(c => c.type === 'put' ? c.record.id : c.id));
   for (const command of commands) {
     const id = command.type === 'put' ? command.record.id : command.id;
-    const old = await original(id), next = command.type === 'put' ? command.record : undefined;
+    const old = originals.get(id), next = command.type === 'put' ? command.record : undefined;
     if (!old && !next) forbidden();
     const entry = { old, next, action: next ? old ? 'update' : 'create' : 'delete' };
     // Scope precedes immutable-header, reference, uniqueness and business diagnostics.
-    authorize(initialScope, entry);
+    await authorize(initialScope, entry);
     // Reading and saving the public representation must not erase a secret.
     if (old && next?.data && typeof next.data === 'object' && !Array.isArray(next.data)
       && Object.hasOwn(old.data, 'redacted') && !Object.hasOwn(next.data, 'redacted'))
@@ -106,34 +111,36 @@ async function applyAuthorized(tx, catalog, request, commands, getAuthority, set
     entries.set(id, entry);
   }
   for (const entry of entries.values()) {
-    const oldReferences = references(catalog, entry.old);
-    for (const [position, ref] of references(catalog, entry.next)) {
-      if (ref.permission === 'use' && oldReferences.get(position)?.targetId === ref.targetId) continue;
-      const old = await original(ref.targetId);
-      const next = entries.has(ref.targetId) ? entries.get(ref.targetId).next : old;
-      if (old) permit(initialScope, old, ref.permission);
-      if (next) {
-        if (!ref.targets.includes(next.model)) forbidden();
-        permit(initialScope, next, ref.permission);
-      } else if (!ref.targetId.startsWith(GENERATED_PREFIX) || entries.has(ref.targetId)) forbidden();
-      // A newly generated target can first exist after settlement. Its identity
-      // and target permission are checked below before any publication.
-      uses.push({ ...ref, old });
-    }
+    for (const ref of references(catalog, entry.next)) uses.push(ref);
+  }
+  const targetIds = uses.map(ref => ref.targetId);
+  await readSources(targetIds, originals);
+  for (const {targetId, targets} of uses) {
+    const old = originals.get(targetId);
+    const next = entries.has(targetId) ? entries.get(targetId).next : old;
+    if (old) await permit(initialScope, old, 'read');
+    if (next) {
+      if (!targets.includes(next.model)) forbidden();
+      await permit(initialScope, next, 'read');
+    } else if (!targetId.startsWith(GENERATED_PREFIX) || entries.has(targetId)) forbidden();
   }
   await mutateInTransaction(tx, catalog, request.tenant, commands, settlementOptions);
   const finalScope = await resolveRequestAuthority(tx, catalog, request, getAuthority);
+  // Settlement can create a generated target or move a record. Reload all
+  // final owners independently of the cached pre-settlement snapshot.
+  const settled = await readSources([...entries.keys(), ...targetIds]);
   for (const [id, entry] of entries) {
-    authorize(finalScope, entry);
-    const next = await readSource(id);
-    if (next) permit(finalScope, next, entry.action);
+    await authorize(finalScope, entry);
+    const next = settled.get(id);
+    if (next) await permit(finalScope, next, entry.action);
   }
   for (const ref of uses) {
-    if (ref.old) permit(finalScope, ref.old, ref.permission);
-    const next = await readSource(ref.targetId);
+    const old = originals.get(ref.targetId);
+    if (old) await permit(finalScope, old, 'read');
+    const next = settled.get(ref.targetId);
     if (!next || !ref.targets.includes(next.model)) forbidden();
-    permit(initialScope, next, ref.permission);
-    permit(finalScope, next, ref.permission);
+    await permit(initialScope, next, 'read');
+    await permit(finalScope, next, 'read');
   }
   // Raw mutation results contain privileged derived scopes and guard keys.
   return { applied: commands.length };

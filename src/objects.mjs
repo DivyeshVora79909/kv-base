@@ -2,7 +2,7 @@ import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { mkdir, lstat, chmod, open, rename, unlink, readdir } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
-import { resolveRequestAuthority, permits } from './authority.mjs';
+import { resolveRequestAuthority, permitsRecord } from './authority.mjs';
 import { mutateAuthorizedInTransaction } from './authorized-mutate.mjs';
 import { validateRecord } from './catalog.mjs';
 import { sourceKey, sourcePrefix } from './keys.mjs';
@@ -79,7 +79,7 @@ export async function openObjectStore(configuration) {
   async function authorized(tx, binding, current, action, { pending = false } = {}) {
     const authenticated = await identity.authenticateBindingInTransaction(tx, binding), source = await tx.get(sourceKey(tenant, current.id));
     const authority = await resolveRequestAuthority(tx, catalog, authenticated.context, authenticated.getAuthority);
-    if (!source || source.model !== model || !permits(authority, source, action)) forbidden();
+    if (!source || source.model !== model || !await permitsRecord(authority, source, action)) forbidden();
     if (pending && (source.owner !== current.owner || canonical(source.data) !== canonical(metadata(current, 'pending')))) invalidGrant();
     return { ...authenticated, source };
   }
@@ -97,9 +97,9 @@ export async function openObjectStore(configuration) {
     if (!natural(fixed.bytes) || fixed.bytes > limits.maxBytes || typeof fixed.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(fixed.sha256)) fail('INVALID_OBJECT', 'Invalid expected object bytes');
     const result = await identity.transact(token, { operationId: fixed.operationId, request: { operation: 'object-begin', ...fixed } }, async (tx, context, getAuthority) => {
       const authority = await resolveRequestAuthority(tx, catalog, context, getAuthority), prospective = { tenant, model, owner: fixed.owner };
-      if (!permits(authority, prospective, 'create') || !permits(authority, prospective, 'update')) forbidden();
+      if (!await permitsRecord(authority, prospective, 'create') || !await permitsRecord(authority, prospective, 'update')) forbidden();
       const occupied = await tx.get(sourceKey(tenant, fixed.id));
-      if (occupied) { if (occupied.model !== model || !permits(authority, occupied, 'update')) forbidden(); fail('OBJECT_EXISTS', 'Object source already exists'); }
+      if (occupied) { if (occupied.model !== model || !await permitsRecord(authority, occupied, 'update')) forbidden(); fail('OBJECT_EXISTS', 'Object source already exists'); }
       const authenticated = await identity.authenticateInTransaction(tx, token), uploadToken = `o1.${keyring.activeKey}.${randomBytes(32).toString('base64url')}`, parts = tokenParts(uploadToken);
       const current = { protocol: 'local-object-1', version: randomUUID(), tenant, model, id: fixed.id, owner: fixed.owner, beginOperation: fixed.operationId, bytes: fixed.bytes, sha256: fixed.sha256, file: randomUUID(), status: 'pending', attempts: [], grantDigest: parts.digest, keyId: parts.keyId, binding: authenticated.binding, expiresAt: Math.min(now() + limits.grantMs, Number(authenticated.binding.expiresAt)) };
       await mutateAuthorizedInTransaction(tx, catalog, context, [{ type: 'put', record: { id: current.id, tenant, model, owner: current.owner, createdAt: String(now()), data: metadata(current, 'pending') } }], { getAuthority });
@@ -193,7 +193,7 @@ export async function openObjectStore(configuration) {
       await identity.authenticateBindingInTransaction(tx, latest.finalize.binding);
       await tx.set(rowKey(latest.version), { ...latest, status: 'ready' }); await tx.delete(grantKey(latest.grantDigest));
       return { ready: true, bytes: latest.bytes, sha256: latest.sha256 };
-    }, { receipt: { id: current.finalize.receiptId, digest: current.finalize.digest }, verifyReplay: async tx => { const authenticated = await identity.authenticateBindingInTransaction(tx, current.finalize.binding); const source = await tx.get(sourceKey(tenant, current.id)); const authority = await resolveRequestAuthority(tx, catalog, authenticated.context, authenticated.getAuthority); if (!source || !permits(authority, source, 'read')) forbidden(); }, beforeCommit: fenceHook(current.finalize.binding), afterCommit: () => phase('finalize:ready', current) });
+    }, { receipt: { id: current.finalize.receiptId, digest: current.finalize.digest }, verifyReplay: async tx => { const authenticated = await identity.authenticateBindingInTransaction(tx, current.finalize.binding); const source = await tx.get(sourceKey(tenant, current.id)); const authority = await resolveRequestAuthority(tx, catalog, authenticated.context, authenticated.getAuthority); if (!source || !await permitsRecord(authority, source, 'read')) forbidden(); }, beforeCommit: fenceHook(current.finalize.binding), afterCommit: () => phase('finalize:ready', current) });
   }
   async function finalize(token, input) {
     fields(input, ['operationId', 'id', 'uploadToken']); canonical(input); const fixed = cloneData(input); id(fixed.id); id(fixed.operationId); const parts = tokenParts(fixed.uploadToken);
@@ -216,7 +216,7 @@ export async function openObjectStore(configuration) {
     fields(input, ['operationId', 'id']); canonical(input); const fixed = cloneData(input); id(fixed.id); id(fixed.operationId);
     return identity.transact(token, { operationId: fixed.operationId, request: { operation: 'object-remove', ...fixed } }, async (tx, context, getAuthority) => {
       const version = await tx.get(mapKey(fixed.id)); if (!version) forbidden(); const current = row(await tx.get(rowKey(version))), source = await tx.get(sourceKey(tenant, fixed.id));
-      const authority = await resolveRequestAuthority(tx, catalog, context, getAuthority); if (!source || source.model !== model || !permits(authority, source, 'delete')) forbidden();
+      const authority = await resolveRequestAuthority(tx, catalog, context, getAuthority); if (!source || source.model !== model || !await permitsRecord(authority, source, 'delete')) forbidden();
       await mutateAuthorizedInTransaction(tx, catalog, context, [{ type: 'delete', id: fixed.id }], { getAuthority });
       await tx.set(rowKey(version), { ...current, status: 'tombstone' }); await tx.delete(grantKey(current.grantDigest)); return { removed: true };
     });
@@ -236,13 +236,13 @@ export async function openObjectStore(configuration) {
   async function status(token, objectId) {
     id(objectId); return identity.read(token, async (tx, context, getAuthority) => {
       const version = await tx.get(mapKey(objectId)); if (!version) forbidden(); const current = row(await tx.get(rowKey(version))), source = await tx.get(sourceKey(tenant, objectId)), authority = await resolveRequestAuthority(tx, catalog, context, getAuthority);
-      if (!source || source.model !== model || !permits(authority, source, 'read')) forbidden(); return { state: current.status, bytes: current.bytes, sha256: current.sha256 };
+      if (!source || source.model !== model || !await permitsRecord(authority, source, 'read')) forbidden(); return { state: current.status, bytes: current.bytes, sha256: current.sha256 };
     });
   }
   async function download(token, objectId) {
     id(objectId); const current = await identity.read(token, async (tx, context, getAuthority) => {
       const version = await tx.get(mapKey(objectId)); if (!version) forbidden(); const latest = row(await tx.get(rowKey(version))), source = await tx.get(sourceKey(tenant, objectId)), authority = await resolveRequestAuthority(tx, catalog, context, getAuthority);
-      if (!source || source.model !== model || !permits(authority, source, 'read')) forbidden();
+      if (!source || source.model !== model || !await permitsRecord(authority, source, 'read')) forbidden();
       if (latest.status !== 'ready' || canonical(source.data) !== canonical(metadata(latest, 'ready'))) fail('OBJECT_NOT_READY', 'Object is not ready'); return latest;
     });
     const path = join(objects, filename(current.file)); await verifyFile(path, current); const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);

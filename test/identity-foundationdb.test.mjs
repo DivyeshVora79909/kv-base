@@ -60,10 +60,10 @@ test('primary FoundationDB identity: concurrent current policy revocation reject
     calls++; const result = await mutateAuthorizedInTransaction(tx, f.catalog, context, [{ type: 'put', record: changed }], { getAuthority }); gate.enter(); await gate.blocked; return result;
   });
   const failed = assert.rejects(operation, { code: 'STORAGE_CONFLICT' }); await gate.entered;
-  const revoked = graph(); revoked.principals.find(node => node.id === 'reader').active = false; await f.identity.replacePolicy(revoked); gate.release(); await failed;
+  const revoked = graph(); revoked.principals.find(node => node.id === 'reader').active = false; await f.identity.changePrincipals({put:revoked.principals}); gate.release(); await failed;
   assert.equal(calls, 1); assert.deepEqual(await rawSources(f), before);
   await assert.rejects(rows(f, issued.token), { code: 'UNAUTHENTICATED' });
-  await f.identity.replacePolicy(graph()); let replayCalls = 0;
+  await f.identity.changePrincipals({put:graph().principals}); let replayCalls = 0;
   await f.identity.transact(issued.token, { operationId: 'overlapping-policy', request: { amount: '200' } }, () => { replayCalls++; return { applied: 0 }; });
   assert.equal(replayCalls, 1); await f.engine.check();
 });

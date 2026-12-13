@@ -1,61 +1,90 @@
-# KV-Base handoff
+# KV-Base design brief
 
-## Goal
+**The client writes a fact once. The server derives everything that follows from it.**
+A developer should be able to add a business rule, ordering or kind of work
+through a declaration and, when needed, a small trusted function. The same
+transactional code should work across KV stores.
 
-A client writes ordinary records once. One prepared catalog defines their
-schemas, references, indexes, summaries, validation and reactive outputs.
-The storage adapter supplies ordered transactional keys. The Node host owns
-credentials, provider calls and scheduling.
+This is the design target. The fifth iteration defines the data model. The
+later access, scheduling and webhook decisions refine it. See the
+[checkpoints](docs/checkpoints.md) for what has actually been verified,
+[API](docs/api.md) for contracts and [architecture](docs/architecture.md)
+for implementation details. Read [AGENTS.md](AGENTS.md) before editing.
 
-Read [AGENTS.md](AGENTS.md), the [checkpoint record](docs/checkpoints.md) and
-the [API guide](docs/api.md) before changing behavior. The checkpoint record
-keeps historical results and links to the original evidence.
+## Follow one invoice change
 
-## Design decisions
+1. A user submits a charge. The server derives the tenant and actor from
+   the session. It checks the record schema, ownership, referenced invoice
+   and any parent values the charge uses. The user supplies no index edits.
+2. One catalog maps fields from invoices, charges and taxes into shared
+   dimensions. For example, group by invoice, or by invoice and owner.
+   Within either group, order independently by effective time, creation
+   time or priority and time. Each ordering picks its own field aliases,
+   summary inputs and checks. A stable slot distinguishes two contributions
+   by the same record, even when their sort keys match.
+3. Only populated groups have roots. An ordered AVL tree stores enough
+   information to skip whole subtrees, page by rank and combine ranges.
+   A count answers how many. A sum gives the balance. A minimum running
+   balance catches a temporary overdraft even when the final sum is positive.
+   One model can use an index alone or several can contribute to it.
+4. A correction can move a charge between invoices and change a past balance.
+   Consider both old and new positions. Recompute direct field dependencies
+   and subscribers whose declared range covers a change. Reject cycles,
+   duplicate claims, dangling references and invalid final balances. Apply
+   all source changes, derived values and index edits together or none.
+5. Reuse a complete single-dimension index for reverse lookups and deletion
+   checks. Keep separate evidence when the index misses references or loses
+   their positions. The dependency on an interval includes the exact index,
+   group, summary and lower and upper bounds.
+6. Choose a compatible declared index with the smallest useful search area.
+   An unrelated leading field cannot deliver the requested global order.
+   Merge the authorized owner streams in order. Read independent branches
+   together and skip branches using their summaries. Dependent levels still
+   take separate reads. Measure total keys, bytes, batches and retries.
 
-- Address an index by `[declaringModel, partitionFields, orderFields]`. Keep
-  both ordered arrays intact. Each group may have several orderings with
-  separate aliases, stable membership slots, summaries and validators.
-  [Invoice example](examples/dimensions.mjs)
-- Store sparse AVL roots and external nodes per occurrence. Build a new
-  partition bottom-up. Reuse nodes only during the current edit. Combine
-  summaries in exact left-to-right order. Verify against independent source facts.
-- Load related records in batches at each depth. A complete scalar dimension
-  can also serve as its reverse reference. Other relationships retain incoming
-  entries. Validate claims, targets and deletions on the final graph.
-  [Relationship rules](docs/relations.md)
-- Models are private by default. Use `access: true` and grant actions explicitly.
-  Reads and granted Use can reach an immediate group parent. Writes require
-  self or descendant ownership, including both owners on transfer. A readable
-  row can prove membership for a declared summary. Tenant totals require
-  explicit publication. Authorized reads omit `data.redacted`. Store secrets
-  through encrypted custody. [Owner example](examples/authorized.mjs)
-- Durable task queues belong to one tenant, operation and state. The server
-  maintains global and per-resource AVL indexes in memory from the same root
-  summaries. Commit signals select roots to refresh. Startup and periodic
-  reconciliation cover every registered root. Workers recheck permissions,
-  leases and quotas transactionally. A signed webhook commits a private event
-  before acknowledgment. [Scheduler](docs/api.md#scheduling-from-durable-roots)
-- Start with a fresh namespace. Use `effectModels()` or `pipelineDefinition()`.
-  Use structural indexes for owner queries. Stored values and receipts must
-  carry the current format tag. Rebuild and backup recovery require a matching
-  catalog. [Self-hosted Linux](docs/deployment.md)
+## Who can see and change what
 
-## Review and limits
+- The tenant is the isolation boundary. Within it, users and groups form
+  a directed graph with multiple parents, no cycles and no orphans.
+  Store direct links and one lookup per reachable ancestor and descendant.
+  On a link change propagate only newly gained or lost reachability.
+  A second route to the same owner must survive removing the first.
+- Check both resource permission and ownership. A user inherits grants
+  from immediate groups. Reading includes self, descendants and immediate
+  parent groups. A readable record may be referenced or used. Writes need
+  self or descendant ownership, including both owners on transfer.
+  A credential's secret stays hidden. Recheck access, expiry and quotas
+  at execution. A readable credential never gives a client its key.
+- A readable participant can prove access to its group's summary without
+  exposing other members' records. Resource permission governs tenant
+  totals. Keep private models and redacted fields out of client output.
 
-The local topology is one writable Node service with FoundationDB as the primary
-adapter. SQLite supplies serialized persistent transactions. Memory is volatile.
-Use Node 24 and `npm ci`. The [verification procedure](docs/deployment.md)
-uses an isolated native cluster and a packed installation. The latest
-[review evidence](docs/evidence/2026-12-12-current-format.json) records the
-exact source and before/after work counters. All 640 tests passed with zero skips.
+## Work outside the transaction
 
-- The scheduler reads queue roots. Startup also runs a separate full integrity
-  audit. Continuation checks, rebuilds and backups still inspect bounded inventories.
-- The service defaults to one job. Increase `maxJobs` for concurrent queues.
-  Bound provider calls. The scheduler cannot cancel a provider's external work.
-- The supplied delivery examples cover email and SMS. Provider-specific
-  payment and object callbacks require trusted mappings and validation.
-- Local verification uses synthetic providers and a single FoundationDB server.
-  Hosted CI, live delivery, replicated failure, power loss and capacity at large
-  tenant counts need independent measurements.
+- A pending email, payment or file change is a typed fact. Its state, due
+  time, priority, owner and credential are ordinary dimensions. Keep durable
+  queues separate by tenant and resource. Shared quotas legitimately share
+  a constraint. Unrelated tenants should never compete for a durable
+  scheduling root.
+- After commit, refresh the affected root once. In memory, index those
+  summaries globally, by resource and in other useful orders. Choose ready
+  groups first, then a bounded page of tasks inside them. Adapt capacity to
+  the near-term workload and host limits. Keep retries fair and bounded.
+- A lost signal delays work. Startup and periodic reconciliation rebuild
+  the hints from durable roots. A worker must claim a lease and recheck the
+  task in a transaction. Record provider outcomes idempotently and handle
+  uncertain delivery explicitly. A database commit cannot roll back a
+  remote call.
+- For incoming webhooks authenticate the provider, verify the message,
+  bind its context to the intended tenant and record, and deduplicate it.
+  Persist the event before acknowledgement. The same queue and worker
+  rules apply. Provider-specific code belongs at the server boundary.
+
+## Keep the implementation small
+
+Use Node, typed schemas, one catalog and a transactional adapter. Start with
+a fresh namespace. Keep physical node layout, index naming and choice of KV
+engine separate from the business model. Add permutations only when their
+read or validation benefit pays for their writes. Test against separate
+calculations from the original records. A logarithmic tree path is only one
+part of a transaction that may change many indexes and dependent records.

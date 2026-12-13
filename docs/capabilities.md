@@ -47,24 +47,23 @@ logarithmic transaction or unlimited capacity claim.
 
 ## Authority and external-service obligations
 
-The current owner policy checks tenant, action and owner together. Read and
-explicit Use include self, strict descendants and direct group parents.
-Create, update and delete require self or strict descendants. Tenant-parent
-data is excluded from ordinary scope; inherited tenant grants are separate.
-Admin satisfies ordinary action grants except Use and does not widen data scope. Owner creation defaults to actor; transfer checks
-both old and new owner before CAS diagnostics and against the final graph.
+Check tenant, action and owner together. Read includes self, descendants and
+direct parent groups. Reading a resource permits reference and use. Writes
+require self or descendants, including both owners on transfer. A tenant
+parent can grant actions without exposing its records. The administrator flag
+protects enrollment. Every action still requires its resource grant.
 Internal validation may touch hidden records without granting client disclosure.
 Public FULL root summaries do not confer access to contributor bodies or IDs.
 See [current instructions](https://github.com/DivyeshVora79909/next-base/blob/76b6e84/AGENTS.md), [owner-only checkpoint](https://github.com/DivyeshVora79909/next-base/blob/76b6e84/docs/roadmap.md)
 and [access implementation](https://github.com/DivyeshVora79909/next-base/blob/76b6e84/src/access.rs). Do not reinstate reader repair.
-Operator graph replacement is not delegated principal CRUD; the latter needs explicit
-scope/grant-subset checks and its own acceptance if exposed. Generic per-field ACLs
+Operators maintain individual principals and links. Delegated principal edits
+would require scope and grant-subset checks. Generic per-field ACLs
 are not implied by record authorization or secret-envelope protection. Do not claim
 either capability is already supplied by the baseline or the prototype.
 
 | Service capability | Baseline status and boundary | Design preservation |
 | --- | --- | --- |
-| Credentials and grants | [E1 accepted](https://github.com/DivyeshVora79909/next-base/blob/76b6e84/docs/e1-credentials.md): encrypted ingress/custody, revision-pinned use and request-bound grants | Metadata access and secret Use are distinct; encrypted payloads stay private, while root/proof/signing keys remain outside stores. |
+| Credentials and grants | [E1 accepted](https://github.com/DivyeshVora79909/next-base/blob/76b6e84/docs/e1-credentials.md): encrypted ingress/custody, revision-pinned use and request-bound grants | A readable credential permits a request under its current owner and pinned revision. Its encrypted payload stays private and custody keys remain external. |
 | Durable execution | [Effects](https://github.com/DivyeshVora79909/next-base/blob/76b6e84/docs/external-effects.md), [worker source](https://github.com/DivyeshVora79909/next-base/blob/76b6e84/src/effects) | Commit intent first; external calls occur outside engine transactions. Preserve lease fencing, exact start evidence, durable facts, application and unknown-outcome reconciliation. |
 | Email and admission | [E2/R0 accepted](https://github.com/DivyeshVora79909/next-base/blob/76b6e84/docs/e2-email.md), [rate admission](https://github.com/DivyeshVora79909/next-base/blob/76b6e84/docs/rate-admission.md) | Two fake provider protocols, retained credential revisions and charged physical starts; range summaries alone are not an admission protocol. |
 | Identities and sessions | [A0 accepted](https://github.com/DivyeshVora79909/next-base/blob/76b6e84/docs/a0-identity.md), [A1/A2 accepted](https://github.com/DivyeshVora79909/next-base/blob/76b6e84/docs/a1-proof-sessions.md) | Protected claims, private delivered proof, bounded attempts, one-use issuance, original recovery, revocation and restore generation fencing. |

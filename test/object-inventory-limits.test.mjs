@@ -30,11 +30,11 @@ test('object inventory reads actual bounded pages while preserving complete sour
  await assert.rejects(objects.checkFiles({...caps,maxSources:259}),{code:'WORK_LIMIT'});await assert.rejects(objects.checkFiles({...caps,maxRows:128}),{code:'WORK_LIMIT'});
 });
 
-test('runtime object inventory source cap defaults to10000 and an explicit higher budget permits a valid restart',{skip,timeout:60000},async t=>{
+test('runtime audit source cap defaults to 10000 and an explicit higher budget permits a valid restart',{skip,timeout:60000},async t=>{
  const f=await runtimeFixture(t);await f.runtime.close();const definition=pipelineDefinition();definition.models.Marker=marker;f.catalog=prepareCatalog(definition);f.descriptor={...f.descriptor,catalogIdentity:f.catalog.identity};await writeFile(f.deploymentFile,JSON.stringify(f.descriptor),{mode:0o600});await f.open();await f.runtime.bootstrap(f.bootstrap);
  const initial=await f.runtime.engine.read(async tx=>(await tx.scan({prefix:sourcePrefix('t')})).length),required=10000-initial;
  for(let offset=0;offset<required;offset+=128)await f.runtime.storage.transact(tx=>Promise.all(Array.from({length:Math.min(128,required-offset)},(_,index)=>{const value=record('bulk-'+String(offset+index).padStart(5,'0'),offset+index);return tx.set(sourceKey('t',value.id),value);})));
- assert.equal(await f.runtime.engine.read(async tx=>(await tx.scan({prefix:sourcePrefix('t')})).length),10000);await f.runtime.start({workerIntervalMs:0});await f.runtime.close();await f.open();const overflow=record('bulk-overflow',required);await f.runtime.storage.transact(tx=>tx.set(sourceKey('t',overflow.id),overflow));
- assert.equal(await f.runtime.engine.read(async tx=>(await tx.scan({prefix:sourcePrefix('t')})).length),10001);await f.runtime.engine.check();await assert.rejects(f.runtime.start({workerIntervalMs:0}),{code:'WORK_LIMIT'});await f.runtime.close();
- await f.open({objectCheckLimits:{maxSources:10001}});const address=await f.runtime.start({workerIntervalMs:0});const health=await fetch(address.url+'/health');assert.equal(health.status,200);assert.deepEqual(await health.json(),{status:'ready'});await f.runtime.close();
+ assert.equal(await f.runtime.engine.read(async tx=>(await tx.scan({prefix:sourcePrefix('t')})).length),10000);await f.runtime.start({workerIntervalMs:0,audit:true});await f.runtime.close();await f.open();const overflow=record('bulk-overflow',required);await f.runtime.storage.transact(tx=>tx.set(sourceKey('t',overflow.id),overflow));
+ assert.equal(await f.runtime.engine.read(async tx=>(await tx.scan({prefix:sourcePrefix('t')})).length),10001);await f.runtime.engine.check();await assert.rejects(f.runtime.start({workerIntervalMs:0,audit:true}),{code:'WORK_LIMIT'});await f.runtime.start({workerIntervalMs:0});await f.runtime.close();
+ await f.open({objectCheckLimits:{maxSources:10001}});const address=await f.runtime.start({workerIntervalMs:0,audit:true});const health=await fetch(address.url+'/health');assert.equal(health.status,200);assert.deepEqual(await health.json(),{status:'ready'});await f.runtime.close();
 });

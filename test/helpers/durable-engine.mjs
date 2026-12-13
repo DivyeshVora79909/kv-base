@@ -1,3 +1,4 @@
+import { catalog as bulkCatalog, entry, tenant as bulkTenant, index as bulkIndex } from './bulk-entries.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { prepareCatalog, createEngine, settlementOracle, treeAggregate } from '../../src/index.mjs';
@@ -9,6 +10,24 @@ import { causalDefinition, causalCalculations, causalDiamond, causalOutput } fro
 
 export function registerDurableEngineConformance(name, database) {
 const put = record => ({ type: 'put', record });
+
+test(name + ': populated joins roll back as a batch and preserve both membership slots after reopen', async t => {
+  const open=await database(t), options={catalog:bulkCatalog,tenant:bulkTenant};
+  let store=await open(), engine=createEngine({...options,store});
+  const rows=Array.from({length:72},(_,i)=>entry(i,'a',i,1));
+  await engine.mutate(rows.map(put));
+  const changes=rows.map((row,i)=>i%3===0?{type:'delete',id:row.id}:put(entry(i,i%3===1?'b':'a',-i,2)));
+  const totals=async group=>(await engine.read(tx=>treeAggregate(tx,bulkCatalog,{tenant:bulkTenant,index:bulkIndex,partition:[group]}))).running.sum;
+  await assert.rejects(engine.mutate(changes,{beforeCommit(){throw Error('cancel joins');}}),/cancel joins/);
+  assert.equal(await totals('a'),144n);
+  assert.equal(await totals('b'),0n);
+  await engine.mutate(changes);
+  await store.close();
+  store=await open(); engine=createEngine({...options,store});
+  assert.equal(await totals('a'),96n);
+  assert.equal(await totals('b'),96n);
+  assert.equal((await engine.check()).occurrences,96);
+});
 
 test(name + ': durable structural path memberships and rotating generations survive reopen without source rewriting', async t => {
   const open = await database(t), catalog = prepareCatalog(referencePathDefinition), records = referencePathRecords();

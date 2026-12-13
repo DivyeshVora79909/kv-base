@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createMemoryStore } from '../src/memory.mjs';
-import { treePut } from '../src/tree.mjs';
+import { editPartition } from '../src/tree.mjs';
+const insert=(tx,catalog,row)=>editPartition(tx,catalog,row,[],[row]);
 import { treeReadWindow } from '../src/read-window.mjs';
 import { nodeKey, rootKey } from '../src/keys.mjs';
 import { canonical } from '../src/values.mjs';
@@ -29,7 +30,7 @@ function oracle(items, options = {}) {
 }
 async function fixture(items) {
   const store = createMemoryStore();
-  await store.transact(async tx => { for (const item of items) await treePut(tx,catalog,item); });
+  await store.transact(async tx => { for (const item of items) await insert(tx,catalog,item); });
   return store;
 }
 function instrument(tx) {
@@ -136,7 +137,7 @@ test('queued mutation cannot mix snapshots across batch waves', async () => {
     return treeReadWindow(wrapped,catalog,scope,{limits:{...limits,batchKeys:2}});
   });
   await reached;
-  const queued = store.transact(async writer=>{await treePut(writer,catalog,row(99));inserted=true;});
+  const queued = store.transact(async writer=>{await insert(writer,catalog,row(99));inserted=true;});
   resume();
   const result = await reading;
   await queued;
@@ -195,7 +196,7 @@ test('string and boolean order domains preserve cuts and stable ties', async () 
   for (const [domain,values,lower] of [['string',['😀','z','é','a','é'],'z'],['boolean',[true,false,true,false],true]]) {
     const prepared = {...catalog,views:{v:{...catalog.views.v,contract:{...catalog.views.v.contract,order:domain}}}};
     const items=values.map((order,i)=>({...row(i),order})), store=createMemoryStore();
-    await store.transact(async tx=>{for(const item of items)await treePut(tx,prepared,item);});
+    await store.transact(async tx=>{for(const item of items)await insert(tx,prepared,item);});
     const cmp=(a,b)=>(domain==='string'?textCompare(a.order,b.order):Number(a.order)-Number(b.order))||textCompare(a.sourceId,b.sourceId);
     const sorted=[...items].sort(cmp).map(project);
     const expected=sorted.filter(o=>domain==='string'?textCompare(o.order,lower)>=0:o.order>=lower);

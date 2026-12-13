@@ -12,8 +12,7 @@ const index = (partitionFields, publication) => ({ version: '1', partitionFields
 });
 
 /** One ordinary prepared catalog serves business, object and private delivery work. */
-export function pipelineDefinition() {
-  if (arguments.length) throw new TypeError('pipelineDefinition takes no options');
+export function pipelineDefinition(operations) {
   return { name: 'ledger-object-proof', version: '1', models: {
     Ledger: { schema: { type: 'object', additionalProperties: false, properties: { name: { type: 'string' } }, required: ['name'] }, access: true,
       indexes: [index(['ledger'], { anchorPartition: 0, aggregates: ['balance'] }), index(['ledger', 'owner'])] },
@@ -24,14 +23,14 @@ export function pipelineDefinition() {
         { slot: 'balance', index: ledgerIndex, partition: [field('ledgerId')], order: [field('at'), field('sequence')], inputs: { amount: field('amount') }, onMissing: 'reject' },
         { slot: 'owner', index: ownerIndex, partition: [field('ledgerId'), { header: 'owner' }], order: [field('at'), field('sequence')], inputs: { amount: field('amount') }, onMissing: 'reject' },
       ] },
-    Object: objectModel(), ...effectModels(),
+    Object: objectModel(), ...effectModels(operations),
   } };
 }
 
 export function pipelinePolicy(tenant = 't') {
   const node = (id, kind, parents, resources = {}, admin = false) => ({ id, kind, parents, active: true, grants: { admin, resources } });
-  const business = { Ledger: ['read', 'create', 'update', 'delete', 'use'], Entry: ['read', 'create', 'update', 'delete'], Object: ['read', 'create', 'update', 'delete', 'use'] };
-  return { tenant, principals: [node(tenant, 'tenant', []), node('admin', 'user', [tenant], { Credential: ['use'], Ledger: ['use'], Object: ['use'] }, true),
+  const business = { Ledger: ['read', 'create', 'update', 'delete'], Entry: ['read', 'create', 'update', 'delete'], Object: ['read', 'create', 'update', 'delete'] };
+  return { tenant, principals: [node(tenant, 'tenant', []), node('admin', 'user', [tenant], { Credential: ['read','create','update'], ...business }, true),
     node('visible', 'group', ['reader']), node('editors', 'group', ['admin'], structuredClone(business)), node('hidden', 'group', ['other']), node('other-editors', 'group', ['admin'], structuredClone(business)), node('reader', 'user', ['editors']), node('other', 'user', ['other-editors']),
   ] };
 }

@@ -2,7 +2,13 @@
 const integer = { type: 'string', pattern: '^(0|-?[1-9][0-9]*)$' };
 const field = name => ({ field: name });
 const aggregate = { total: { monoid: 'sum', input: 'delta' }, prefix: { monoid: 'prefix', input: 'delta' } };
-const membership = (slot, view, partition, order, delta) => ({ slot, view, partition, order, inputs: { delta: field(delta) }, onMissing: 'reject' });
+
+export const activityIndexes = {
+  resourceEffective: ['resource', ['id'], ['effective']],
+  ownerEffective: ['resource', ['id', 'owner'], ['effective']],
+  ownerCreated: ['resource', ['id', 'owner'], ['createdAt']],
+};
+const membership = (slot, view, partition, order, delta) => ({ slot, index:structuredClone(activityIndexes[view]), partition, order:[order], inputs: { delta: field(delta) }, onMissing: 'reject' });
 function movement(delta) {
   return {
     schema: {
@@ -21,13 +27,11 @@ function movement(delta) {
 }
 export const activityDefinition = {
   name: 'activity', version: '1',
-  contracts: {
-    resource: { version: '1', partition: ['id'], order: 'integer', inputs: { delta: 'integer' }, aggregates: aggregate },
-    owner: { version: '1', partition: ['id', 'id'], order: 'integer', inputs: { delta: 'integer' }, aggregates: aggregate },
-  },
-  views: { resourceEffective: { contract: 'resource' }, ownerEffective: { contract: 'owner' }, ownerCreated: { contract: 'owner' } },
   models: {
-    resource: { schema: { type: 'object', additionalProperties: false, properties: { name: { type: 'string' } }, required: ['name'] } },
+    resource: { indexes:Object.values(activityIndexes).map(([,partitionFields,orderFields])=>({
+      version:'1',partitionFields,orderFields,inputs:{delta:'integer'},aggregates:aggregate,
+      roles:Object.fromEntries([...partitionFields.map(field=>[field,'id']),[orderFields[0],'integer']]),
+    })), schema: { type: 'object', additionalProperties: false, properties: { name: { type: 'string' } }, required: ['name'] } },
     movement: movement('units'),
     correction: movement('delta'),
   },

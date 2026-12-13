@@ -4,7 +4,8 @@ import { createMemoryStore } from '../src/memory.mjs';
 import { standardMonoids } from '../src/monoids.mjs';
 import { canonical } from '../src/values.mjs';
 import { nodeKey, rootKey, occurrenceToken } from '../src/keys.mjs';
-import { treePut, treeDelete, readRoot, treeSelect, treeGet, treeAggregate } from '../src/tree.mjs';
+import { editPartition, readRoot, treeSelect, treeGet, treeAggregate } from '../src/tree.mjs';
+const insert=(tx,catalog,row)=>editPartition(tx,catalog,row,[],[row]);
 
 const catalog={identity:'tree-test',views:{v:{identity:'v-test',contract:{order:'integer',partition:[],aggregates:{sum:{implementation:standardMonoids.sum},prefix:{implementation:standardMonoids.prefix}}}}}};
 const scope={tenant:'t',view:'v',partition:[]};
@@ -17,7 +18,7 @@ test('partition keys normalize exact integer wire values and reject invalid scop
   const numeric = { ...catalog, views: { v: { ...catalog.views.v, contract: { ...catalog.views.v.contract, partition: ['integer'] } } } };
   const store = createMemoryStore();
   const member = { ...occurrence(1, 3), partition: [7n] };
-  await store.transact(tx => treePut(tx, numeric, member));
+  await store.transact(tx => insert(tx, numeric, member));
   await store.read(async tx => {
     const wireScope = { ...scope, partition: ['7'] };
     assert.equal((await readRoot(tx, numeric, wireScope)).sourceId, member.sourceId);
@@ -58,43 +59,43 @@ test('AVL seeded mutations preserve stable identities, all summaries, ranges and
   for(let step=0;step<180;step++) {
     const id=random()%35;
     await store.transact(async tx=>{
-      if(random()%3===0) {const old=items.get(id)??occurrence(id,id%7);assert.equal(await treeDelete(tx,catalog,old),items.has(id));items.delete(id);}
-      else {const old=items.get(id), o=occurrence(id,old?.order??BigInt(id%7),BigInt(random()%21)-10n);await treePut(tx,catalog,o);items.set(id,o);equal((await treeGet(tx,catalog,scope,o)).contributions,o.contributions);}
+      if(random()%3===0) {const old=items.get(id)??occurrence(id,id%7);if(items.has(id))await editPartition(tx,catalog,scope,[old],[]);else await assert.rejects(editPartition(tx,catalog,scope,[old],[]),{code:'CORRUPT_STATE'});items.delete(id);}
+      else {const old=items.get(id), o=occurrence(id,old?.order??BigInt(id%7),BigInt(random()%21)-10n);await editPartition(tx,catalog,scope,old?[old]:[],[o]);items.set(id,o);equal((await treeGet(tx,catalog,scope,o)).contributions,o.contributions);}
       await verify(tx,[...items.values()]);
     });
   }
-  for(const o of [...items.values()])await store.transact(async tx=>{assert.equal(await treeDelete(tx,catalog,o),true);items.delete(Number(o.sourceId.slice(1)));await verify(tx,[...items.values()]);});
+  for(const o of [...items.values()])await store.transact(async tx=>{await editPartition(tx,catalog,scope,[o],[]);items.delete(Number(o.sourceId.slice(1)));await verify(tx,[...items.values()]);});
 });
 
 test('rotations, successor promotion, move rejection and rollback',async()=>{
   for(const orders of [[1,2,3],[3,2,1],[3,1,2],[1,3,2],[4,2,6,1,3,5,7]]) {
     const store=createMemoryStore(),items=orders.map(n=>occurrence(n,n));
-    await store.transact(async tx=>{for(const o of items)await treePut(tx,catalog,o);await verify(tx,items);});
-    await assert.rejects(store.transact(async tx=>{await treeDelete(tx,catalog,items[0]);throw Error('abort');}),/abort/);
+    await store.transact(async tx=>{for(const o of items)await insert(tx,catalog,o);await verify(tx,items);});
+    await assert.rejects(store.transact(async tx=>{await editPartition(tx,catalog,scope,[items[0]],[]);throw Error('abort');}),/abort/);
     await store.read(tx=>verify(tx,items));
-    await assert.rejects(store.transact(tx=>treePut(tx,catalog,{...items[0],order:99n})),{code:'MEMBERSHIP_MOVE_REQUIRED'});
-    await store.transact(async tx=>{await treeDelete(tx,catalog,items[0]);await verify(tx,items.slice(1));});
+    await assert.rejects(store.transact(tx=>insert(tx,catalog,{...items[0],order:99n})),{code:'CORRUPT_STATE'});
+    await store.transact(async tx=>{await editPartition(tx,catalog,scope,[items[0]],[]);await verify(tx,items.slice(1));});
   }
 });
 
 test('point-operation work follows height and root summary uses two gets',async()=>{
   const store=createMemoryStore();
-  await store.transact(async tx=>{for(let i=0;i<512;i++)await treePut(tx,catalog,occurrence(i,i));});
+  await store.transact(async tx=>{for(let i=0;i<512;i++)await insert(tx,catalog,occurrence(i,i));});
   await store.read(async tx=>{await treeAggregate(tx,catalog,scope);assert.equal(tx.inspect().metrics.gets,2);});
-  await store.transact(async tx=>{await treePut(tx,catalog,occurrence(512,512));const m=tx.inspect().metrics;assert.ok(m.gets<250);assert.ok(m.stagedWrites<30);assert.equal(m.scans,0);});
+  await store.transact(async tx=>{await insert(tx,catalog,occurrence(512,512));const m=tx.inspect().metrics;assert.ok(m.gets<250);assert.ok(m.stagedWrites<30);assert.equal(m.scans,0);});
   await store.read(async tx=>{await treeAggregate(tx,catalog,scope,{lower:{value:30n},upper:{value:470n}});assert.ok(tx.inspect().metrics.gets<80);});
   await store.read(async tx=>{await assert.rejects(treeSelect(tx,catalog,scope,-1),{code:'INVALID_RANK'});await assert.rejects(treeAggregate(tx,catalog,scope,{lower:{value:'bad'}}),{code:'INVALID_VALUE'});});
 });
 
 test('dangling links and malformed root headers fail without repair',async()=>{
   const store=createMemoryStore(),o=occurrence(1,1);
-  await store.transact(tx=>treePut(tx,catalog,o));
+  await store.transact(tx=>insert(tx,catalog,o));
   await store.transact(tx=>tx.delete(nodeKey(catalog,scope,occurrenceToken(o))));
   await assert.rejects(store.read(tx=>treeAggregate(tx,catalog,scope)),{code:'CORRUPT_STATE'});
-  await assert.rejects(store.transact(tx=>treePut(tx,catalog,occurrence(2,2))),{code:'CORRUPT_STATE'});
+  await assert.rejects(store.transact(tx=>insert(tx,catalog,occurrence(2,2))),{code:'CORRUPT_STATE'});
   await store.transact(tx=>tx.set(rootKey(catalog,scope),{}));
-  await assert.rejects(store.transact(tx=>treePut(tx,catalog,o)),{code:'CORRUPT_STATE'});
-  await assert.rejects(store.transact(tx=>treeDelete(tx,catalog,o)),{code:'CORRUPT_STATE'});
+  await assert.rejects(store.transact(tx=>insert(tx,catalog,o)),{code:'CORRUPT_STATE'});
+  await assert.rejects(store.transact(tx=>editPartition(tx,catalog,scope,[o],[])),{code:'CORRUPT_STATE'});
 });
 
 test('range options reject misspellings and invalid containers',async()=>{
@@ -108,26 +109,26 @@ test('range options reject misspellings and invalid containers',async()=>{
 test('actual descents reject cycles and orphan upserts abort without publishing',async()=>{
   const store=createMemoryStore(),o=occurrence(2,2),smaller=occurrence(1,1);
   await store.transact(async tx=>{
-    await treePut(tx,catalog,o);
+    await insert(tx,catalog,o);
     const n=await readRoot(tx,catalog,scope);n.left=occurrenceToken(n);await tx.set(nodeKey(catalog,scope,occurrenceToken(n)),n);
   });
-  for(const operation of [tx=>treeGet(tx,catalog,scope,smaller),tx=>treeSelect(tx,catalog,scope,0),tx=>treePut(tx,catalog,smaller),tx=>treeDelete(tx,catalog,smaller),tx=>treeAggregate(tx,catalog,scope,{upper:{value:1n}}),tx=>treeAggregate(tx,catalog,scope,{lower:{value:1n}})]) {
+  for(const operation of [tx=>treeGet(tx,catalog,scope,smaller),tx=>treeSelect(tx,catalog,scope,0),tx=>insert(tx,catalog,smaller),tx=>editPartition(tx,catalog,scope,[smaller],[]),tx=>treeAggregate(tx,catalog,scope,{upper:{value:1n}}),tx=>treeAggregate(tx,catalog,scope,{lower:{value:1n}})]) {
     await assert.rejects(store.transact(operation),{code:'CORRUPT_STATE'});
     await store.read(async tx=>assert.equal((await readRoot(tx,catalog,scope)).sourceId,o.sourceId));
   }
   await store.transact(tx=>tx.delete(rootKey(catalog,scope)));
-  await assert.rejects(store.transact(tx=>treePut(tx,catalog,o)),{code:'CORRUPT_STATE'});
+  await assert.rejects(store.transact(tx=>insert(tx,catalog,o)),{code:'CORRUPT_STATE'});
   await store.read(async tx=>{assert.equal(await readRoot(tx,catalog,scope),undefined);assert.equal((await tx.scan()).length,1);});
   // A different reachable root must not make an orphan's identity replaceable.
-  await store.transact(tx=>treePut(tx,catalog,occurrence(4,4)));
-  await assert.rejects(store.transact(tx=>treePut(tx,catalog,o)),{code:'CORRUPT_STATE'});
+  await store.transact(tx=>insert(tx,catalog,occurrence(4,4)));
+  await assert.rejects(store.transact(tx=>insert(tx,catalog,o)),{code:'CORRUPT_STATE'});
   await store.read(async tx=>assert.equal((await readRoot(tx,catalog,scope)).sourceId,occurrence(4,4).sourceId));
 });
 
 test('local stored node metadata is checked before descent',async()=>{
   for(const patch of [{height:0},{size:1.5},{left:undefined},{right:2}]) {
     const store=createMemoryStore(),o=occurrence(1,1);
-    await store.transact(async tx=>{await treePut(tx,catalog,o);const n=await readRoot(tx,catalog,scope);await tx.set(nodeKey(catalog,scope,occurrenceToken(o)),{...n,...patch});});
+    await store.transact(async tx=>{await insert(tx,catalog,o);const n=await readRoot(tx,catalog,scope);await tx.set(nodeKey(catalog,scope,occurrenceToken(o)),{...n,...patch});});
     await assert.rejects(store.read(tx=>readRoot(tx,catalog,scope)),{code:'CORRUPT_STATE'});
     await store.read(tx=>tx.get(rootKey(catalog,scope)));
   }
@@ -138,15 +139,18 @@ test('each AVL edit reads a touched node at most once through rotations and succ
   async function edit(key,remove=false,amount=key) {
     const value=occurrence(key,key,amount), seen=new Set();
     await store.transact(async tx=>{
-      const tracked={...tx,get(name) {
-        if(name.startsWith('node/')) {
+      function track(name) {
+        if (name.startsWith('node/')) {
           assert.ok(!seen.has(name),'duplicate node read in one edit');
           seen.add(name);
         }
-        return tx.get(name);
-      }};
-      if(remove) { assert.equal(await treeDelete(tracked,catalog,value),true); rows.delete(key); }
-      else { await treePut(tracked,catalog,value); rows.set(key,value); }
+      }
+      const tracked={...tx,get(name){track(name);return tx.get(name);},
+        getMany(keys){keys.forEach(track);return tx.getMany(keys);}};
+      const old=rows.get(key);
+      await editPartition(tracked,catalog,scope,old?[old]:[],remove?[]:[value]);
+      if(remove) rows.delete(key);
+      else rows.set(key,value);
     });
     await store.read(tx=>verify(tx,[...rows.values()]));
   }

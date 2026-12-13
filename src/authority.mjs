@@ -3,7 +3,7 @@ import { assertJson, cloneData, freezeDeep, fingerprint, decodeDomain } from './
 // Brands protect handle authenticity and keep mutable graph indexes private. They
 // are not a security boundary against trusted JavaScript executing in this process.
 const preparedData = new WeakMap(), scopeData = new WeakMap();
-const actions = ['read', 'create', 'update', 'delete', 'use'];
+const actions = ['read', 'create', 'update', 'delete'];
 const own = (value, key) => Object.hasOwn(value, key);
 const fail = (message, code = 'INVALID_AUTHORITY') => { throw Object.assign(new Error(message), { code }); };
 function json(value) { try { assertJson(value); } catch { fail('Authority requires JSON data'); } }
@@ -28,7 +28,25 @@ function effective(node, nodes) {
   return result;
 }
 
-/** Prepare fixture authority. Graph work is O(V+E); canonical sorting adds
+export function normalizePrincipal(catalog,node) {
+  exact(node, ['id', 'kind', 'parents', 'active', 'grants'], 'principal'); id(node.id);
+  if (!['tenant', 'group', 'user'].includes(node.kind) || typeof node.active !== 'boolean') fail('Invalid principal kind or active flag');
+  if (!Array.isArray(node.parents)) fail('Parents must be an array');
+  node.parents.forEach(id);
+  if (new Set(node.parents).size !== node.parents.length) fail('Duplicate parent');
+  exact(node.grants, ['admin', 'resources'], 'grants');
+  if (typeof node.grants.admin !== 'boolean') fail('Admin must be boolean');
+  object(node.grants.resources, 'Resources');
+  for (const [model, granted] of Object.entries(node.grants.resources)) {
+    if (!own(catalog.models, model)) fail('Unknown resource model');
+    if (!Array.isArray(granted) || granted.some(action => !actions.includes(action))) fail('Invalid resource actions');
+    node.grants.resources[model] = [...new Set(granted)].sort();
+  }
+  node.parents.sort();
+  return node;
+}
+
+/** Validate enrollment or a standalone in-memory policy. Graph work is O(V+E); canonical sorting adds
  * O(V log V + sum(degree log degree) + grant sorting). No all-pairs closure. */
 export function prepareAuthority(catalog, definition, options = {}) {
   if (!catalog || typeof catalog.identity !== 'string' || !catalog.models || typeof catalog.models !== 'object') fail('Expected a prepared catalog');
@@ -54,23 +72,11 @@ export function prepareAuthority(catalog, definition, options = {}) {
   const nodes = new Map(), children = new Map(), pending = new Map();
   let edges = 0;
   for (const node of declaration.principals) {
-    exact(node, ['id', 'kind', 'parents', 'active', 'grants'], 'principal'); id(node.id);
+    normalizePrincipal(catalog,node);
     if (nodes.has(node.id)) fail('Duplicate principal');
-    if (!['tenant', 'group', 'user'].includes(node.kind) || typeof node.active !== 'boolean') fail('Invalid principal kind or active flag');
-    if (!Array.isArray(node.parents)) fail('Parents must be an array');
-    node.parents.forEach(id);
-    if (new Set(node.parents).size !== node.parents.length) fail('Duplicate parent');
     edges += node.parents.length;
     if (edges > caps.maxEdges) fail('Edge budget exceeded', 'AUTHORITY_BUDGET');
-    exact(node.grants, ['admin', 'resources'], 'grants');
-    if (typeof node.grants.admin !== 'boolean') fail('Admin must be boolean');
-    object(node.grants.resources, 'Resources');
-    for (const [model, granted] of Object.entries(node.grants.resources)) {
-      if (!own(catalog.models, model)) fail('Unknown resource model');
-      if (!Array.isArray(granted) || granted.some(action => !actions.includes(action))) fail('Invalid resource actions');
-      node.grants.resources[model] = [...new Set(granted)].sort();
-    }
-    node.parents.sort(); nodes.set(node.id, node); children.set(node.id, []); pending.set(node.id, node.parents.length);
+    nodes.set(node.id, node); children.set(node.id, []); pending.set(node.id, node.parents.length);
   }
   const root = nodes.get(declaration.tenant);
   if (!root || root.kind !== 'tenant' || !root.active || root.parents.length) fail('One active tenant root is required');
@@ -94,21 +100,21 @@ export function prepareAuthority(catalog, definition, options = {}) {
     })));
   if (!hasAdministrator) fail('Retain an active user administrator');
   declaration.principals.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-  const handle = freezeDeep({ tenant: declaration.tenant, identity: fingerprint({ policy: 'fixture-owner-dag-1', catalog: catalog.identity, declaration }), metrics: { principals: nodes.size, edges } });
-  preparedData.set(handle, { catalog, nodes, children });
+  const handle = freezeDeep({ tenant: declaration.tenant, identity: fingerprint({ policy: 'owner-dag-2', catalog: catalog.identity, declaration }), metrics: { principals: nodes.size, edges } });
+  preparedData.set(handle, { catalog, nodes, children, order:ready });
   return handle;
 }
 
 /** Descendant traversal is O(reached vertices + reached edges). Resolution also
  * visits direct parents, copies/merges own and inherited grant contents, and
- * freezes returned arrays/grants; resource unions have at most five actions. */
+ * freezes returned arrays/grants; resource unions have at most four actions. */
 export function resolveAuthority(prepared, context) {
   return resolveScope(prepared, context, () => {});
 }
 
 function resolveScope(prepared, context, charge) {
   const data = preparedData.get(prepared);
-  if (!data) fail('Expected a prepared authority handle');
+  if (!data?.nodes) fail('Expected an in-memory authority handle');
   json(context); exact(context, ['tenant', 'actor'], 'authority context'); id(context.tenant); id(context.actor);
   const node = data.nodes.get(context.actor);
   if (context.tenant !== prepared.tenant || !node?.active) fail('Operation is not permitted', 'FORBIDDEN');
@@ -118,30 +124,60 @@ function resolveScope(prepared, context, charge) {
     charge(1);
     if (!descendants.has(child)) { descendants.add(child); queue.push(child); }
   }
-  const accessible = new Set([node.id, ...descendants]);
-  for (const parent of node.parents) {
-    charge(1);
-    if (data.nodes.get(parent).kind === 'group') accessible.add(parent);
-  }
-  const grants = effective(node, data.nodes);
-  const scope = freezeDeep({ tenant: prepared.tenant, actor: node.id, active: true, accessible: [...accessible], descendants: [...descendants], grants });
-  scopeData.set(scope, { catalog: data.catalog, accessible, descendants });
+  for (const parent of node.parents) charge(1);
+  return scopeFor(data.catalog,prepared.tenant,node,data.nodes,descendants);
+}
+
+export function authorityGraph(handle) {
+  const {nodes,children,order}=preparedData.get(handle);
+  return {nodes,children,order};
+}
+
+// A persistent handle is usable only with its originating transaction.
+export function bindAuthority(catalog,tenant,identity,tx,resolve) {
+  const handle=Object.freeze({tenant,identity});
+  preparedData.set(handle,{catalog,tx,resolve});
+  return handle;
+}
+
+function scopeFor(catalog,tenant,node,nodes,descendants,lookup) {
+  const accessible=new Set([node.id,...descendants]);
+  for (const parent of node.parents) if (nodes.get(parent).kind==='group') accessible.add(parent);
+  const grants=effective(node,nodes);
+  const scope=freezeDeep({tenant,actor:node.id,active:true,accessible:[...accessible],descendants:[...descendants],grants});
+  scopeData.set(scope,{catalog,accessible,descendants,lookup});
   return scope;
 }
 
-/** Internal request composition. The host supplies current fixture authority from
- * the same transaction; a prepared handle alone is not a freshness guarantee. */
-export async function resolveRequestAuthority(tx, catalog, context, getAuthority, charge) {
+/** Only ordered owner streams need the whole descendant prefix. Other
+ * operations check a specific pair in the same transaction as the resource. */
+export async function resolveRequestAuthority(tx,catalog,context,getAuthority,charge=()=>{},enumerate=false) {
   if (typeof getAuthority !== 'function') fail('A transaction-bound authority provider is required');
-  json(context); exact(context, ['tenant', 'actor'], 'authority context');
-  const fixed = cloneData(context);
-  const prepared = await getAuthority(tx);
-  const data = preparedData.get(prepared);
-  if (!data || data.catalog.identity !== catalog.identity) fail('Authority catalog differs', 'CATALOG_MISMATCH');
-  return resolveScope(prepared, fixed, charge ?? (() => {}));
+  json(context); exact(context, ['tenant', 'actor'], 'authority context'); id(context.tenant); id(context.actor);
+  const fixed=cloneData(context), prepared=await getAuthority(tx), data=preparedData.get(prepared);
+  if (!data || data.catalog.identity!==catalog.identity) fail('Authority catalog differs','CATALOG_MISMATCH');
+  if (!data.resolve) return resolveScope(prepared,fixed,charge);
+  if (data.tx!==tx || fixed.tenant!==prepared.tenant) fail('Operation is not permitted','FORBIDDEN');
+  const {node,nodes,descendants,lookup}=await data.resolve(fixed.actor,charge,enumerate);
+  return scopeFor(catalog,prepared.tenant,node,nodes,descendants,lookup);
 }
 
-/** Model access is explicit opt-in; admin never widens owners or grants use. */
+export async function dominates(scope,owner) {
+  const data=scopeData.get(scope);
+  if (!data) fail('Expected a resolved authority scope');
+  return owner===scope.actor || data.descendants.has(owner) || (data.lookup?data.lookup(owner):false);
+}
+
+// Resolve at most one missing owner. Never turn an unresolved Promise into
+// a truthy synchronous permission check.
+export async function permitsRecord(scope,record,action) {
+  if (permits(scope,record,action)) return true;
+  if (!scopeData.get(scope).lookup || !record || typeof record.owner!=='string'
+    || !permits(scope,{...record,owner:scope.actor},action)) return false;
+  return dominates(scope,record.owner);
+}
+
+/** Model access is explicit opt-in; admin controls enrollment only. */
 export function permits(scope, record, action) {
   const data = scopeData.get(scope);
   if (!data) fail('Expected a resolved authority scope');
@@ -150,7 +186,7 @@ export function permits(scope, record, action) {
     || typeof record.tenant !== 'string' || typeof record.model !== 'string' || typeof record.owner !== 'string'
     || record.tenant !== scope.tenant || !own(data.catalog.models, record.model)) return false;
   if (!data.catalog.models[record.model].access) return false;
-  if (!(scope.grants.admin && action !== 'use') && !(own(scope.grants.resources, record.model) && scope.grants.resources[record.model].includes(action))) return false;
-  if (action === 'read' || action === 'use') return data.accessible.has(record.owner);
+  if (!own(scope.grants.resources,record.model) || !scope.grants.resources[record.model].includes(action)) return false;
+  if (action === 'read') return data.accessible.has(record.owner);
   return record.owner === scope.actor || data.descendants.has(record.owner);
 }

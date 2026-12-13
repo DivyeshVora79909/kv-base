@@ -9,7 +9,7 @@ import { conflictSchedules } from '../helpers/kv-conformance.mjs';
 
 const [clusterFile, prefix] = process.argv.slice(2);
 const store = await openFoundationDbStore({ clusterFile, prefix });
-const catalog = prepareCatalog({ name: 'foundationdb-service-conformance', version: '1', contracts: {}, views: {}, models: {
+const catalog = prepareCatalog({ name: 'foundationdb-service-conformance', version: '1', models: {
   Datum: { schema: { type: 'object', properties: { amount: { type: 'string', pattern: '^(0|[1-9][0-9]*)$' } }, additionalProperties: false }, access: true },
 } });
 const engine = createEngine({ store, catalog, tenant: 'conformance' });

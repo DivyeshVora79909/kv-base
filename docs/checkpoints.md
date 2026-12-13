@@ -1,6 +1,92 @@
 # Checkpoints and acceptance gates
 
-## Current format and design review
+## Indexed permissions, bulk edits and shared scheduling
+
+**Verified locally on 2026-12-12.** All 659 tests passed on Node 24.22.1,
+an isolated FoundationDB 7.3.81 server, SQLite and the installed package.
+There were zero failures, cancellations or skips. The [evidence](evidence/2026-12-12-indexed-authority.json)
+contains identities, commands, counters and timings. The [design brief](../CONTEXT.md)
+describes the target. Earlier entries describe earlier revisions.
+
+| Design question | What changed | Boundary |
+| --- | --- | --- |
+| Can one declaration drive every index? | Model-owned dimensions and orderings are the public input. Aliases, validators and folds can differ by order. | Format 3 requires a fresh namespace. Compiled contracts remain internal. Each occurrence has an external node. |
+| Can a write change many entries efficiently? | A batch splits around existing pivots, joins edited branches and stages each changed key once per partition edit. | A reactive transaction can revisit a partition. Work also depends on the number of references, subscribers and outputs. |
+| Can permissions change without loading the whole graph? | Principal and link edits maintain ancestor lookups. Tests compare 26 rounds of rewiring with independent traversal, including paths that survive removing a link. | Point checks use direct parents and pair lookups. Lists still enumerate accessible owners. Dense graphs may need quadratic storage. Principal edits remain privileged. |
+| Who may see a result? | Reading a target allows reference and use. Self or descendant ownership is needed for writes. Direct opted-in tenant totals inherit resource access. | Member and anchor totals retain explicit proofs. A request-bound credential proof, quota and expiry still apply. Secret keys stay private. |
+| How is an index chosen? | Ordered authorized queries can compare actual group sizes and select a compatible index automatically. | Direct equalities and matching order only. Continued pages use explicit indexes and a bounded source inventory. |
+| Can a new job use existing workers? | Operation schemas and trusted providers share durable intent, admission, leases and recovery. The tests deliver a synthetic report in addition to email and SMS. | Each live provider needs its own implementation and evidence. |
+| Can several tenants share capacity? | Host discovery, live registration, projected runtime indexes and a range-based capacity decision run over durable queue summaries. Two FoundationDB runtimes share one scheduler in a test. | The host supplies the directory, descriptors and listeners. Dispatch orders by due time and priority. Default restart skips a full inventory. Pass `audit:true` for one before ingress. |
+
+### Measured work
+
+The same memory workloads ran against `1df1808` and this implementation.
+Every key in a multi-key read counts. Each comparison checked the final
+sources and summaries independently. Neither run scanned during the measured
+mutation.
+
+| Workload | Key reads before | Key reads now | Staged writes before | Staged writes now | Distinct changed keys in both |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Add 512 entries to 512, tied keys and signed running balances | 10,829 | 1,537 | 6,572 | 1,418 | 1,418 |
+| Change 128 rows with a shared parent and three orderings | 8,149 | 781 | 2,459 | 512 | 512 |
+
+The reduction is in repeated work. The first workload made 18 batch calls
+instead of five. Staging counts do not measure disk writes or network latency.
+Each original and final authorization pass also deduplicates shared targets.
+A separate test checks that the final pass over 130 rows and 260 links to one
+parent reads 131 distinct keys in batches of 128 and three.
+
+For the physical SQLite test, one index grew in batches of 10,000 nodes.
+Each timed transaction changed the contributions of evenly spaced entries,
+then a separate check verified the root count, total and four selected ranks.
+The benchmark reversed the changes before the next sample.
+
+| Stored nodes | Height | 1 edit | 100 edits | 1,000 edits | 10,000 edits |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 100,000 | 18 | 2.79 ms | 89.97 ms | 665.63 ms | 2.82 s |
+| 1,000,000 | 21 | 3.01 ms | 132.80 ms | 984.53 ms | 6.34 s |
+| 10,000,000 | 24 | 20.93 ms | 223.13 ms | 1.57 s | 10.32 s |
+
+At ten million nodes the files occupied 6.93 GB. One edit used 47 SQL reads
+and staged 24 keys. Ten thousand edits used 176,001 SQL reads and staged
+92,001 keys. There were no scans. These single local samples include commit
+and inspection. They exclude business sources, permissions and reactive work.
+
+The native conflict experiment forced 20 concurrent pairs to overlap.
+Separate roots completed 40 writes in 40 attempts. A shared root took 60
+attempts with 20 explicit retries. The scheduler experiment injected synthetic
+tenant roots into the real directory and memory indexes. With 100,000 groups,
+the two runs took 6.42 and 6.74 seconds to initialize, 2.75 and 2.82 ms to
+refresh one signaled group and about 1.68 seconds for full reconciliation
+after a lost signal. These results exclude real network and provider latency.
+
+### Reproduce
+
+Use the [native setup](deployment.md) and set `KV_BASE_FDB_SERVER` and
+`KV_BASE_FDB_CLI` to the absolute paths for 7.3.81. Put the native library
+on the loader path. The large SQLite run needs several GB of free disk.
+The benchmark scripts run separately from the test suite.
+
+```sh
+npm ci
+node test/helpers/verified-environment.mjs
+node test/benchmarks/updates.mjs
+node test/benchmarks/contention.mjs
+node --max-old-space-size=10000 test/benchmarks/scheduler.mjs
+KV_BASE_BENCH_SIZE=10000000 node --max-old-space-size=6400 test/benchmarks/avl.mjs
+```
+
+To reproduce the earlier implementation with the same input, extract only
+its engine from Git and use this checkout's installed dependencies.
+
+```sh
+baseline=$(mktemp -d)
+git archive 1df1808 src | tar -x -C "$baseline"
+ln -s "$PWD/node_modules" "$baseline/node_modules"
+KV_BASE_BENCH_MODULE="$baseline/src/index.mjs" node test/benchmarks/updates.mjs
+```
+
+## Previous format and design review
 
 **Accepted 2026-12-12.** The [verified changes](evidence/2026-12-12-current-format.json)
 based on `de4f305` passed all 640 tests on Node 24.22.1 with a local

@@ -18,7 +18,7 @@ const clusterFile = process.env.KV_BASE_FDB_CLUSTER_FILE, skip = clusterFile ? f
 const password = 'long reader password value', adminPassword = 'long administrator password value';
 function graph() {
   const node = (id, kind, parents, resources = {}, admin = false) => ({ id, kind, parents, active: true, grants: { admin, resources } });
-  return { tenant: 't', principals: [node('t', 'tenant', []), node('admin', 'user', ['t'], { Credential: ['use'] }, true), node('visible', 'group', ['admin'], { Document: ['read', 'create', 'update', 'delete'] }), node('reader', 'user', ['visible'])] };
+  return { tenant: 't', principals: [node('t', 'tenant', []), node('admin', 'user', ['t'], { Credential: ['read','create','update'] }, true), node('visible', 'group', ['admin'], { Document: ['read', 'create', 'update', 'delete'] }), node('reader', 'user', ['visible'])] };
 }
 async function fixture(t, { afterAccepted, proofPolicy = {} } = {}) {
   const prefix = `proof-${randomUUID()}`, providerPrefix = `proof-provider-${randomUUID()}`;
@@ -117,7 +117,7 @@ test('primary FoundationDB D2b: expiry current actor credential and contact chan
 
 test('primary FoundationDB D2b: revocation and external restore fence reject old proofs and bearer results while fresh delivery remains usable', { skip }, async t => {
   const f = await fixture(t), begun = await begin(f, 'restored'), code = await f.delivery(begun), backup = await f.capture();
-  const revoked = graph(); revoked.principals.find(node => node.id === 'reader').active = false; await f.identity.replacePolicy(revoked); await assert.rejects(complete(f, begun, code), { code: 'UNAUTHENTICATED' });
+  const revoked = graph(); revoked.principals.find(node => node.id === 'reader').active = false; await f.identity.changePrincipals({put:revoked.principals}); await assert.rejects(complete(f, begun, code), { code: 'UNAUTHENTICATED' });
   await f.store.close(); await f.restore(backup); f.fence = 'incarnation-B'; await f.open(); await assert.rejects(complete(f, begun, code), { code: 'UNAUTHENTICATED' });
   const fresh = await begin(f, 'after-restore'), freshCode = await f.delivery(fresh), issued = await complete(f, fresh, freshCode); assert.equal((await f.identity.read(issued.token, (_tx, context) => context)).actor, 'reader'); await f.engine.check();
 });
@@ -144,8 +144,8 @@ test('primary FoundationDB D2b: concurrent correct completions commit one sessio
 test('primary FoundationDB D2b: concurrent final revocation and incarnation rotation roll back proof consumption session and receipt', { skip }, async t => {
   const f = await fixture(t), begun = await begin(f), code = await f.delivery(begun), gate = barrier();
   const loser = complete(f, begun, code, 'revoke-completion', { beforeCommit: async () => { gate.enter(); await gate.blocked; } }), failed = assert.rejects(loser, { code: 'STORAGE_CONFLICT' }); await gate.entered;
-  const revoked = graph(); revoked.principals.find(node => node.id === 'reader').active = false; await f.identity.replacePolicy(revoked); gate.release(); await failed;
-  assert.equal((await f.proof(begun.proofId)).state, 'open'); assert.equal((await sessions(f)).length, 0); await f.identity.replacePolicy(graph());
+  const revoked = graph(); revoked.principals.find(node => node.id === 'reader').active = false; await f.identity.changePrincipals({put:revoked.principals}); gate.release(); await failed;
+  assert.equal((await f.proof(begun.proofId)).state, 'open'); assert.equal((await sessions(f)).length, 0); await f.identity.changePrincipals({put:graph().principals});
   await assert.rejects(complete(f, begun, code, 'fence-completion', { beforeCommit: () => { f.fence = 'incarnation-B'; } }), { code: 'RESTORE_FENCED' });
   assert.equal((await f.proof(begun.proofId)).state, 'open'); assert.equal((await sessions(f)).length, 0);
 });

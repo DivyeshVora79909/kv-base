@@ -8,8 +8,7 @@ const schema = names => ({
 });
 
 export const relationsDefinition = {
-  name: 'relations', version: '1', contracts: {}, views: {},
-  models: {
+  name: 'relations', version: '1', models: {
     team: { schema: schema(['name']) },
     person: { schema: schema(['name', 'team']), references: [reference('team', 'team')] },
     project: { schema: schema(['name']) },

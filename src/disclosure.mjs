@@ -1,6 +1,6 @@
 import { validateRecord, projectRecord } from './catalog.mjs';
 import { loadPathSources } from './reference-path.mjs';
-import { permits } from './authority.mjs';
+import { permitsRecord } from './authority.mjs';
 import { sourceKey } from './keys.mjs';
 import { canonical, fail } from './values.mjs';
 
@@ -45,5 +45,5 @@ export async function discloseSource(catalog, scope, id, fetch, { model, occurre
     if (error.code === 'WORK_LIMIT') throw error;
     corrupt();
   }
-  return permits(scope, record, 'read') ? publicRecord(record) : undefined;
+  return await permitsRecord(scope, record, 'read') ? publicRecord(record) : undefined;
 }

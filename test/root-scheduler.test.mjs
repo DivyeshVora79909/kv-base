@@ -10,7 +10,7 @@ import { intent, externalKey } from './effects-fixture.mjs';
 async function fixture(tenant, now) {
   const catalog=prepareCatalog({name:'scheduled',version:'1',models:effectModels()});
   const store=createMemoryStore(), engine=createEngine({store,catalog,tenant}), context={tenant,actor:'root'};
-  const principal=(id,kind,parents,admin=false)=>({id,kind,parents,active:true,grants:{admin,resources:{Credential:['use']}}});
+  const principal=(id,kind,parents,admin=false)=>({id,kind,parents,active:true,grants:{admin,resources:{Credential:['read','create','update']}}});
   const policy=prepareAuthority(catalog,{tenant,principals:[principal(tenant,'tenant',[]),principal('root','user',[tenant],true),
     principal('A','group',['root']),principal('B','group',['root'])]});
   const keyring=createKeyring({keys:{root:externalKey},activeKey:'root'}), clock=()=>now.time;
@@ -312,4 +312,137 @@ test('startup builds global and resource orders from one snapshot per tenant wit
   const [first]=await s.dispatch({maxJobs:1});
   expected.splice(expected.findIndex(row=>row.tenant===first.tenant&&row.resource===first.resource),1);
   await check('');await check(first.resource);
+});
+
+test('live registrations drain in isolation and a failed directory fetch cannot evict tenants',async t=>{
+  const now={time:10}, a=await fixture('a',now), b=await fixture('b',now);
+  await a.accept('a'); await b.accept('b');
+  const gate=Promise.withResolvers(), entered=Promise.withResolvers();
+  let offline=false, directory=effectSubscriptions(b.engine,b.worker);
+  const scheduler=createRootScheduler({clock:a.clock,discover:async function*(){
+    yield* directory;
+    if (offline) throw Error('interrupted');
+  }});
+  t.after(async()=>{gate.resolve();await scheduler.stop();});
+  const added=effectSubscriptions(a.engine,{drain:async options=>{
+    entered.resolve(); await gate.promise; return a.worker.drain(options);
+  }});
+  await assert.rejects(scheduler.register([...added,added[0]]),{code:'INVALID_SCHEDULE'});
+  const dispose=await scheduler.register(added);
+  await scheduler.reconcile();
+  assert.equal((await scheduler.summary()).groups,2);
+  directory=[];offline=true;
+  assert.equal((await scheduler.reconcile()).discoveryError,'DISCOVERY_ERROR');
+  assert.equal((await scheduler.summary()).groups,2);
+  const processing=scheduler.dispatch({maxJobs:1});
+  await entered.promise;
+  let drained=false;
+  const end=dispose().then(()=>{drained=true;});
+  assert.deepEqual((await scheduler.peek()).map(r=>r.tenant),['b']);
+  assert.equal(drained,false);
+  assert.equal((await scheduler.dispatch({maxJobs:2}))[0].tenant,'b');
+  gate.resolve();await end;await processing;
+  await a.accept('new');
+  assert.equal((await scheduler.flush()).roots,0);
+  offline=false;
+  assert.deepEqual(await scheduler.reconcile(),{roots:0,failed:0});
+  assert.deepEqual(await scheduler.summary(),empty);
+  await dispose();
+});
+
+test('runtime projections keep independent orderings and folds current when only a custom aggregate changes',async t=>{
+  const fields={group:{type:'string'},at:{type:'string'},units:{type:'string'}};
+  const schema={type:'object',additionalProperties:false,properties:fields,required:Object.keys(fields)};
+  const field=field=>({field});
+  const declaration=(model,sort,aggregates)=>({
+    index:[model,['group'],[sort]], spec:{partitionFields:['group'],orderFields:[sort],version:'1',
+      roles:{group:'string',[sort]:'integer'},inputs:{at:'integer',units:'integer'},aggregates},
+    binding:{slot:sort,index:[model,['group'],[sort]],partition:[field('group')],order:[field(sort)],
+      inputs:{at:field('at'),units:field('units')},onMissing:'reject'},
+  });
+  const queue=declaration('Task','at',{nextDue:{monoid:'min',input:'at'},weight:{monoid:'sum',input:'units'}});
+  const time=declaration('Load','at',{running:{monoid:'prefix',input:'units'}});
+  const weight=declaration('Load','units',{latest:{monoid:'max',input:'at'}});
+  const catalog=(name,...defs)=>prepareCatalog({name,version:'1',models:{[name]:{
+    schema,indexes:defs.map(d=>d.spec),memberships:defs.map(d=>d.binding),
+  }}});
+  const taskCatalog=catalog('Task',queue), registered=[], runs=[], budgets=[];
+  function add(tenant,at) {
+    const engine=createEngine({tenant,catalog:taskCatalog,store:createMemoryStore()});
+    registered.push({engine,index:queue.index,partition:['job'],resource:'job',run:async()=>{runs.push(tenant);return {outcomes:[]};}});
+    return units=>engine.mutate([{type:'put',record:{id:'x',owner:'owner',tenant,model:'Task',createdAt:'0',
+      data:{group:'job',at:String(at),units:String(units)}}}]);
+  }
+  const change=add('a',3);await change(-7);await add('b',6)(2);await add('c',15)(4);
+  const scheduler=createRootScheduler({subscriptions:registered,clock:()=>10,jobsPerWorker:2,
+    capacity:info=>{budgets.push(info);return info.aggregates.running.sum>0n?3:0;},
+    projection:{catalog:catalog('Load',time,weight),model:'Load',
+      capacityQuery:({now})=>({index:time.index,partition:['job'],range:{upper:{value:[now]}}}),
+      project:({resource,nextDue,aggregates})=>({
+      group:resource,at:String(nextDue),units:String(aggregates.weight),
+    })}});
+  t.after(scheduler.stop);
+  assert.deepEqual(await scheduler.reconcile(),{roots:3,failed:0});
+  const query={index:time.index,partition:['job']};
+  assert.deepEqual((await scheduler.aggregate(query)).running,{sum:-1n,minPrefix:-7n});
+  assert.deepEqual(await scheduler.dispatch({maxJobs:4}),[]);
+  assert.equal(budgets[0].aggregates.running.sum,-5n);
+  await change(8);
+  assert.equal((await scheduler.flush()).roots,1);
+  assert.deepEqual((await scheduler.aggregate(query)).running,{sum:14n,minPrefix:0n});
+  const byWeight={...query,index:weight.index};
+  assert.equal((await scheduler.aggregate({...byWeight,range:{lower:{value:['5']}}})).latest,3n);
+  const page=await scheduler.window(byWeight,{ranks:{start:0,end:2},limits:{maxOutput:2,maxNodes:60,maxBatches:60,maxBytes:100000,batchKeys:4}});
+  assert.deepEqual(page.occurrences.map(o=>o.order[0]),[2n,4n]);
+  await scheduler.dispatch({maxJobs:4});
+  assert.equal(budgets[1].aggregates.running.sum,10n);
+  assert.equal(budgets[0].readyGroups,2);
+  assert.equal(budgets[0].queuedInReadyGroups,2n);
+  assert.deepEqual(runs,['a']);
+});
+
+test('overlapping dispatches count active workers toward the adaptive target',async t=>{
+  const now={time:10}, a=await fixture('a',now), b=await fixture('b',now);
+  await a.accept('a'); await b.accept('b');
+  const entered=Promise.withResolvers(), release=Promise.withResolvers();
+  const slow={drain:async()=>{entered.resolve(); await release.promise; return {outcomes:[]};}};
+  const scheduler=createRootScheduler({clock:a.clock,concurrency:4,jobsPerWorker:2,
+    subscriptions:[...effectSubscriptions(a.engine,slow),...effectSubscriptions(b.engine,slow)]});
+  t.after(async()=>{release.resolve();await scheduler.stop();});
+  const first=scheduler.dispatch({maxJobs:1});
+  await entered.promise;
+  const overlaps=['','email.send'].map(resource=>scheduler.dispatch({maxJobs:4,resource}));
+  // This read is serialized after both decisions while the first job is active.
+  await scheduler.summary();
+  release.resolve();
+  assert.deepEqual(await Promise.all(overlaps),[[],[]]);
+  assert.equal((await first).length,1);
+});
+
+test('a new durable operation uses the same credential, lease and queue machinery as messaging',async t=>{
+  const tenant='t',context={tenant,actor:'user'},operation='report.render',clock=()=>100;
+  const models=effectModels({[operation]:{type:'object',properties:{format:{const:'pdf'}},required:['format'],additionalProperties:false}});
+  const catalog=prepareCatalog({name:'reports',version:'1',models}),engine=createEngine({catalog,tenant,store:createMemoryStore()});
+  const grants={admin:false,resources:{}};
+  const policy=prepareAuthority(catalog,{tenant,principals:[
+    {id:tenant,kind:'tenant',parents:[],active:true,grants},
+    {id:'user',kind:'user',parents:[tenant],active:true,grants:{admin:true,resources:{Credential:['read','create']}}},
+  ]});
+  const keyring=createKeyring({keys:{root:externalKey},activeKey:'root'});
+  const custody=createCredentialCustody({catalog,keyring,getAuthority:()=>policy,clock});
+  const calls=[],providers={reports:{operation,version:'1',validate(){},async send({request}){
+    calls.push(request);return {status:'accepted',providerId:'report'};
+  }}};
+  await engine.transact(tx=>custody.storeRevision(tx,context,{id:'credential',provider:'reports',secret:'private'}));
+  const submit=request=>engine.transact(tx=>acceptEffectInTransaction(tx,catalog,context,
+    {...intent('report'),provider:'reports',operation,request},{custody,providers,clock}));
+  await assert.rejects(submit({format:'unknown'}),{code:'INVALID_RECORD'});
+  await submit({format:'pdf'});
+  const worker=createEffectWorker({engine,custody,providers,clock}), subscriptions=effectSubscriptions(engine,worker);
+  assert.deepEqual([...new Set(subscriptions.map(s=>s.resource))],[operation]);
+  const scheduler=createRootScheduler({subscriptions,clock}); t.after(scheduler.stop);
+  await scheduler.dispatch({resource:operation});
+  assert.deepEqual(calls,[{format:'pdf'}]);
+  assert.deepEqual(await scheduler.summary(),empty);
+  await engine.check();
 });

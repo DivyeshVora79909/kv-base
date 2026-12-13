@@ -210,7 +210,7 @@ export function createEngine(configuration){
     return cursorPage(cursor,()=>activeStore.read(async(tx,current)=>{
       const prepared=await readOptions.getAuthority?.(tx),getAuthority=async()=>prepared;
       let initialDiscovery=0;const discoveryLimit=readOptions.maxDiscovery??10000;
-      const scope=await resolveRequestAuthority(tx,catalog,context,getAuthority,()=>{if(++initialDiscovery>discoveryLimit)fail('WORK_LIMIT','Authorized discovery budget exceeded');});
+      const scope=await resolveRequestAuthority(tx,catalog,context,getAuthority,amount=>{if((initialDiscovery+=amount)>discoveryLimit)fail('WORK_LIMIT','Authorized discovery budget exceeded');},discoveryLimit);
       const continuationFence=getContinuationFence===undefined?null:await getContinuationFence(tx,context);
       const authorityHash=fingerprint({scope,continuationFence}),held=cursor===undefined?undefined:typeof cursor==='string'&&cursors.get(cursor);
       if(cursor!==undefined&&!held)fail('INVALID_CURSOR','Unknown or consumed cursor');

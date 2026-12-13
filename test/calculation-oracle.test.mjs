@@ -1,3 +1,5 @@
+import { indexId } from '../src/index-declaration.mjs';
+import { causalIndex, repeatedIndex } from '../examples/causal.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {prepareCatalog} from '../src/catalog.mjs';
@@ -21,7 +23,7 @@ test('final moved dependency bounds replace old ordering; all final snapshot per
   const config=setup(),resolve=config.calculations.derive.resolve;
   config.calculations.derive.resolve=async args=>{
     const shape=await resolve(args);
-    shape.reads=[{slot:'range',kind:'range',view:'effective',partition:[args.record.data.sources[0]],aggregate:'total',lower:{value:0n},upper:{value:BigInt(args.record.data.at)}}];
+    shape.reads=[{slot:'range',kind:'range',index:causalIndex,partition:[args.record.data.sources[0]],aggregate:'total',lower:{value:[0n]},upper:{value:[BigInt(args.record.data.at)]}}];
     return shape;
   };
   const catalog=prepare(config);
@@ -83,10 +85,10 @@ test('multiple calculation slots and repeated memberships preserve count and non
     {...causalAnchor('adjust',['positive'],'3'),model:'adjustment'}];
   const result=await settlementOracle(prepare(),'t',records);
   assert.equal(result.producers.length,2);assert.equal(amount(result,'adjust'),'18');assert.equal(amount(result,'adjust','bonus'),'36');
-  const tree=result.inventory.trees.find(t=>t.view==='doubled');
+  const tree=result.inventory.trees.find(t=>t.view===indexId(repeatedIndex));
   assert.equal(tree.count,4);assert.deepEqual(tree.aggregates.prefix,{sum:4n,minPrefix:-8n});
   records[0].data.at='2';const reversed=await settlementOracle(prepare(),'t',records);
-  assert.deepEqual(reversed.inventory.trees.find(t=>t.view==='doubled').aggregates.prefix,{sum:4n,minPrefix:0n});
+  assert.deepEqual(reversed.inventory.trees.find(t=>t.view===indexId(repeatedIndex)).aggregates.prefix,{sum:4n,minPrefix:0n});
 });
 
 test('computed topology, extra patches, asynchronous evaluation and resource budgets reject',async()=>{
@@ -137,7 +139,7 @@ test('final generated reference and uniqueness constraints reject invalid settle
 });
 
 test('final exact summary constraints include generated amounts',async()=>{
-  const config=setup();config.definition.contracts.amounts.validators=[{scope:'root',use:'nonnegative'}];
+  const config=setup();for(const index of config.definition.models.fact.indexes)index.validators=[{scope:'root',use:'nonnegative'}];
   const catalog=prepareCatalog(config.definition,{calculations:config.calculations,validators:{nonnegative:{version:'1',validate:summary=>summary.total>=0n}}});
   const records=causalDiamond();records[1].data.factor='-2';
   await assert.rejects(settlementOracle(catalog,'t',records),{code:'VALIDATION_FAILED'});

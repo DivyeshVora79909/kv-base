@@ -150,8 +150,7 @@ export function prepareCatalog(definition, { monoids = standardMonoids, validato
     const references = spec.references ?? [], uniqueness = spec.uniqueness ?? [], memberships = spec.memberships ?? [];
     slots(references, 'reference'); slots(uniqueness, 'uniqueness'); slots(memberships, 'membership');
     for (const reference of references) {
-      keysOnly(reference, ['slot','field','targets','many','onDelete','permission','reverseSlot'], 'Reference');
-      if (reference.permission !== undefined && !['read','use'].includes(reference.permission)) fail('Invalid reference permission');
+      keysOnly(reference, ['slot','field','targets','many','onDelete','reverseSlot'], 'Reference');
       selector(spec, { field: reference.field });
       if (!Array.isArray(reference.targets) || !reference.targets.length || reference.targets.some(target => !own(declaration.models, target))) fail('Unknown reference target');
       if (typeof reference.many !== 'boolean' || reference.onDelete !== 'reject') fail('Unsupported reference behavior');
@@ -211,12 +210,21 @@ export function prepareCatalog(definition, { monoids = standardMonoids, validato
       fail('Reverse slot requires a dedicated, complete scalar reference partition');
     for (const target of ref.targets) (reverseViews[target] ??= []).push(binding.view);
   }
-  const representationVersion = 2;
+  // A tenant-wide summary on an accessible resource inherits that resource's
+  // read permission. Never infer disclosure from private or indirect inputs.
+  for (const index of Object.values(indexes)) {
+    if (index.publication || index.partitionFields.length || !models[index.signature[0]].access) continue;
+    const contributors=Object.values(models).filter(m=>m.memberships.some(b=>b.view===index.view));
+    if (contributors.length && contributors.every(m=>m.access && !m.paths.length)) {
+      index.publication={tenantResource:true,aggregates:Object.keys(index.aggregates)};
+    }
+  }
+  const representationVersion = 3;
   const hasReferencePaths = Object.values(models).some(model => model.paths.length);
   const identity = fingerprint({ representationVersion, declaration, monoids: usedMonoids, validators: usedValidators, ...(Object.keys(usedCalculations).length ? { calculations: usedCalculations } : {}) });
   for (const [id, view] of Object.entries(views)) view.identity = fingerprint({ catalog: identity, view: id });
   for (const index of Object.values(indexes)) index.contract = views[index.view].contract;
-  return freezeDeep({ identity, representationVersion, definition: declaration, contracts, views, models, indexes, hasReferencePaths, reverseViews, incomingModels:[...incomingModels] });
+  return freezeDeep({ identity, representationVersion, definition: cloneData(definition), compiled: declaration, contracts, views, models, indexes, hasReferencePaths, reverseViews, incomingModels:[...incomingModels] });
 }
 
 export function validateRecord(prepared, record) {

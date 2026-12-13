@@ -6,6 +6,11 @@ This repository contains the Node redesign extracted from Next-Base. Rust is a
 historical contract reference; no native build, Python runtime, SurrealDB dependency
 or custom application CLI is required.
 
+The [design brief](CONTEXT.md) follows a single invoice change from input to
+authorization, derived indexes, dependent calculations and background work.
+The [latest checks](docs/checkpoints.md) include a comparison with the previous
+implementation and reproducible bulk update measurements.
+
 The [invoice example](examples/dimensions.mjs) shows how to submit one record,
 index it several ways, reuse an exact reverse relation and publish a selected
 total. The [scheduler](docs/api.md#scheduling-from-durable-roots) uses tenant
@@ -14,7 +19,8 @@ memory and are rebuilt from durable roots. [Signed webhook events](docs/api.md#a
 use the same queue machinery.
 
 Start with a fresh namespace. Models are private unless they opt in with
-`access: true`. Owner reads use a structural index. A group can grant actions
+`access: true`. Authorized reads can select a compatible index by observed
+partition sizes. A group can grant actions
 without granting the right to edit its own records. The
 [authorized example](examples/authorized.mjs) shows the distinction.
 
@@ -30,8 +36,8 @@ From the repository-root Node REPL:
 
 ```js
 const engine = await import('./src/index.mjs');
-const example = await import('./examples/structural.mjs');
-const catalog = engine.prepareCatalog(example.structuralActivityDefinition);
+const example = await import('./examples/activity.mjs');
+const catalog = engine.prepareCatalog(example.activityDefinition);
 const store = engine.createMemoryStore();
 await engine.mutate(store, catalog, 'tenant',
   example.activityRecords().map(record => ({ type: 'put', record })));
@@ -41,7 +47,7 @@ await store.read(tx => engine.treeAggregate(tx, catalog, scope));
 ```
 
 The serialized volatile adapter supports atomic source/index/reference/uniqueness
-updates and reactive settlement. Fixture-authorized owner-stream reads, reverse
+updates and reactive settlement. Authorized owner-stream reads, reverse
 reference discovery and mutations now compose the same transaction boundary.
 Structural declarations, composite ordering, authored reference paths, selected
 anchor publication, owner queries and mutations are implemented. The importable
@@ -59,7 +65,7 @@ shares one ordinary catalog for ledger calculations, typed object attachments an
 private provider delivery. Signed complete offline backup/restore, restore fencing,
 explicit bootstrap, draining shutdown and a checked self-hosted Linux source release
 are implemented. Verification covers a packed, locked
-installation and a local FoundationDB cluster. The [handoff](CONTEXT.md) and
+installation and a local FoundationDB cluster. The [API guide](docs/api.md) and
 [checkpoint evidence](docs/checkpoints.md) record the tested scope and results.
 Primary-target tests require an owned FoundationDB cluster and its native client library.
 
@@ -81,8 +87,8 @@ MIT licensed; see [LICENSE](LICENSE).
 this local verification. Live provider delivery, replicated failure, power loss,
 online migration and larger operational capacity retain separate evidence.
 
-Read [current handoff](CONTEXT.md), the [API guide](docs/api.md),
+Read the [design brief](CONTEXT.md), the [API guide](docs/api.md),
 [architecture](docs/architecture.md), [mathematics](docs/index-mathematics.md),
 [relations](docs/relations.md), [capability preservation](docs/capabilities.md) and
 [checkpoint gates](docs/checkpoints.md). The API guide owns function and calculation
-contracts; the handoff owns current acceptance and next work.
+contracts. The checkpoints record current acceptance and remaining work.

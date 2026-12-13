@@ -1,3 +1,4 @@
+import { causalIndex } from '../examples/causal.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { prepareCatalog } from '../src/catalog.mjs';
@@ -15,7 +16,7 @@ async function fixture(withRanges = false) {
     const resolve = calculations.derive.resolve;
     calculations.derive.resolve = async args => {
       const shape = await resolve(args);
-      shape.reads.push({slot:'window',kind:'range',view:'effective',partition:['base'],aggregate:'total',...(args.record.id === 'A' ? {} : {lower:{value:-1n}}),...(args.record.id === 'D' ? {} : {upper:{value:5n}})});
+      shape.reads.push({slot:'window',kind:'range',index:causalIndex,partition:['base'],aggregate:'total',...(args.record.id === 'A' ? {} : {lower:{value:[-1n]}}),...(args.record.id === 'D' ? {} : {upper:{value:[5n]}})});
       return shape;
     };
   }

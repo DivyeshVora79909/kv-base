@@ -24,7 +24,7 @@ function fields(value, allowed, required = allowed) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k => !allowed.includes(k)) || required.some(k => !own(value, k))) bad('Invalid calculation object keys');
 }
 const array = value => { if (!Array.isArray(value)) bad('Expected array'); return value; };
-const declaration = (catalog, view) => catalog.definition.contracts[catalog.definition.views[view].contract];
+const declaration = (catalog, view) => catalog.compiled.contracts[catalog.compiled.views[view].contract];
 function selector(catalog, s, record) {
   fields(s, ['field', 'header'], []);
   if (Object.keys(s).length !== 1) bad('Expected one field selector');
@@ -51,7 +51,7 @@ function readShape(catalog, input, records) {
   }
   fields(input, ['slot','kind','view','partition','aggregate','lower','upper'], ['slot','kind','view','partition','aggregate']);
   decodeDomain('id', input.slot);
-  const view = own(catalog.definition.views, input.view) && declaration(catalog,input.view);
+  const view = own(catalog.compiled.views, input.view) && declaration(catalog,input.view);
   if (input.kind !== 'range' || !view || !own(view.aggregates, input.aggregate)) bad('Invalid range read');
   if (array(input.partition).length !== view.partition.length) bad('Wrong partition arity');
   const result = { slot: input.slot, kind: 'range', view: input.view, partition: input.partition.map((v,i) => decodeDomain(view.partition[i], v)), aggregate: input.aggregate };
@@ -67,13 +67,13 @@ function readShape(catalog, input, records) {
 // Flat declarations only: templates establish positions, never settled values.
 function project(catalog, record, records) {
   const result = [];
-  for (const binding of catalog.definition.models[record.model].memberships ?? []) {
+  for (const binding of catalog.compiled.models[record.model].memberships ?? []) {
     const contract = declaration(catalog,binding.view);
     let missing = false;
     const select = (s, domain) => {
       let source=record;
       for (const hop of s.path??[]) {
-        const reference=catalog.definition.models[source.model].references.find(rule=>rule.slot===hop.reference);
+        const reference=catalog.compiled.models[source.model].references.find(rule=>rule.slot===hop.reference);
         if (!own(source.data,reference.field)) {missing=true;return undefined;}
         const target=records.get(source.data[reference.field]);
         if (!target) {missing=true;return undefined;}
@@ -173,7 +173,7 @@ export async function settlementOracle(catalog, tenant, authored, { reservations
       potential.push(...project(catalog,template,records).map(row => ({...row,producer:id})));
       // Independently enumerate authored dependencies of every declared template
       // path. This inventory does not use the writer's path/dependency helpers.
-      for(const binding of catalog.definition.models[template.model].memberships??[]) {
+      for(const binding of catalog.compiled.models[template.model].memberships??[]) {
         const selectors=[...binding.partition,...(Array.isArray(binding.order)?binding.order:[binding.order]),...Object.values(binding.inputs)];
         for(const selection of selectors.filter(s=>s.path)) {
           let source=template;
@@ -182,7 +182,7 @@ export async function settlementOracle(catalog, tenant, authored, { reservations
             resolveReads.set(slot,{slot,kind:'field',sourceId,selector});
           };
           for(const hop of selection.path) {
-            const ref=catalog.definition.models[source.model].references.find(rule=>rule.slot===hop.reference);
+            const ref=catalog.compiled.models[source.model].references.find(rule=>rule.slot===hop.reference);
             if(source!==template)register(source.id,{field:ref.field});
             if(!own(source.data,ref.field)){source=undefined;break;}
             const targetId=source.data[ref.field];register(targetId,{header:'id'});

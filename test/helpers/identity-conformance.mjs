@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createDecipheriv, hkdfSync, scryptSync } from 'node:crypto';
-import { prepareCatalog, canonical, readAuthorizedInTransaction, resolveAuthority } from '../../src/index.mjs';
+import { prepareCatalog, canonical, readAuthorizedInTransaction } from '../../src/index.mjs';
 import { createEngine } from '../../src/lifecycle.mjs';
 import { createKeyring } from '../../src/keyring.mjs';
 import { createIdentity } from '../../src/identity.mjs';
@@ -20,7 +20,7 @@ export function catalogDefinition() {
 }
 export function graph() {
   const node = (id, kind, parents, resources = {}, admin = false) => ({ id, kind, parents, active: true, grants: { admin, resources } });
-  return { tenant: 't', principals: [node('t', 'tenant', []), node('admin', 'user', ['t'], { Ledger: ['use'] }, true), node('visible', 'group', ['reader']), node('editors', 'group', ['admin'], { Entry: ['read', 'create', 'update', 'delete'], Ledger: ['read', 'use'] }), node('hidden', 'group', ['admin']), node('reader', 'user', ['editors'])] };
+  return { tenant: 't', principals: [node('t', 'tenant', []), node('admin', 'user', ['t'], { Ledger: ['read'], Entry: ['update'] }, true), node('visible', 'group', ['reader']), node('editors', 'group', ['admin'], { Entry: ['read', 'create', 'update', 'delete'], Ledger: ['read'] }), node('hidden', 'group', ['admin']), node('reader', 'user', ['editors'])] };
 }
 export const record = (id, model, owner, data) => ({ id, tenant: 't', model, owner, createdAt: '0', data });
 export const sources = () => [record('ledger', 'Ledger', 'visible', { name: 'Anchor' }), record('a', 'Entry', 'visible', { anchor: 'ledger', at: '1', amount: '100' }), record('b', 'Entry', 'hidden', { anchor: 'ledger', at: '1', amount: '-80' })];
@@ -55,18 +55,56 @@ export async function prepareIdentityFixture(t, options, backend) {
 
 export function registerIdentityConformance(name, fixture) {
   const witness = (label, callback) => test(name + ' identity: ' + label, callback);
+  witness('a newly enrolled user can sign in immediately, and an invalid graph never leaves a credential',async t=>{
+    const f=await fixture(t);
+    const principal={id:'new-user',kind:'user',active:true,parents:['missing'],grants:{admin:false,resources:{}}};
+    await assert.rejects(f.identity.enroll({principal,password}),{code:'INVALID_AUTHORITY'});
+    principal.parents=['editors'];
+    assert.deepEqual(await f.identity.enroll({principal,password}),{actor:principal.id});
+    await assert.rejects(f.identity.enroll({principal,password}),{code:'IDENTITY_EXISTS'});
+    const issued=await f.identity.login({actor:principal.id,password,operationId:'enrolled-login'});
+    await f.identity.read(issued.token,async(tx,context)=>assert.equal(context.actor,principal.id));
+    await f.identity.checkAuthority();
+  });
+  witness('a shared descendant remains accessible until its last path is removed, including across reopen',async t=>{
+    const f=await fixture(t);
+    const group=(id,parents)=>({id,parents,kind:'group',active:true,grants:{admin:false,resources:{}}});
+    const edit=(...put)=>f.identity.changePrincipals({put});
+    const visible=async()=>new Set((await f.engine.read(tx=>f.identity.resolveInTransaction(tx,'reader'))).descendants);
+    await edit(group('leaf',['left','right']),group('left',['reader']),group('right',['reader']));
+    assert.ok((await visible()).has('leaf'));
+    await f.identity.checkAuthority();
+    await edit(group('left',['t']));
+    await f.store.close(); await f.open();
+    assert.ok((await visible()).has('leaf'));
+    await f.identity.checkAuthority();
+    await edit(group('right',['left']));
+    assert.equal((await visible()).has('leaf'),false);
+    const invalid={code:'INVALID_AUTHORITY'};
+    for (const put of [[group('left',['leaf'])],[group('right',[])],[group('right',['unknown'])],
+      [{...graph().principals.find(node=>node.id==='admin'),active:false}]]) {
+      await assert.rejects(f.identity.changePrincipals({put}),invalid);
+    }
+    await assert.rejects(f.identity.changePrincipals({remove:['right']}),invalid);
+    await f.identity.changePrincipals({put:[group('leaf',['reader'])],remove:['right','left']});
+    assert.ok((await visible()).has('leaf'));
+    await f.identity.checkAuthority();
+    await f.engine.read(async tx=>{
+      const rows=await tx.scan({prefix:'identity/v1/'});
+      assert.ok(rows.every(({key})=>!key.endsWith('/policy')));
+      assert.ok(rows.some(({key})=>key.includes('/graph/dominates/')));
+    });
+  });
   witness('private host providers use the same current graph and enrolled credential revision without a bearer', async t => {
     const f = await fixture(t);
-    const prepared = await f.engine.read(tx => f.identity.getAuthorityInTransaction(tx));
-    assert.equal(resolveAuthority(prepared, { tenant: 't', actor: 'admin' }).grants.admin, true);
+    assert.equal((await f.engine.read(tx=>f.identity.resolveInTransaction(tx,'admin'))).grants.admin,true);
     assert.deepEqual(await f.engine.read(tx => f.identity.inspectActorInTransaction(tx, 'reader')), { tenant: 't', actor: 'reader', credentialRevision: '1' });
     await assert.rejects(f.engine.read(tx => f.identity.inspectActorInTransaction(tx, 'unknown')), { code: 'UNAUTHENTICATED' });
     await assert.rejects(f.engine.read(tx => f.identity.inspectActorInTransaction(tx, 'visible')), { code: 'UNAUTHENTICATED' });
-    const revoked = graph(); revoked.principals.find(node => node.id === 'reader').active = false; await f.identity.replacePolicy(revoked);
+    const revoked = graph(); revoked.principals.find(node => node.id === 'reader').active = false; await f.identity.changePrincipals({put:revoked.principals});
     await assert.rejects(f.engine.read(tx => f.identity.inspectActorInTransaction(tx, 'reader')), { code: 'UNAUTHENTICATED' });
-    const current = await f.engine.read(tx => f.identity.getAuthorityInTransaction(tx));
-    assert.throws(() => resolveAuthority(current, { tenant: 't', actor: 'reader' }), { code: 'FORBIDDEN' });
-    await f.identity.replacePolicy(graph()); const session = await login(f);
+    await assert.rejects(f.engine.read(tx=>f.identity.resolveInTransaction(tx,'reader')), { code: 'FORBIDDEN' });
+    await f.identity.changePrincipals({put:graph().principals}); const session = await login(f);
     await f.identity.changePassword(session.token, { oldPassword: password, newPassword: replacement, operationId: 'private-provider-password' });
     assert.deepEqual(await f.engine.read(tx => f.identity.inspectActorInTransaction(tx, 'reader')), { tenant: 't', actor: 'reader', credentialRevision: '2' });
   });
@@ -183,14 +221,16 @@ export function registerIdentityConformance(name, fixture) {
   });
 
   witness('current graph revocation changes authorization without rewriting sources and final auth failure rolls back application policy and receipt together', async t => {
-    const f = await fixture(t), issued = await login(f), before = await rawSources(f), policyKey = `identity/v1/${canonical('t')}/policy`;
+    const f = await fixture(t), issued = await login(f), before = await rawSources(f);
     const next = graph(); next.principals.find(node => node.id === 'editors').grants.resources.Entry = [];
-    await f.identity.replacePolicy(next); await assert.rejects(rows(f, issued.token), { code: 'FORBIDDEN' }); assert.deepEqual(await rawSources(f), before);
-    await f.identity.replacePolicy(graph());
+    await f.identity.changePrincipals({put:next.principals}); await assert.rejects(rows(f, issued.token), { code: 'FORBIDDEN' }); assert.deepEqual(await rawSources(f), before);
+    await f.identity.changePrincipals({put:graph().principals});
     const changed = sources()[1]; changed.data.amount = '200';
     await assert.rejects(f.identity.transact(issued.token, { operationId: 'final-revoke', request: { amount: '200' } }, async (tx, context, getAuthority) => {
       const result = await mutateAuthorizedInTransaction(tx, f.catalog, context, [{ type: 'put', record: changed }], { getAuthority });
-      const graph = await tx.get(policyKey); graph.principals.find(node => node.id === 'reader').active = false; await tx.set(policyKey, graph); return result;
+      const reader=graph().principals.find(node=>node.id==='reader');
+      await f.identity.changePrincipalsInTransaction(tx,{put:[{...reader,active:false}]});
+      return result;
     }), { code: 'UNAUTHENTICATED' });
     assert.deepEqual(await rawSources(f), before); assert.deepEqual((await rows(f, issued.token)).records.map(row => row.id), ['a']);
   });
