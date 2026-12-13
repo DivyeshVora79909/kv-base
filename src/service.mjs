@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { readAuthorizedInTransaction, readPointAuthorized, readIncomingAuthorized, readAnchorSummaryAuthorizedInTransaction } from './authorized-read.mjs';
 import { mutateAuthorizedInTransaction } from './authorized-mutate.mjs';
+import { readBatches } from './kv-data.mjs';
 import { sourceKey } from './keys.mjs';
 import { assertJson, fail } from './values.mjs';
 
@@ -16,24 +17,29 @@ const statuses = { BAD_REQUEST: 400, INVALID_READ: 400, INVALID_MUTATION: 400, I
   INVALID_IDENTITY: 400, INVALID_PROOF: 400, INVALID_VALUE: 400, REQUEST_TIMEOUT: 408, RECEIPT_MISMATCH: 409, UNAUTHENTICATED: 401,
   FORBIDDEN: 403, WORK_LIMIT: 429, AUTH_WORK_LIMIT: 429, STORAGE_CONFLICT: 409,
   COMMIT_UNKNOWN: 503, SERVICE_CLOSED: 503, RESTORE_FENCED: 401, AUTH_CHANGED: 409, REQUEST_LIMIT: 413 };
-Object.assign(statuses, { STORAGE_LIMIT: 429, INVALID_OBJECT: 400, INVALID_OBJECT_GRANT: 403,
+Object.assign(statuses, { INVALID_TRANSITION: 409, RATE_LIMIT: 429, STORAGE_LIMIT: 429, INVALID_OBJECT: 400, INVALID_OBJECT_GRANT: 403,
   DELETE_RESTRICTED: 409, OBJECT_EXISTS: 409, OBJECT_BUSY: 409, OBJECT_SIZE: 413, OBJECT_DIGEST: 400,
   OBJECT_TIMEOUT: 408, OBJECT_NOT_READY: 409, INVALID_CURSOR: 400, STALE_CURSOR: 409 });
 
 /** Fixed host routes. Caller input never supplies context, policy providers,
  * transport callbacks, secret keys or diagnostic APIs. TLS belongs to the host. */
-export function createService({ engine, identity, logins, publicModels, writableModels, operations = {}, objects, inbox,
+export function createService(options) {
+  return httpListener(serviceHandler(options), options.requestTimeoutMs);
+}
+
+export function serviceHandler({ engine, identity, logins, operations = {}, objects, inbox,
   maxBodyBytes = 262144, maxResponseBytes = 4194304, maxActive = 32, maxPageSize = 100,
-  requestTimeoutMs = 30000, maxUploadBytes = 16777216, maxDownloadBytes = maxUploadBytes, clock = Date.now, onError = () => {}, getHealth = () => ({ status: 'ok' }), admitRequest = callback => callback() }) {
-  if (!engine?.catalog || !identity || identity.tenant !== engine.tenant || !logins || !Array.isArray(publicModels) || writableModels !== undefined && !Array.isArray(writableModels)
+  requestTimeoutMs = 30000, maxUploadBytes = 16777216, maxDownloadBytes = maxUploadBytes, clock = Date.now, onError = () => {}, getHealth = () => ({ status: 'ok' }), admitRequest = callback => callback(), ...unknown }) {
+  if (Object.keys(unknown).length || !engine?.catalog || !identity || identity.tenant !== engine.tenant || !logins
     || typeof clock !== 'function' || typeof getHealth !== 'function' || typeof admitRequest !== 'function' || ![maxBodyBytes, maxResponseBytes, maxActive, maxPageSize, requestTimeoutMs, maxUploadBytes, maxDownloadBytes].every(finite)) fail('INVALID_SERVICE', 'Invalid service configuration');
   if (objects && (objects.tenant !== engine.tenant || !engine.catalog.models[objects.model]?.access)) fail('INVALID_SERVICE', 'Objects must use the fixed service tenant and catalog');
   if (requestTimeoutMs > 2147483647) fail('INVALID_SERVICE', 'Request timeout exceeds native timer range');
-  const models = new Set(publicModels), writes = new Set(writableModels ?? publicModels.filter(model => model !== objects?.model)), accounts = new Map(Object.entries(logins));
-  for (const model of writes) if (!models.has(model) || model === objects?.model) fail('INVALID_SERVICE', 'Writable models must be public ordinary authored models');
+  const accounts = new Map(Object.entries(logins));
+  const exposure = name => typeof name === 'string' && engine.catalog.models[name]?.http;
+  const canWrite = name => exposure(name) === 'write';
+  if (objects && canWrite(objects.model)) fail('INVALID_SERVICE', 'Only the object protocol may write file metadata');
   if (maxResponseBytes < 128) fail('INVALID_SERVICE', 'Response bound must fit a status');
-  for (const model of models) if (!engine.catalog.models[model]?.access || engine.catalog.models[model]?.managed) fail('INVALID_SERVICE', 'Only public authored models may be exposed');
-  if (inbox && (inbox.tenant!==engine.tenant || inbox.targetModels.some(model=>writes.has(model))))
+  if (inbox && (inbox.tenant!==engine.tenant || inbox.targetModels.some(canWrite)))
     fail('INVALID_SERVICE','Webhook targets require protected server writes');
   const extras = new Map(Object.entries(operations));
   for (const [path, operation] of extras) {
@@ -42,7 +48,7 @@ export function createService({ engine, identity, logins, publicModels, writable
     else if (!operation || typeof operation.handle !== 'function' || typeof operation.authenticated !== 'boolean') fail('INVALID_SERVICE', 'Invalid fixed operation');
   }
   const unknownActor = `unmapped-${randomBytes(32).toString('base64url')}`;
-  let active = 0, closing = false;
+  let active = 0;
   function token(request) {
     const match = /^Bearer ([A-Za-z0-9._-]+)$/.exec(request.headers.authorization ?? '');
     if (!match) fail('UNAUTHENTICATED', 'Authentication required'); return match[1];
@@ -75,8 +81,8 @@ export function createService({ engine, identity, logins, publicModels, writable
     response.writeHead(status, { 'content-type': 'application/json', 'content-length': body.length,
       'cache-control': 'no-store', 'x-content-type-options': 'nosniff', ...(status >= 400 ? { connection: 'close' } : {}) }); response.end(body);
   }
-  function allowed(model) { if (!models.has(model)) denied(); }
-  function writable(model) { if (!writes.has(model)) denied(); }
+  function allowed(model) { if (!exposure(model)) denied(); }
+  function writable(model) { if (!canWrite(model)) denied(); }
   async function mutations(bearer, input) {
     fields(input, ['operationId', 'changes']);
     if (!Array.isArray(input.changes) || input.changes.length > maxPageSize) fail('BAD_REQUEST', 'Invalid change batch');
@@ -89,9 +95,10 @@ export function createService({ engine, identity, logins, publicModels, writable
       fields(change, ['type', 'id']); if (change.type !== 'delete') fail('BAD_REQUEST', 'Invalid change'); return change;
     });
     return identity.transact(bearer, { operationId: input.operationId, request: { route: 'mutate', changes } }, async (tx, context, getAuthority) => {
-      const commands = [];
-      for (const change of changes) {
-        const old = await tx.get(sourceKey(context.tenant, change.type === 'put' ? change.record.id : change.id));
+      const keys = changes.map(change => sourceKey(context.tenant, change.type === 'put' ? change.record.id : change.id));
+      const previous = await readBatches(tx, keys), commands = [];
+      for (const [position, change] of changes.entries()) {
+        const old = previous[position];
         if (old) writable(old.model);
         if (change.type === 'put') {
           const time = clock(); if (!Number.isSafeInteger(time) || time < 0) fail('INVALID_SERVICE', 'Invalid trusted clock');
@@ -122,10 +129,10 @@ export function createService({ engine, identity, logins, publicModels, writable
       return readAuthorizedInTransaction(tx, engine.catalog, context, input.query, options);
     });
   }
-  const server = createServer({ maxHeaderSize: 16384, requestTimeout: requestTimeoutMs, headersTimeout: requestTimeoutMs }, async (request, response) => {
+  return async (request, response) => {
     let admitted = false;
     try {
-      if (closing || active >= maxActive) fail('WORK_LIMIT', 'Service admission exhausted');
+      if (active >= maxActive) fail('WORK_LIMIT', 'Service admission exhausted');
       active++; admitted = true;
       await admitRequest(async () => {
       const url = new URL(request.url, 'http://localhost');
@@ -157,7 +164,7 @@ export function createService({ engine, identity, logins, publicModels, writable
       if (request.method !== 'POST') { send(response, 404, { error: 'NOT_FOUND' }); return; }
       const webhook = inbox && /^\/v1\/webhooks\/([a-z][a-z0-9-]{0,63})$/.exec(url.pathname);
       if (webhook) {
-        const result = await inbox.receive(webhook[1], request.headers['x-webhook-signature'], await jsonBytes(request));
+        const result = await inbox.receive(webhook[1], request.headers['x-webhook-signature'], await jsonBytes(request), request.headers);
         send(response, 200, result);
         return;
       }
@@ -189,6 +196,14 @@ export function createService({ engine, identity, logins, publicModels, writable
       try { onError({ code }); } catch {}
       if (!response.headersSent) send(response, status, { error: code }); else response.destroy();
     } finally { if (admitted) active--; }
+  };
+}
+
+export function httpListener(handler, requestTimeoutMs=30000) {
+  let closing=false;
+  const server = createServer({ maxHeaderSize: 16384, requestTimeout: requestTimeoutMs, headersTimeout: requestTimeoutMs }, (request,response)=>{
+    if (closing) { request.resume(); response.writeHead(503,{connection:'close'}); response.end(); return; }
+    return handler(request,response);
   });
   server.setTimeout(Math.min(2147483647, requestTimeoutMs * 2), socket => socket.destroy());
   server.keepAliveTimeout = 5000;

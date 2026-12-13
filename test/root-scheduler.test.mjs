@@ -446,3 +446,30 @@ test('a new durable operation uses the same credential, lease and queue machiner
   assert.deepEqual(await scheduler.summary(),empty);
   await engine.check();
 });
+
+test('the primary order uses declared root ranks, refreshes changed counts and never advances future work',async t=>{
+  const {reportCatalog} = await import('../examples/reports.mjs');
+  const index = ['Report',['format','state'],['dueAt']];
+  const entries = [], seen = [];
+  function add(tenant,priority,at) {
+    const engine = createEngine({tenant,store:createMemoryStore(),catalog:reportCatalog});
+    entries.push({engine,index,priority,partition:['summary','queued'],resource:'report',
+      run:async()=>{seen.push(tenant);return {outcomes:[]};}});
+    return id => engine.mutate([{type:'put',record:{
+      id,owner:id,tenant,model:'Report',createdAt:'1',data:{format:'summary',state:'queued',dueAt:String(at),values:[]},
+    }}]);
+  }
+  const a=add('a',1,5), b=add('b',1,5), later=add('later',-3,6);
+  await a('1'); await b('1'); await b('2'); await later('1');
+  const scheduler = createRootScheduler({
+    subscriptions:entries,clock:()=>5,concurrency:1,jobsPerWorker:1,
+    dispatchOrder:{fields:['class','largestFirst'],project:({priority,count})=>[priority,-count]},
+  });
+  t.after(scheduler.stop);
+  await scheduler.dispatch({maxJobs:1});
+  await a('2'); await a('3');
+  await scheduler.dispatch({maxJobs:1,resource:'report'});
+  assert.deepEqual(seen,['b','a']);
+  assert.equal((await scheduler.summary()).count,6n);
+  assert.throws(()=>createRootScheduler({dispatchOrder:{fields:['wake'],project:()=>[1]}}),{code:'INVALID_SCHEDULE'});
+});

@@ -63,7 +63,7 @@ tuple group; adding both `sourceId` and `slot` cuts at one complete occurrence.
 Range calculations, reverse subscription intervals, potential inventories, rank/
 select, raw pages and owner merges preserve this order. Identical projections and
 payload-only edits perform no occurrence writes. Prepared catalogs expose
-`representationVersion: 3`, included in identity. Start with a fresh namespace.
+`representationVersion: 4`, included in identity. Start with a fresh namespace.
 Declare indexes on their models. Top-level `contracts` and `views` are rejected.
 `catalog.definition` is a detached structural declaration you can prepare again.
 The compiler and independent inspectors use generated contracts internally.
@@ -97,7 +97,9 @@ Append further orderings to either array. Every binding needs a unique slot in
 its contributing model. Group expansion precedes validation and fingerprinting.
 The equivalent flat declarations have the same identity. Ordered role lists
 remain significant. Each ordering has an independent sparse AVL root and one
-node per actual occurrence. There is no durable directory shared by tenants.
+node per actual occurrence. The [shared host](#one-host-for-many-tenants)
+uses a separate directory of tenant records. Its keys change at enrollment.
+Ordinary work updates only the affected tenant's durable indexes.
 
 Pass all source commands to a single `mutate` or `mutateAuthorized` call.
 The engine batches previous source reads and sorts changes by complete key
@@ -105,6 +107,76 @@ within each partition. It splits the batch at existing nodes, builds empty
 branches bottom-up and joins the results. Moved occurrences use their original
 and final positions. One edit stages each affected node at most once. A later
 reactive settlement stage can revisit the same node.
+
+## Model rules and local work
+
+The [report app](../examples/reports.mjs) is a complete example. These rules
+apply to every mutation through the engine, including those made by workers.
+
+- `access:true` enables authorization. Set `http:'read'` to allow generic
+  queries or `http:'write'` to also allow generic mutation. Routes still
+  check grants, ownership and protected fields. Omit `http` for a server-only
+  model. Managed models cannot opt into generic HTTP.
+- `transitions:{field:'state', initial:['queued'], allow:{queued:['ready']}}`
+  checks a required string enum at creation and when its value changes.
+  Missing outgoing edges make a state terminal. The rule does not grant
+  access, prohibit same-state edits or restrict deletion. For a worker-only
+  result give clients create and read grants and withhold update and delete.
+- `when:{field:'state', in:['queued']}` on an authored membership keeps
+  only matching rows in the tree. Leaving the set removes that occurrence.
+  A partial index cannot prove a complete reverse relation or serve as the
+  automatic index for an unrestricted query.
+
+### Rolling limits
+
+`defineWindow` generates one ordinary structural index and its binding.
+Use `...rule.declaration` in a model with no other indexes. To combine rules,
+concatenate their `declaration.indexes` and `declaration.memberships` arrays.
+The declaring model can hold the index while another contributes the charges.
+The [effect declarations](../src/effects.mjs) do this for a credential revision
+and again for each owner using that revision.
+
+```js
+const rule = defineWindow({
+  model: 'Payment', slot: 'spent', partition: [{header:'owner'}],
+  aggregate: 'amount', weight: {field:'cents'},
+  duration: {constant:'60000'}, max: {constant:'10000'},
+});
+```
+
+Partition selectors are direct fields or headers. Their default domain is
+`id`. Supply `domain:'integer'` on an integer role. Time defaults to the
+trusted `createdAt` header. A server-managed charge may use `time:{field:'at'}`.
+Omitting `weight` counts each record once. `rule.index` is the structural
+address. The expanded membership uses `window:{aggregate,duration,max,optional}`
+on one dedicated sum ordered by a single integer. Keep the weight positive,
+the duration positive and the maximum nonnegative. The latter two can come
+from trusted fields. With `optional:true` an absent maximum leaves that
+charge uncapped and counted toward later limits.
+
+Each partition's final batch must fit every new limit over
+`(time - duration, time]`. Equal timestamps count together. The lower edge
+is open. Insertions may arrive unsorted in a batch. They cannot precede an
+already committed charge. Changing its position, contribution or policy,
+or deleting it, fails. A refund belongs in a separate accounting record.
+Use the ordered prefix validator for a running balance that can decrease.
+The server must own policy and time inputs when enforcing a quota.
+
+### Queues and local workers
+
+`defineQueue({model,group,states,state?,due?,priority?,slot?})` generates
+a conditional membership partitioned by group and state. The defaults are
+`state`, `dueAt` and slot `queue`. Due time and optional priority use exact
+integer strings. Earlier times and lower priorities sort first.
+
+Call `queue.worker({engine,groups,clock,checkFence,process})` with trusted
+group IDs. The optional fence runs before work and at commit. The worker
+rereads each candidate and verifies its group, state and order. The local
+`process(record,tx)` returns `{data, changes?, outcome?}`. All changes and
+the new job state commit together. Finish the job or move it into the future.
+Return `worker.subscriptions()` to a host or call `worker.drain({maxJobs})`.
+Keep this callback free of external I/O. Email and payment dispatch need the
+[leased effect protocol](#durable-effects-and-provider-custody-d3).
 
 ## Reference-path participation (R3)
 
@@ -879,8 +951,8 @@ or timing-noninterference claim.
 
 Privileged operators call `identity.initialize({policy, credentials: [{actor,
 password}]})` once. The enrollment graph is validated, then stored as individual
-principals with direct parents, child links, descendant support counts and
-administrator markers. Credentials and sessions stay private across generation
+private Principal records. Their typed parent references create the reverse
+links. Descendant support counts and administrator markers are derived. Credentials and sessions stay private across generation
 rotation.
 
 - `identity.enroll({principal, password})` enrolls an active user.
@@ -889,7 +961,7 @@ rotation.
   `identity.changePrincipalsInTransaction(tx, edits)` composes with other changes.
   A second path to a descendant preserves access after the first is removed.
 - Disable enrolled users with `active:false`. Removing another principal checks
-  for owned records with a source scan. Cycles, orphans and removal of the last
+  one owner prefix with a one-key limit. Cycles, orphans and removal of the last
   active enrolled administrator reject.
 - `identity.resolveInTransaction(tx, actor)` lists the actor's scope.
   `identity.checkAuthority()` rebuilds the expected graph inventory and checks
@@ -1063,6 +1135,55 @@ JavaScript secret strings are not memory-erasure evidence.
 helpers. The latter requires an active enrolled User and authenticates stored
 credential integrity, returning `{tenant,actor,credentialRevision}` without a secret.
 
+## One host for many tenants
+
+`createTenantHost` accepts an open durable store and a prepared business
+catalog. Provide the trusted keyring, restore fence and login map for each
+tenant in `configure`. Keys stay out of the directory.
+
+```js
+import { createTenantHost } from './src/index.mjs';
+import { reportCatalog, reportQueues, enrollment } from './examples/reports.mjs';
+
+const host = createTenantHost({
+  store, catalog: reportCatalog,
+  configure: async ({tenant}) => ({
+    keyring: await keyringFor(tenant),
+    getRestoreFence: () => currentIncarnation(tenant),
+    logins: {owner:'operator'}, queues: reportQueues,
+  }),
+});
+await host.create(enrollment('blue', initialPassword));  // operator, once
+await host.start({host:'127.0.0.1', port:8080});
+```
+
+Supply `store`, `keyringFor`, `currentIncarnation` and `initialPassword` from
+the deployment. Use `/tenants/blue/v1/login`, then the same tenant prefix for
+`/v1/mutate` and `/v1/query`. Encode the tenant as one URL component.
+A route selects a tenant. A live session establishes the caller's authority.
+On shutdown await `host.close()` and then close the caller-owned store.
+
+- `host.create({tenant,principals,credentials,sources?}, seed?)` commits the
+  directory record, principal graph, credentials, optional source records
+  and trusted `seed(tx,runtime)` in one transaction. It rejects existing data.
+  Make seed changes through the supplied transaction. No network calls or
+  nested transactions. Enrollment is operator-only.
+- `host.list()` is an async iterator over the directory in pages of 128.
+  `await host.open(id)` loads the trusted runtime of a registered tenant.
+  `await host.checkDirectory()` performs a full directory inventory check.
+  Check individual engines and authorities separately.
+- `configure` may also supply `passwordPolicy`, `objects:{storage,model}`,
+  `providers` and `worker` for effects, `webhooks`, `http` service options
+  and `queues({engine,identity,clock,checkFence})` returning subscriptions.
+  Keep provider keys and object namespaces distinct across tenants.
+- `start` reconciles before listening. New enrollments announce their own
+  subscriptions after commit. Periodic discovery repairs lost announcements.
+  `reconcileMs:0` on `host.start` selects manual scheduling through
+  `host.scheduler`. A tenant configuration failure is reported and retried
+  on a later pass. A restore requires reopening the host. The host caches
+  opened tenant runtimes and registered partitions, including empty ones.
+  Only populated roots enter the in-memory scheduling trees.
+
 ### Scheduling from durable roots
 
 `EFFECT_QUEUE` partitions by operation and state within the engine tenant,
@@ -1091,7 +1212,15 @@ These are trusted host functions. Register each tenant, index and partition once
 A custom subscription supplies `{engine,index,partition,resource,run,priority?,due?}`.
 The index needs a minimum integer aggregate named by `due` (default `nextDue`).
 Use distinct nonempty resource names. A smaller integer subscription priority
-breaks ties in wake times. Equal groups take turns. `run({maxJobs})` must limit
+breaks ties in wake times. Equal groups take turns.
+
+To order simultaneous roots by more fields, supply the scheduler with
+`dispatchOrder:{fields:['class','largestFirst'],project:({priority,count})=>[priority,-count]}`.
+The pure projector receives the same detached snapshot as the optional
+runtime projection below. Return one safe integer or equivalent bigint per
+field. Wake time stays first and a rotating tie-breaker stays last.
+
+`run({maxJobs})` must limit
 its work, recheck the source transactionally, and return `{outcomes}`. Handlers
 share the total job budget across at most `concurrency` ready roots. A root
 can have one active handler. The scheduler serializes decisions and lets the
@@ -1120,7 +1249,7 @@ For additional runtime indexes supply `projection: {catalog, model, project}`.
 receives detached values. Return model data, converting exact integers to
 decimal strings, or `undefined` to skip this root. Use ordinary memberships,
 orderings and monoids on a pure model without paths, references, uniqueness,
-calculations, managed sources or validators. Query with
+calculations, managed sources, transitions, charge windows or validators. Query with
 `await scheduler.aggregate({index,partition,range})` (range optional) or
 `await scheduler.window({index,partition},options)` with normal window limits.
 With a capacity callback you can also supply
@@ -1217,9 +1346,25 @@ and effect models before preparing the one catalog. Its fields are
 require read access to every supplied Object. Reference deletion policy
 still applies; remove attachments before tombstoning a referenced Object.
 
-`await openObjectStore({engine,identity,keyring,getRestoreFence,directory,model,
-clock?,limits?,onPhase?})` opens private absolute `stages/` and `objects/`
-directories. It requires durable storage and matching tenant identity. Defaults are
+`await openObjectStore({engine,identity,keyring,getRestoreFence,storage,model,
+clock?,limits?,onPhase?})` requires durable storage and matching tenant identity.
+Use `storage:fileStorage(absoluteDirectory)` for the local adapter with private
+`stages/` and `objects/` directories. Give each tenant its own directory.
+
+A trusted `storage({tenant,model})` factory may instead supply these asynchronous
+operations. The [adapter test](../test/objects.test.mjs) recovers after a lost
+promotion reply. All byte operations run outside database transactions.
+
+| Operation | Required behavior |
+| --- | --- |
+| `stage(id)` | Create an exclusive writer with `write(chunk)`, durable `commit()` and `close()` on failure. |
+| `promote({stage,file,bytes,sha256})` | Verify and publish immutable bytes. Repeating after a lost reply must succeed for the exact same bytes. |
+| `read({file,bytes,sha256})` | Verify the bytes and return a readable stream. |
+| `discard(stages,file?)` | Idempotently remove the listed stages and optional final object. |
+| `list()` | Return stable inventories `{stages,objects}` of private names. |
+| `inspect(kind,name,limit)` | Recompute `{bytes,sha256}` within the byte limit. |
+
+Defaults are
 16MiB per object, five-minute grant,30s upload,4 concurrent uploads,8 attempts and
 100 reconciliation rows. `onPhase` is a privileged fault/observation callback.
 Only server-selected random names enter paths. Source records and opaque lifecycle
@@ -1251,10 +1396,11 @@ use pages of at most128 keys within each snapshot; cleaned historical rows still
 count toward `maxRows`. `inspectFiles()` remains private.
 These scans and per-download hashing are proportional work, not logarithmic queries.
 
-`createService({engine,identity,logins,publicModels,writableModels?,objects?,
+`createService({engine,identity,logins,objects?,inbox?,
 operations?,...limits})` exposes fixed HTTP handlers. Host usernames map to existing
 actors; all other authenticated routes derive actor/tenant from live Bearer tokens.
-Writable models are a public-model subset and exclude Object lifecycle models.
+The model's `http` declaration controls exposure. Generic writes to object
+metadata and webhook target models are prohibited.
 The trusted host supplies operations as functions or `{authenticated,handle}`;
 authenticated extensions receive a validated bearer and must own final transactional
 authority checks. Anonymous proof begin/complete handlers map usernames themselves.
@@ -1314,11 +1460,19 @@ tenant, at least 32 bytes. The built-in protocol accepts JSON at
 provider. The configured route selects the verification key. This is an
 explicit protocol, without automatic compatibility with third-party formats.
 
-Event IDs and target IDs are nonempty strings. Sequence is a canonical
-nonnegative integer string. The provider and signed event ID deduplicate the
+Alternatively replace `key` with
+`verify({tenant,provider,signature,body,headers})`. It receives a private
+copy of the raw bytes and HTTP headers. Only a resolved boolean `true` admits
+the event to JSON parsing. Bind the signature to the expected tenant and
+provider. The [Ed25519 test](../test/webhooks.test.mjs) demonstrates this.
+
+Event IDs and target IDs are nonempty strings. With `sequenceField`, return
+a canonical nonnegative integer string as `sequence`. Omit both for a stream
+with event identity alone. Such a stream deduplicates retries but cannot
+establish order between distinct events. The provider and signed event ID deduplicate the
 parsed event within a tenant. Changed content for the same identity returns
 409. Successful acknowledgment follows durable commit. Processing rechecks
-the target and applies only a newer sequence. The new target data, revision
+the target and, for ordered streams, applies only a newer sequence. The new target data, revision
 and event status commit together. Stale events receive a terminal marker.
 Invalid transitions are isolated. Transient storage failures leave work for
 retry. Keep handlers free of external side effects. The persistent event and

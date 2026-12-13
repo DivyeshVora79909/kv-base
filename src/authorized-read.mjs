@@ -164,7 +164,7 @@ async function chooseIndex(catalog,scope,model,query,meter) {
   let ordering;
   for (const binding of model.memberships) {
     const {view}=binding, plan=model.ownerPlans[view];
-    if (!plan || binding.onMissing!=='reject' || Object.keys(plan.slots).length!==1 || !own(plan.slots,binding.slot)) continue;
+    if (!plan || binding.when || binding.onMissing!=='reject' || Object.keys(plan.slots).length!==1 || !own(plan.slots,binding.slot)) continue;
     const {contract,signature}=catalog.indexes[view];
     if (binding.order.length!==orderBy.length || !binding.order.every((sel,i)=>
       !sel.path && (sel.field??sel.header)===orderBy[i])) continue;

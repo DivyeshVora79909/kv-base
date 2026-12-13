@@ -1,7 +1,7 @@
 import { clusterFile, runtimeFixture, pipelineDefinition } from './helpers/runtime-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
+import { createHmac, generateKeyPairSync, sign as signBytes, verify as verifyBytes } from 'node:crypto';
 import { mkdtemp,rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,7 +13,7 @@ const str={type:'string'};
 const schema=properties=>({type:'object',properties,required:Object.keys(properties),additionalProperties:false});
 const payload=schema({account:str,amount:str,status:{enum:['paid','refunded','invalid']}});
 const catalog=prepareCatalog({name:'webhook-example',version:'1',models:{
-  Payment:{access:true,schema:schema({account:str,amount:str,status:{enum:['pending','paid','refunded']},revision:str})},
+  Payment:{access:true,http:'read',schema:schema({account:str,amount:str,status:{enum:['pending','paid','refunded']},revision:str})},
   Webhook:webhookModel({targets:['Payment'],payload}),
 }});
 const event=(sequence='1',status='paid')=>({eventId:'receipt-'+sequence,sequence,targetId:'payment',payload:{account:'acct',amount:'60',status}});
@@ -34,7 +34,7 @@ async function setup(t) {
     if(f.block && ++f.block===3)throw Object.assign(Error('fixture fence'),{code:'RESTORE_FENCED'});
   }});
   const inbox=openInbox(engine);
-  const options={engine,identity:{tenant},logins:{},inbox,publicModels:['Payment'],writableModels:[],maxBodyBytes:1024};
+  const options={engine,identity:{tenant},logins:{},inbox,maxBodyBytes:1024};
   const service=createService(options), {port}=await service.listen();
   const post=async(input,signature,route=provider)=>{
     const body=typeof input==='string'?input:JSON.stringify(input);
@@ -135,3 +135,40 @@ test('self-hosted FoundationDB dispatches an inbound event after HTTP admission 
     assert.equal((await read()).data.status,'paid');
     await f.runtime.engine.check();
   });
+
+test('an asymmetric provider can bind headers and tenant, omit sequence and apply a duplicate once', async t => {
+  const f = await setup(t), {privateKey,publicKey} = generateKeyPairSync('ed25519');
+  const config = {
+    targetModel:'Payment',
+    async verify({tenant,provider,headers,body}) {
+      const signed = Buffer.concat([Buffer.from(tenant+'/'+provider+'/'),body]);
+      body.fill(0);
+      return verifyBytes(null,signed,publicKey,Buffer.from(headers['x-receipt'],'base64'));
+    },
+    parse:event=>event,
+    matches:(record,{payload})=>record.data.amount===payload.amount && record.data.account===payload.account,
+    apply:(record,{payload})=>({...record.data,status:payload.status}),
+  };
+  const inbox = createWebhookInbox({engine:f.engine,providers:{gateway:config}});
+  assert.throws(()=>createWebhookInbox({engine:f.engine,providers:{gateway:{...config,key}}}),{code:'INVALID_SERVICE'});
+  const service = createService({...f.options,inbox}), {port} = await service.listen();
+  t.after(()=>service.close());
+  const {sequence,...receipt} = event(), body = JSON.stringify(receipt);
+  const send = async scope => {
+    const signature = signBytes(null,Buffer.from(scope+'/gateway/'+body),privateKey).toString('base64');
+    const response = await fetch('http://127.0.0.1:'+port+'/v1/webhooks/gateway',{
+      method:'POST',body,headers:{'content-type':'application/json','x-receipt':signature},
+    });
+    await response.text();
+    return response.status;
+  };
+  assert.equal(await send('other'),403);
+  assert.equal((await f.records()).length,1);
+  assert.equal(await send(tenant),200);
+  assert.equal(await send(tenant),200);
+  assert.deepEqual((await inbox.drain('gateway')).outcomes,['applied']);
+  assert.deepEqual((await f.payment()).data,{account:'acct',amount:'60',status:'paid',revision:'0'});
+  assert.equal(await send(tenant),200);
+  assert.deepEqual((await inbox.drain('gateway')).outcomes,[]);
+  assert.equal((await f.engine.check()).occurrences,0);
+});

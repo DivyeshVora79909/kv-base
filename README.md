@@ -1,10 +1,15 @@
 # KV-Base
 
-A small Node ESM engine built around partitioned augmented AVL indexes, exact ordered
-monoids, declarative model bindings and transactional incremental computation.
-This repository contains the Node redesign extracted from Next-Base. Rust is a
-historical contract reference; no native build, Python runtime, SurrealDB dependency
-or custom application CLI is required.
+KV-Base is a Node ESM engine for building transactional applications over a
+key-value store. Clients submit records. A prepared catalog tells the server
+how to check them, maintain indexes and schedule work.
+
+Start with [the report app](examples/reports.mjs). One model defines client
+access, legal state changes, a rolling limit and a queue. Its worker calculates
+the result and publishes it in the same transaction that removes the work
+from the queue. The [shared host](docs/api.md#one-host-for-many-tenants) uses
+one HTTP listener and a durable tenant directory. The [tests](test/helpers/durable-engine.mjs)
+take this app through login, two tenants, restart, retry and rebuild.
 
 The [design brief](CONTEXT.md) follows a single invoice change from input to
 authorization, derived indexes, dependent calculations and background work.
@@ -19,7 +24,8 @@ memory and are rebuilt from durable roots. [Signed webhook events](docs/api.md#a
 use the same queue machinery.
 
 Start with a fresh namespace. Models are private unless they opt in with
-`access: true`. Authorized reads can select a compatible index by observed
+`access: true`. Declare `http: 'read'` or `http: 'write'` for the generic
+routes. Authorized reads can select a compatible index by observed
 partition sizes. A group can grant actions
 without granting the right to edit its own records. The
 [authorized example](examples/authorized.mjs) shows the distinction.
@@ -59,7 +65,7 @@ SQLite remains an optional serialized adapter. Encrypted identity sessions,
 privately delivered email/phone proofs and durable provider effects compose the
 same catalog and owner policy. The memory adapter remains volatile.
 
-Private local object grants, streaming upload/finalize/download and fixed
+Object grants, a pluggable byte store, streaming upload/finalize/download and fixed
 authenticated HTTP routes are implemented. The [pipeline example](examples/pipeline.mjs)
 shares one ordinary catalog for ledger calculations, typed object attachments and
 private provider delivery. Signed complete offline backup/restore, restore fencing,

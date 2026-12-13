@@ -15,6 +15,13 @@ import {createCredentialCustody,acceptEffectInTransaction,createEffectWorker} fr
 import {createFakeProviderServer,createFakeEmailClient} from '../src/providers.mjs';
 import {prepare,authority,context,externalKey,message,intent} from './effects-fixture.mjs';
 
+// Admission now rejects changing a charged dimension through the engine.
+// Inject a damaged stored proof directly so recovery still faces that fault.
+async function damageProof(f,attempt) {
+  const broken={...attempt,data:{...attempt.data,revision:'2'}};
+  await assert.rejects(f.engine.mutate([{type:'put',record:broken}]),{code:'INVALID_TRANSITION'});
+  await f.engine.transact(tx=>tx.set(sourceKey(attempt.tenant,attempt.id),broken));
+}
 const clusterFile=process.env.KV_BASE_FDB_CLUSTER_FILE;
 async function fixture(t,backend){
   const f={directory:await mkdtemp(join(tmpdir(),'kv-base-effect-recovery-')),prefix:'recovery-'+randomUUID(),time:1000,rejectDelivery:false};
@@ -62,9 +69,12 @@ for(const [label,backend,skip] of [['optional SQLite','sqlite',false],['primary 
 
   test(label+' recovery: inconsistent local start proof creates no provider uncertainty fact and isolates without blocking another credential',{skip},async t=>{
     const f=await fixture(t,backend);await f.accept('bad');let lookups=0;const providers={resend:{...f.provider,lookup:async input=>{lookups++;return f.provider.lookup(input);}}},worker=f.worker(f.apply,providers),token=await worker.claim('effect:bad'),started=await worker.start(token),attempt=await f.source(started.attemptId);
-    await f.engine.mutate([{type:'put',record:{...attempt,data:{...attempt.data,revision:'2'}}}]);await assert.rejects(worker.reconcile('effect:bad'),{code:'CORRUPT_STATE'});assert.equal(lookups,0);assert.equal((await factsFor(f,'effect:bad')).length,0);assert.equal((await f.source('bad')).data.status,'pending');
-    const otherRevision=(await f.sources()).find(row=>row.model==='CredentialRevision'&&row.data.credentialId==='other-credential');for(const data of [{...attempt.data,credentialId:'other-credential'},{...attempt.data,revisionId:otherRevision.id}]){await f.engine.mutate([{type:'put',record:{...attempt,data}}]);await assert.rejects(worker.reconcile('effect:bad'),{code:'CORRUPT_STATE'});assert.equal(lookups,0);assert.equal((await factsFor(f,'effect:bad')).length,0);}
-    f.time+=11;await f.accept('healthy','other-credential');const result=await worker.drain({maxJobs:5});assert.ok(result.outcomes.some(outcome=>outcome.error==='CORRUPT_STATE'&&outcome.isolated));assert.equal((await f.source('effect:bad')).data.state,'isolated');assert.equal((await f.source('healthy')).data.status,'delivered');assert.equal((await factsFor(f,'effect:bad')).length,0);assert.equal(f.server.stats().starts,1);await f.engine.check();
+    await damageProof(f,attempt);await assert.rejects(worker.reconcile('effect:bad'),{code:'CORRUPT_STATE'});assert.equal(lookups,0);assert.equal((await factsFor(f,'effect:bad')).length,0);assert.equal((await f.source('bad')).data.status,'pending');
+    const otherRevision=(await f.sources()).find(row=>row.model==='CredentialRevision'&&row.data.credentialId==='other-credential');for(const data of [{...attempt.data,credentialId:'other-credential'},{...attempt.data,revisionId:otherRevision.id}]){await f.engine.transact(tx=>tx.set(sourceKey(attempt.tenant,attempt.id),{...attempt,data}));await assert.rejects(worker.reconcile('effect:bad'),{code:'CORRUPT_STATE'});assert.equal(lookups,0);assert.equal((await factsFor(f,'effect:bad')).length,0);}
+    f.time+=11;await f.accept('healthy','other-credential');const result=await worker.drain({maxJobs:5});assert.ok(result.outcomes.some(outcome=>outcome.error==='CORRUPT_STATE'&&outcome.isolated));assert.equal((await f.source('effect:bad')).data.state,'isolated');assert.equal((await f.source('healthy')).data.status,'delivered');assert.equal((await factsFor(f,'effect:bad')).length,0);assert.equal(f.server.stats().starts,1);
+    await assert.rejects(f.engine.check(),{code:'INTEGRITY'});
+    await f.engine.transact(tx=>tx.set(sourceKey(attempt.tenant,attempt.id),attempt));
+    await f.engine.check();
   });
 
   test(label+' recovery: authenticated credential corruption remains a local custody error and never invents a lookup result',{skip},async t=>{
@@ -88,8 +98,8 @@ test('primary FoundationDB recovery: a successful concurrent application cannot 
 });
 
 test('primary FoundationDB recovery: an obsolete local failure cannot isolate a repaired newer lease',{skip:clusterFile?false:'Selected real FDB cluster required'},async t=>{
-  const f=await fixture(t,'foundationdb');await f.accept('raced');const worker=f.worker(),token=await worker.claim('effect:raced'),started=await worker.start(token),attempt=await f.source(started.attemptId);await f.engine.mutate([{type:'put',record:{...attempt,data:{...attempt.data,revision:'2'}}}]);f.time+=11;
+  const f=await fixture(t,'foundationdb');await f.accept('raced');const worker=f.worker(),token=await worker.claim('effect:raced'),started=await worker.start(token),attempt=await f.source(started.attemptId);await damageProof(f,attempt);f.time+=11;
   let entered,release;const atFailure=new Promise(resolve=>{entered=resolve;}),held=new Promise(resolve=>{release=resolve;}),custody={...f.custody,resolveForRecovery:async(tx,effect)=>{try{return await f.custody.resolveForRecovery(tx,effect);}catch(error){entered();await held;throw error;}}},old=createEffectWorker({engine:f.engine,custody,providers:f.providers,workerId:'same-worker',clock:()=>f.time,leaseMs:10,apply:f.apply}),draining=old.drain({maxJobs:1});await atFailure;
-  let before,result;try{await f.engine.mutate([{type:'put',record:attempt}]);f.time+=11;const current=createEffectWorker({engine:f.engine,custody:f.custody,providers:f.providers,workerId:'same-worker',clock:()=>f.time,leaseMs:10,apply:f.apply}),newLease=await current.claim('effect:raced',true);assert.equal(newLease.claimed,true);before=await f.source('effect:raced');}finally{release();result=await draining;}
+  let before,result;try{await f.engine.transact(tx=>tx.set(sourceKey(attempt.tenant,attempt.id),attempt));f.time+=11;const current=createEffectWorker({engine:f.engine,custody:f.custody,providers:f.providers,workerId:'same-worker',clock:()=>f.time,leaseMs:10,apply:f.apply}),newLease=await current.claim('effect:raced',true);assert.equal(newLease.claimed,true);before=await f.source('effect:raced');}finally{release();result=await draining;}
   assert.ok(result.outcomes.some(outcome=>outcome.error==='CORRUPT_STATE'&&outcome.stale));assert.deepEqual(await f.source('effect:raced'),before);assert.equal((await factsFor(f,'effect:raced')).length,0);assert.equal(f.server.stats().starts,0);await f.engine.check();
 });

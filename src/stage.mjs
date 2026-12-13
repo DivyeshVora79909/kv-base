@@ -1,7 +1,8 @@
+import { rebuilding, checkTransition, checkWindows } from './constraints.mjs';
 import { readBatches } from './kv-data.mjs';
 import { validateRecord, projectRecord } from './catalog.mjs';
 import { canonical, decodeDomain, selectValue } from './values.mjs';
-import { sourceKey, catalogKey, incomingPrefix, incomingKey, claimKey, activeGenerationKey, initialGeneration } from './keys.mjs';
+import { ownerKey, sourceKey, catalogKey, incomingPrefix, incomingKey, claimKey, activeGenerationKey, initialGeneration } from './keys.mjs';
 import { partitionEdits, readRoot } from './tree.mjs';
 import { affectedPathContributors, loadPathSources } from './reference-path.mjs';
 
@@ -46,7 +47,13 @@ async function reconcileRelations(tx, catalog, tenant, touched) {
     change[side] = value;
     changes.set(key, change);
   }
-  for (const {oldRelations, nextRelations} of touched) {
+  for (const {old, next, oldRelations, nextRelations} of touched) {
+    if (old?.owner !== next?.owner) {
+      if (old) add('old', ownerKey(catalog, old), old.model, false);
+      // The transaction already protected the source ID, including absence.
+      // The new marker belongs exclusively to that ID and has no competing claimant.
+      if (next) await tx.set(ownerKey(catalog, next), next.model);
+    }
     for (const [side, rows] of [['old',oldRelations], ['next',nextRelations]]) {
       for (const ref of rows.references)
         add(side, incomingKey(catalog, tenant, ref.targetId, ref), ref, false);
@@ -203,6 +210,10 @@ export async function createMutation(tx, catalog, tenant) {
         oldRelations: entry.old !== undefined ? relations(catalog, entry.old) : { references: [], claims: [], indexed: [] },
         nextRelations: entry.next !== undefined ? relations(catalog, entry.next) : { references: [], claims: [], indexed: [] },
       }));
+      if (!tx[rebuilding]) {
+        for (const {old, next} of touched) if (next) checkTransition(catalog.models[next.model], old, next);
+        await checkWindows(tx, catalog, touched);
+      }
       await reconcileRelations(tx, catalog, tenant, touched);
       for (const entry of touched) if (entry.old && !entry.next) {
         const { id, model } = entry.old;

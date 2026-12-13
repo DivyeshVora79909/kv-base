@@ -11,6 +11,21 @@ later access, scheduling and webhook decisions refine it. See the
 [API](docs/api.md) for contracts and [architecture](docs/architecture.md)
 for implementation details. Read [AGENTS.md](AGENTS.md) before editing.
 
+## Where a new feature belongs
+
+Start from [one model with a worker](examples/reports.mjs). Put state,
+access, participation and limits alongside the schema. Use an ordinary
+membership for a queue or charge. Let the engine update it with the source.
+Use a direct function for local work and a fenced effect for an external
+call. Clients never operate the queue or supply a grant.
+
+The [shared host](src/tenant-host.mjs) discovers tenants through the ordered
+keys of private Tenant records. The [authority store](src/authority-store.mjs)
+puts principals and parent references through the same record engine.
+Transitive support counts still need graph-specific maintenance. Independent
+spaces keep the directory and identity data out of business queries. Restore
+fences, password checks and provider protocols remain server responsibilities.
+
 ## Follow one invoice change
 
 1. A user submits a charge. The server derives the tenant and actor from

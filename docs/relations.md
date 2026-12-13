@@ -2,6 +2,13 @@
 
 This application-linked engineering note retains the reference/reverse-reference research behind the Node redesign moved from `Next-Base/prototypes/node-engine`. The working question is how people, teams, profiles and project participation can share one transactional KV consistency boundary with the custom augmented AVL engine. The executable declaration is [examples/relations.mjs](../examples/relations.mjs); importing it performs no I/O. The example uses existing engine primitives and introduces no reverse-query API.
 
+The private Principal model is another consumer of these rules. Its
+`parents` array points to other Principal records. Incoming entries retain
+array positions, so reordering parents and replacing links use the normal
+reference machinery. The separately maintained reachability counts answer
+whether an ancestor still has another path to an owner. See the
+[rewiring tests](../test/authority-store.test.mjs).
+
 ## Representation
 
 | Application relation | Authoritative source fact | Derived engine metadata |

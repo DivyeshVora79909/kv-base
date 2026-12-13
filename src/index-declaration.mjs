@@ -36,9 +36,9 @@ function expandGroups(entries, binding) {
     return orderings.map(ordering => {
       if (!ordering || typeof ordering !== 'object' || Array.isArray(ordering)) invalid('Invalid ordering');
       if (binding) {
-        const { slot, orderFields, order, inputs } = ordering;
-        if (Object.keys(ordering).some(key => !['slot','orderFields','order','inputs'].includes(key))) invalid('Invalid ordering binding');
-        return { slot, index:[group.declaringModel,partitionFields,orderFields], partition:group.partition, order, inputs, onMissing:group.onMissing };
+        const { orderFields, ...terms } = ordering;
+        if (Object.keys(ordering).some(key => !['slot','orderFields','order','inputs','when','window'].includes(key))) invalid('Invalid ordering binding');
+        return { ...terms, index:[group.declaringModel,partitionFields,orderFields], partition:group.partition, onMissing:group.onMissing };
       }
       if (Object.hasOwn(ordering, 'partitionFields') || !ordering.roles || typeof ordering.roles !== 'object' || Array.isArray(ordering.roles)
         || Object.keys(ordering.roles).some(key => partitionFields.includes(key))) invalid('Invalid or overlapping order roles');

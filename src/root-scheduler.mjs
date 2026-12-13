@@ -19,10 +19,21 @@ function subscription({engine,index,partition,resource,run,priority=0,due='nextD
     scope:{tenant:engine.tenant,view,partition:values},retryAt:0n};
 }
 
+// Validate operator-supplied subscriptions before enrollment. One malformed
+// tenant must not poison discovery of every other tenant on restart.
+export function validateSubscriptions(engine, entries) {
+  const ids = new Set();
+  for (const entry of entries) {
+    const group = subscription(entry);
+    if (group.engine !== engine || ids.has(group.id)) invalid();
+    ids.add(group.id);
+  }
+}
+
 /** Trusted host registrations only. Workers recheck durable membership,
  * eligibility and lease ownership transactionally. All clocks use milliseconds.
  */
-export function createRootScheduler({subscriptions=[],discover,projection,clock=Date.now,concurrency=4,
+export function createRootScheduler({subscriptions=[],discover,projection,dispatchOrder,clock=Date.now,concurrency=4,
   retryMs=1000,onError=()=>{},capacity,jobsPerWorker}={}) {
   if (!Array.isArray(subscriptions) || !positive(concurrency) || !positive(retryMs)
     || typeof clock!=='function' || typeof onError!=='function' || capacity!==undefined && typeof capacity!=='function'
@@ -34,7 +45,7 @@ export function createRootScheduler({subscriptions=[],discover,projection,clock=
     if (typeof value==='bigint'?value<0n:!Number.isSafeInteger(value)||value<0) invalid();
     return BigInt(value);
   };
-  const indexes=rootIndexes(projection), {summary,first}=indexes;
+  const indexes=rootIndexes(projection, dispatchOrder), {summary,first}=indexes;
   const groups=new Map(), watches=new Map(), dirty=new Set(), active=new Map();
   let reserved=0, sequence=0n, initialized=false, chain=Promise.resolve(), stopping;
   let closed=false, started=false, timer, polling=false, wakePending=false;
@@ -99,20 +110,32 @@ export function createRootScheduler({subscriptions=[],discover,projection,clock=
   }
   // A complete host snapshot owns only discovered registrations. Do not
   // detach existing tenants on a truncated read or a conflicting entry.
-  async function syncDirectory() {
+  async function syncDirectory(entries) {
     const requested=new Map(), additions=[];
-    for await (const entry of await discover()) {
+    for await (const entry of entries ?? await discover()) {
       const group=subscription(entry), old=groups.get(group.id);
       if (requested.has(group.id) || old && (!old.discovered || old.engine!==group.engine ||
         old.priority!==group.priority || old.resource!==group.resource || old.due!==group.due)) invalid();
       requested.set(group.id,group);
       if (!old) additions.push(group);
     }
-    const removed=[...groups.values()].filter(g=>g.discovered && !requested.has(g.id));
+    const removed=entries ? [] : [...groups.values()].filter(g=>g.discovered && !requested.has(g.id));
     attach(additions,true);
     try { await remove(removed); }
     catch (error) { additions.forEach(detach); throw error; }
     for (const [key,group] of requested) groups.get(key).run=group.run;
+    return [...requested.keys()].map(id=>groups.get(id));
+  }
+  // An enrollment commit announces just its own subscriptions. The next
+  // full discovery remains authoritative even if this hint was lost.
+  function announce(entries) {
+    return serialize(async()=>{
+      if (!discover || !Array.isArray(entries)) invalid();
+      const added=await syncDirectory(entries);
+      const result=await refresh(false,added);
+      wake();
+      return result;
+    });
   }
 
   // Clear dirty flags before awaiting the snapshot. A commit during the read
@@ -274,7 +297,7 @@ export function createRootScheduler({subscriptions=[],discover,projection,clock=
   }
   function start({reconcileMs:interval=60000,maxJobs:budget=100}={}) {
     if (closed || started || !positive(interval) || interval>maxTimer || !positive(budget)) invalid();
-    started=true;reconcileMs=interval;maxJobs=budget;nextCheck=0;
+    started=true;reconcileMs=interval;maxJobs=budget;nextCheck=initialized ? Date.now()+interval : 0;
     arm(0);
   }
   function stop() {
@@ -288,7 +311,7 @@ export function createRootScheduler({subscriptions=[],discover,projection,clock=
     });
   }
   return Object.freeze({
-    start,stop,register,dispatch,
+    start,stop,register,announce,dispatch,
     reconcile:()=>serialize(()=>refresh(true)),
     flush:()=>serialize(()=>refresh()),
     summary:(resource='')=>serialize(()=>summary(resource)),

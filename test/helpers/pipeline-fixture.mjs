@@ -1,3 +1,4 @@
+import { fileStorage } from '../../src/file-storage.mjs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -35,7 +36,7 @@ export async function pipelineFixture(t, options = {}) {
     f.custody = createCredentialCustody({ catalog: f.catalog, keyring: f.keyring, getAuthority: tx => f.identity.getAuthorityInTransaction(tx), clock });
     f.proofs = createIdentityProofs({ engine: f.engine, identity: f.identity, keyring: f.keyring, getRestoreFence, custody: f.custody, providers: f.providers, deliveryContext, contacts: f.contacts, channels: f.channels, clock, proofPolicy: { expiryMs: 1000, ...options.proofPolicy } });
     f.worker = createEffectWorker({ engine: f.engine, custody: f.custody, providers: f.providers, workerId: 'pipeline-worker', clock, leaseMs: 1000, apply: f.proofs.applyDelivery });
-    f.objects = await openObjectStore({ engine: f.engine, identity: f.identity, keyring: f.keyring, getRestoreFence, directory: f.directory, model: 'Object', clock, limits: { grantMs: 1000, uploadMs: 500, ...options.objectLimits }, onPhase: options.onPhase });
+    f.objects = await openObjectStore({ engine: f.engine, identity: f.identity, keyring: f.keyring, getRestoreFence, storage: fileStorage(f.directory), model: 'Object', clock, limits: { grantMs: 1000, uploadMs: 500, ...options.objectLimits }, onPhase: options.onPhase });
     f.operations = {
       '/v1/proof/begin': { authenticated: false, handle: (_token, input) => { fields(input, ['username', 'channel', 'operationId']); const actor = Object.hasOwn(f.logins, input.username) ? f.logins[input.username] : 'unmapped-public'; return f.proofs.begin({ actor, channel: input.channel, operationId: input.operationId }); } },
       '/v1/proof/complete': { authenticated: false, handle: (_token, input) => { fields(input, ['proofId', 'code', 'operationId']); return f.proofs.complete(input); } },
@@ -51,7 +52,7 @@ export async function pipelineFixture(t, options = {}) {
     const ledger = await (proof.channel === 'email' ? emailServer : smsServer).ledger(), accepted = ledger.find(entry => entry.value.operationId === proof.providerOperationId), match = /code is (\d{8})\./.exec(accepted?.value.request.text ?? '');
     if (!match) throw Error('No independent delivered proof exists'); return match[1];
   };
-  f.startService = async configuration => { f.service = createService({ engine: f.engine, identity: f.identity, objects: f.objects, logins: f.logins, publicModels: ['Ledger', 'Entry', 'Object'], operations: f.operations, clock, ...configuration }); const address = await f.service.listen(); f.baseUrl = `http://127.0.0.1:${address.port}`; return f.service; };
+  f.startService = async configuration => { f.service = createService({ engine: f.engine, identity: f.identity, objects: f.objects, logins: f.logins, operations: f.operations, clock, ...configuration }); const address = await f.service.listen(); f.baseUrl = `http://127.0.0.1:${address.port}`; return f.service; };
   f.reopen = async () => { await f.service?.close(); f.service = undefined; await f.store.close(); await f.open(); };
   f.providerStats = () => ({ email: emailServer.stats(), sms: smsServer.stats() });
   t.after(async () => { await f.service?.close(); await emailServer.close(); await smsServer.close(); await f.store.close(); await providerStore.close(); await rm(f.directory, { recursive: true, force: true }); });

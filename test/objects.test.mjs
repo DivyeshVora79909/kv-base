@@ -1,3 +1,4 @@
+import { fileStorage } from '../src/file-storage.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile, writeFile, unlink, symlink } from 'node:fs/promises';
@@ -18,7 +19,7 @@ test('object declaration independently checks exact byte boundary states and ext
 
 test('objects primary FDB reject identity/engine tenant mismatch before filesystem work', { skip }, async t => {
   const f = await fixture(t); let touched = false;
-  await assert.rejects(openObjectStore({ engine: f.engine, identity: { ...f.identity, tenant: 'other' }, keyring: f.keyring, getRestoreFence: () => { touched = true; return f.fence; }, directory: join(f.directory, 'must-not-create'), model: 'Object' }), { code: 'INVALID_OBJECT' });
+  await assert.rejects(openObjectStore({ engine: f.engine, identity: { ...f.identity, tenant: 'other' }, keyring: f.keyring, getRestoreFence: () => { touched = true; return f.fence; }, storage: fileStorage(join(f.directory, 'must-not-create')), model: 'Object' }), { code: 'INVALID_OBJECT' });
   assert.equal(touched, false); assert.equal(f.objects.tenant, 't'); assert.equal(f.objects.model, 'Object');
 });
 
@@ -188,7 +189,7 @@ test('objects primary FDB independent file checker rejects missing ready files s
 
 test('objects primary FDB independent file checker rejects malformed durable finalize metadata before backup admission', { skip }, async t => {
   const f = await fixture(t), bytes = Buffer.from('metadata'), grant = await f.begin(bytes); await f.objects.upload(f.token, grant.uploadToken, chunks(bytes)); await f.objects.finalize(f.token, { operationId: 'ready', id: 'blob', uploadToken: grant.uploadToken });
-  const stored = (await f.engine.read(tx => tx.scan({ prefix: 'objects/' }))).find(entry => entry.value.protocol === 'local-object-1');
+  const stored = (await f.engine.read(tx => tx.scan({ prefix: 'objects/' }))).find(entry => entry.value.protocol === 'object-2');
   await f.engine.transact(async tx => { const corrupted = structuredClone(stored.value); delete corrupted.finalize.receiptId; await tx.set(stored.key, corrupted); });
   await assert.rejects(f.objects.checkFiles(), { code: 'CORRUPT_OBJECT' });
 });
@@ -197,7 +198,7 @@ test('objects primary FDB independent corrupted accepted bytes isolate recovery 
   const f = await fixture(t), bytes = Buffer.from('good bytes'), bad = await f.begin(bytes, 'bad'), good = await f.begin(bytes, 'good'); await f.objects.upload(f.token, bad.uploadToken, chunks(bytes)); await f.objects.upload(f.token, good.uploadToken, chunks(bytes));
   await f.store.close(); await f.open({ onPhase(name) { if (name === 'finalize:intent') throw Error('reserve only'); } });
   for (const [id, grant] of [['bad', bad], ['good', good]]) await assert.rejects(f.objects.finalize(f.token, { operationId: `finish-${id}`, id, uploadToken: grant.uploadToken }), /reserve only/);
-  const damaged = (await f.engine.read(tx => tx.scan({ prefix: 'objects/' }))).find(row => row.value.id === 'bad' && row.value.protocol === 'local-object-1').value;
+  const damaged = (await f.engine.read(tx => tx.scan({ prefix: 'objects/' }))).find(row => row.value.id === 'bad' && row.value.protocol === 'object-2').value;
   await writeFile(join(f.directory, 'stages', damaged.stage), Buffer.from('bad bytes!'));
   await f.store.close(); await f.open(); const result = await f.objects.reconcile(); assert.equal(result.activated, 1); assert.equal(result.cleaned, 1); assert.deepEqual(result.errors, [{ code: 'OBJECT_DIGEST' }]);
   assert.equal((await f.engine.read(tx => tx.get(sourceKey('t', 'bad')))).data.state, 'pending'); assert.deepEqual(await collect((await f.objects.download(f.token, 'good')).stream), bytes); await f.engine.check();
@@ -242,4 +243,59 @@ for (const phase of ['upload:staged-file', 'finalize:intent', 'finalize:promoted
     assert.deepEqual(await f.objects.finalize(f.token, { operationId: 'crash-finalize', id: 'blob', uploadToken: grant.uploadToken }), { ready: true, bytes: bytes.length, sha256: digest(bytes) });
   }
   await f.engine.check();
+});
+
+test('objects reuse grants and recovery with a non-filesystem byte adapter', {skip}, async t => {
+  const f = await fixture(t), bytes = Buffer.from('object adapter test');
+  const tables = {stages:new Map(), objects:new Map()};
+  let crash = true;
+  const storage = async context => {
+    assert.deepEqual(context,{tenant:'t',model:'Object'});
+    return {
+      async stage(id) {
+        const parts = [];
+        return {
+          async write(chunk) { parts.push(chunk); },
+          async commit() { tables.stages.set(id,Buffer.concat(parts)); },
+          async close() {},
+        };
+      },
+      async promote(input) {
+        assert.deepEqual(Object.keys(input).sort(),['bytes','file','sha256','stage']);
+        const {stage,file,sha256} = input;
+        const stored = tables.objects.get(file) ?? tables.stages.get(stage);
+        assert.equal(digest(stored),sha256);
+        tables.objects.set(file,stored);
+        tables.stages.delete(stage);
+        if (crash) { crash=false; throw Error('lost provider reply'); }
+      },
+      async read({file,sha256}) {
+        assert.equal(digest(tables.objects.get(file)),sha256);
+        return chunks(tables.objects.get(file));
+      },
+      async discard(stages,file) {
+        for (const name of stages) tables.stages.delete(name);
+        tables.objects.delete(file);
+      },
+      async list() { return {stages:[...tables.stages.keys()],objects:[...tables.objects.keys()]}; },
+      async inspect(kind,name) {
+        const stored=tables[kind].get(name);
+        return {bytes:stored.length,sha256:digest(stored)};
+      },
+    };
+  };
+  const open = () => openObjectStore({engine:f.engine,identity:f.identity,keyring:f.keyring,
+    getRestoreFence:()=>f.fence,clock:()=>f.time,model:'Object',storage});
+  let objects = await open();
+  const {uploadToken} = await objects.begin(f.token,{id:'test',owner:'visible',operationId:'create',
+    bytes:bytes.length,sha256:digest(bytes)});
+  await objects.upload(f.token,uploadToken,chunks(bytes));
+  await assert.rejects(objects.finalize(f.token,{id:'test',operationId:'finish',uploadToken}),/lost provider reply/);
+  objects = await open();
+  assert.equal((await objects.reconcile()).activated,1);
+  assert.equal((await objects.checkFiles()).ready,1);
+  assert.deepEqual(await collect((await objects.download(f.token,'test')).stream),bytes);
+  await objects.remove(await f.login('admin'),{id:'test',operationId:'remove'});
+  assert.equal((await objects.reconcile()).cleaned,1);
+  assert.deepEqual(await objects.inspectFiles(),{stages:[],objects:[]});
 });

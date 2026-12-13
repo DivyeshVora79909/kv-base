@@ -10,6 +10,10 @@ const space = (kind, catalog, tenant) => `${kind}/${canonical(tenant)}/${catalog
 export const allRootsPrefix = (catalog, tenant) => space('root', catalog, tenant);
 export const allNodesPrefix = (catalog, tenant) => space('node', catalog, tenant);
 export const allIncomingPrefix = (catalog, tenant) => space('incoming', catalog, tenant);
+// Every owner can be probed independently. No counter is shared by writers.
+export const ownersPrefix = (catalog, tenant) => space('owner', catalog, tenant);
+export const ownerPrefix = (catalog, tenant, owner) => `${ownersPrefix(catalog,tenant)}${canonical(owner)}/`;
+export const ownerKey = (catalog, record) => ownerPrefix(catalog, record.tenant, record.owner) + canonical(record.id);
 export const allClaimsPrefix = (catalog, tenant) => space('claim', catalog, tenant);
 function scopeParts(catalog, scope) {
   scope = normalizeScope(catalog, scope);

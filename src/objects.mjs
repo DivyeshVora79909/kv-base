@@ -1,7 +1,4 @@
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
-import { constants } from 'node:fs';
-import { mkdir, lstat, chmod, open, rename, unlink, readdir } from 'node:fs/promises';
-import { isAbsolute, join } from 'node:path';
 import { resolveRequestAuthority, permitsRecord } from './authority.mjs';
 import { mutateAuthorizedInTransaction } from './authorized-mutate.mjs';
 import { validateRecord } from './catalog.mjs';
@@ -15,7 +12,7 @@ const maxObjectBytes = 256 * 1024 * 1024;
 export function objectModel() {
   return { schema: { type: 'object', additionalProperties: false, required: ['state', 'bytes', 'sha256'], properties: {
     state: { enum: ['pending', 'ready'] }, bytes: { type: 'integer', minimum: 0, maximum: maxObjectBytes }, sha256: { type: 'string', pattern: '^[a-f0-9]{64}$' },
-  } }, access: true };
+  } }, access: true, http: 'read', transitions:{field:'state',initial:['pending'],allow:{pending:['ready']}} };
 }
 
 function fields(value, allowed, required = allowed) {
@@ -28,24 +25,23 @@ const invalidGrant = () => fail('INVALID_OBJECT_GRANT', 'Object grant is not val
 const forbidden = () => fail('FORBIDDEN', 'Operation is not permitted');
 const filename = value => { if (typeof value !== 'string' || !/^[a-f0-9-]{36}$/.test(value)) fail('CORRUPT_OBJECT', 'Invalid private filename'); return value; };
 const metadata = (row, state) => ({ state, bytes: row.bytes, sha256: row.sha256 });
-async function syncDirectory(directory) { const handle = await open(directory, constants.O_RDONLY | constants.O_DIRECTORY); try { await handle.sync(); } finally { await handle.close(); } }
-async function absentUnlink(path) { try { await unlink(path); } catch (cause) { if (cause.code !== 'ENOENT') throw cause; } }
 
-/** Private local objects over one prepared source catalog. File I/O stays outside
- * engine transactions; private durable intents reconcile the file/DB boundary. */
+// Transactional object lifecycle. The trusted byte adapter receives opaque
+// upload and version IDs, sizes and hashes. It never receives a user token.
 export async function openObjectStore(configuration) {
-  fields(configuration, ['engine', 'identity', 'keyring', 'getRestoreFence', 'directory', 'model', 'clock', 'limits', 'onPhase'], ['engine', 'identity', 'keyring', 'getRestoreFence', 'directory', 'model']);
-  const { engine, identity, keyring, getRestoreFence, directory, model, clock = Date.now, onPhase = async () => {} } = configuration;
-  if (!engine?.store?.capabilities?.durable || identity?.tenant !== engine.tenant || !engine.catalog?.models[model]?.access || typeof identity?.authenticateBindingInTransaction !== 'function' || typeof keyring?.digest !== 'function' || typeof getRestoreFence !== 'function' || typeof clock !== 'function' || typeof onPhase !== 'function'
-    || typeof directory !== 'string' || !isAbsolute(directory) || directory.includes('\0')) fail('INVALID_OBJECT', 'Durable engine, current identity, custody and private directory required');
+  fields(configuration, ['engine','identity','keyring','getRestoreFence','storage','model','clock','limits','onPhase'],
+    ['engine','identity','keyring','getRestoreFence','storage','model']);
+  const {engine, identity, keyring, getRestoreFence, storage, model, clock = Date.now, onPhase = async () => {}} = configuration;
+  if (!engine?.store?.capabilities?.durable || identity?.tenant !== engine.tenant || !engine.catalog?.models[model]?.access
+      || typeof identity?.authenticateBindingInTransaction !== 'function' || typeof keyring?.digest !== 'function'
+      || ![getRestoreFence,storage,clock,onPhase].every(fn=>typeof fn==='function'))
+    fail('INVALID_OBJECT','Durable engine, current identity, custody and private storage required');
   fields(configuration.limits ?? {}, ['maxBytes', 'grantMs', 'uploadMs', 'maxUploads', 'maxAttempts', 'maxReconcile'], []);
   const limits = { maxBytes: 16 * 1024 * 1024, grantMs: 300_000, uploadMs: 30_000, maxUploads: 4, maxAttempts: 8, maxReconcile: 100, ...configuration.limits };
   if (!Object.values(limits).every(n => natural(n) && n > 0) || limits.maxBytes > maxObjectBytes) fail('INVALID_OBJECT', 'Invalid object work limits');
-  await mkdir(directory, { recursive: true, mode: 0o700 });
-  if (!(await lstat(directory)).isDirectory() || (await lstat(directory)).isSymbolicLink()) fail('INVALID_OBJECT', 'Private object directory required');
-  await chmod(directory, 0o700);
-  const stages = join(directory, 'stages'), objects = join(directory, 'objects');
-  for (const path of [stages, objects]) { await mkdir(path, { mode: 0o700 }).catch(cause => { if (cause.code !== 'EEXIST') throw cause; }); const info = await lstat(path); if (!info.isDirectory() || info.isSymbolicLink()) fail('INVALID_OBJECT', 'Private object subdirectory required'); await chmod(path, 0o700); }
+  const blobs = await storage({tenant:engine.tenant,model});
+  if (!['stage','promote','read','discard','list','inspect'].every(name=>typeof blobs?.[name]==='function'))
+    fail('INVALID_OBJECT','Incomplete object storage adapter');
   const tenant = engine.tenant, catalog = engine.catalog, prefix = `objects/v1/${canonical(tenant)}/`, rowsPrefix = prefix + 'row/';
   const rowKey = version => rowsPrefix + canonical(version), mapKey = source => prefix + 'source/' + canonical(source), grantKey = digest => prefix + 'grant/' + canonical(digest);
   const scope = (purpose, subject, fence) => ({ tenant, purpose, subject, revision: '1', ...(fence === undefined ? {} : { fence }) });
@@ -67,7 +63,7 @@ export async function openObjectStore(configuration) {
         if (value.finalize.receiptId !== prefix + 'finalize/' + canonical([value.version, value.finalize.operationId]) || canonical(value.finalize.binding) !== canonical(value.binding) || !new RegExp(`^${value.keyId}:[A-Za-z0-9_-]{43}$`).test(value.finalize.digest)) throw Error('Invalid finalize receipt');
       }
     } catch { fail('CORRUPT_OBJECT', 'Invalid private object protocol'); }
-    if (!value || value.protocol !== 'local-object-1' || value.tenant !== tenant || value.model !== model || !['pending', 'uploading', 'staged', 'finalizing', 'ready', 'aborted', 'tombstone', 'cleaned'].includes(value.status) || !natural(value.bytes) || value.bytes > limits.maxBytes || !/^[a-f0-9]{64}$/.test(value.sha256) || !natural(value.expiresAt) || !Array.isArray(value.attempts) || value.attempts.length > limits.maxAttempts) fail('CORRUPT_OBJECT', 'Invalid durable object');
+    if (!value || value.protocol !== 'object-2' || value.tenant !== tenant || value.model !== model || !['pending', 'uploading', 'staged', 'finalizing', 'ready', 'aborted', 'tombstone', 'cleaned'].includes(value.status) || !natural(value.bytes) || value.bytes > limits.maxBytes || !/^[a-f0-9]{64}$/.test(value.sha256) || !natural(value.expiresAt) || !Array.isArray(value.attempts) || value.attempts.length > limits.maxAttempts) fail('CORRUPT_OBJECT', 'Invalid durable object');
     filename(value.version); filename(value.file); id(value.id); id(value.owner); for (const attempt of value.attempts) filename(attempt);
     return value;
   }
@@ -101,7 +97,7 @@ export async function openObjectStore(configuration) {
       const occupied = await tx.get(sourceKey(tenant, fixed.id));
       if (occupied) { if (occupied.model !== model || !await permitsRecord(authority, occupied, 'update')) forbidden(); fail('OBJECT_EXISTS', 'Object source already exists'); }
       const authenticated = await identity.authenticateInTransaction(tx, token), uploadToken = `o1.${keyring.activeKey}.${randomBytes(32).toString('base64url')}`, parts = tokenParts(uploadToken);
-      const current = { protocol: 'local-object-1', version: randomUUID(), tenant, model, id: fixed.id, owner: fixed.owner, beginOperation: fixed.operationId, bytes: fixed.bytes, sha256: fixed.sha256, file: randomUUID(), status: 'pending', attempts: [], grantDigest: parts.digest, keyId: parts.keyId, binding: authenticated.binding, expiresAt: Math.min(now() + limits.grantMs, Number(authenticated.binding.expiresAt)) };
+      const current = { protocol: 'object-2', version: randomUUID(), tenant, model, id: fixed.id, owner: fixed.owner, beginOperation: fixed.operationId, bytes: fixed.bytes, sha256: fixed.sha256, file: randomUUID(), status: 'pending', attempts: [], grantDigest: parts.digest, keyId: parts.keyId, binding: authenticated.binding, expiresAt: Math.min(now() + limits.grantMs, Number(authenticated.binding.expiresAt)) };
       await mutateAuthorizedInTransaction(tx, catalog, context, [{ type: 'put', record: { id: current.id, tenant, model, owner: current.owner, createdAt: String(now()), data: metadata(current, 'pending') } }], { getAuthority });
       await tx.set(rowKey(current.version), current); await tx.set(mapKey(current.id), current.version); await tx.set(grantKey(parts.digest), current.version);
       return { id: current.id, uploadToken, expiresAt: String(current.expiresAt) };
@@ -126,7 +122,7 @@ export async function openObjectStore(configuration) {
         attempt = randomUUID(); const next = { ...previous, status: 'uploading', attempts: [...previous.attempts, attempt], upload: { file: attempt, leaseUntil: Math.min(now() + limits.uploadMs, previous.expiresAt) } };
         await tx.set(rowKey(next.version), next); return next;
       }, { beforeCommit: () => fenceHook(claimBinding)() });
-      handle = await open(join(stages, attempt), constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+      handle = await blobs.stage(attempt);
       iterator = stream[Symbol.asyncIterator](); const hash = createHash('sha256'); let bytes = 0;
       const expired = new Promise((_, reject) => { timeout = setTimeout(() => reject(Object.assign(Error('Upload deadline exceeded'), { code: 'OBJECT_TIMEOUT' })), limits.uploadMs); });
       while (true) {
@@ -134,10 +130,13 @@ export async function openObjectStore(configuration) {
         if (!(next.value instanceof Uint8Array) || next.value.buffer instanceof SharedArrayBuffer) fail('INVALID_OBJECT', 'Object chunks require private bytes');
         const chunk = Buffer.from(next.value); bytes += chunk.length;
         if (bytes > current.bytes || bytes > limits.maxBytes) fail('OBJECT_SIZE', 'Object byte limit exceeded');
-        hash.update(chunk); let offset = 0; while (offset < chunk.length) { const result = await handle.write(chunk, offset, chunk.length - offset); if (!result.bytesWritten) fail('OBJECT_STORAGE', 'Object write made no progress'); offset += result.bytesWritten; }
+        hash.update(chunk);
+        await handle.write(chunk);
       }
       clearTimeout(timeout); if (bytes !== current.bytes || hash.digest('hex') !== current.sha256) fail('OBJECT_DIGEST', 'Object bytes do not match their declaration');
-      await handle.sync(); await handle.close(); handle = undefined; await syncDirectory(stages); await phase('upload:staged-file', current);
+      await handle.commit();
+      handle = undefined;
+      await phase('upload:staged-file', current);
       await engine.transact(async tx => {
         const latest = await lookupGrant(tx, token, uploadToken);
         if (latest.status !== 'uploading' || latest.upload.file !== attempt || latest.upload.leaseUntil <= now()) invalidGrant();
@@ -146,37 +145,14 @@ export async function openObjectStore(configuration) {
       completed = true; await phase('upload:staged', current); return { staged: true, bytes: current.bytes, sha256: current.sha256 };
     } catch (cause) {
       if (!completed && attempt && cause.code !== 'COMMIT_UNKNOWN') {
-        await handle?.close().catch(() => {}); handle = undefined; await absentUnlink(join(stages, attempt)).catch(() => {});
+        await handle?.close().catch(() => {});
+        handle = undefined;
+        await blobs.discard([attempt]).catch(() => {});
         if (current) await engine.transact(async tx => { const latest = row(await tx.get(rowKey(current.version))); if (latest.status === 'uploading' && latest.upload.file === attempt) { const next = { ...latest, status: 'pending' }; delete next.upload; await tx.set(rowKey(next.version), next); } }).catch(() => {});
       } throw cause;
     } finally { clearTimeout(timeout); await handle?.close().catch(() => {}); if (!completed) { stream.destroy?.(); void iterator?.return?.().catch?.(() => {}); } uploads--; }
   }
-  async function verifyFile(path, current) {
-    const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-    try {
-      const info = await handle.stat(); if (!info.isFile() || info.size !== current.bytes) fail('OBJECT_DIGEST', 'Persisted object size differs');
-      const hash = createHash('sha256'), buffer = Buffer.alloc(64 * 1024); let offset = 0;
-      while (offset < current.bytes) { const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, current.bytes - offset), offset); if (!bytesRead) fail('OBJECT_DIGEST', 'Persisted object is truncated'); hash.update(buffer.subarray(0, bytesRead)); offset += bytesRead; }
-      if (hash.digest('hex') !== current.sha256) fail('OBJECT_DIGEST', 'Persisted object digest differs');
-    } finally { await handle.close(); }
-  }
-  async function promote(current) {
-    const target = join(objects, filename(current.file));
-    try { await verifyFile(target, current); }
-    catch (cause) {
-      if (cause.code !== 'ENOENT') throw cause;
-      const stage = join(stages, filename(current.stage));
-      try { await verifyFile(stage, current); await rename(stage, target); }
-      catch (stageError) {
-        if (stageError.code !== 'ENOENT') throw stageError;
-        // Another driver may have atomically moved the stage after our first
-        // destination read. Absence is safe only after checking that exact file.
-        await verifyFile(target, current);
-      }
-    }
-    await chmod(target, 0o400); const handle = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW); try { await handle.sync(); } finally { await handle.close(); }
-    await syncDirectory(objects); await syncDirectory(stages); await verifyFile(target, current); await phase('finalize:promoted', current);
-  }
+
   async function driveFinalize(current) {
     const state = await engine.read(async tx => {
       const latest = row(await tx.get(rowKey(current.version)));
@@ -184,7 +160,9 @@ export async function openObjectStore(configuration) {
       await authorized(tx, latest.finalize.binding, latest, latest.status === 'ready' ? 'read' : 'update', { pending: latest.status !== 'ready' }); return latest.status;
     });
     if (state === 'ready') { const receipt = await engine.getReceipt(current.finalize.receiptId); if (!receipt || receipt.digest !== current.finalize.digest) fail('CORRUPT_OBJECT', 'Ready object lacks original receipt'); return cloneData(receipt.result); }
-    await promote(current);
+    const {stage,file,bytes,sha256} = current;
+    await blobs.promote({stage,file,bytes,sha256});
+    await phase('finalize:promoted', current);
     return engine.transact(async tx => {
       const latest = row(await tx.get(rowKey(current.version)));
       if (latest.status !== 'finalizing' || canonical(latest.finalize) !== canonical(current.finalize) || await tx.get(mapKey(latest.id)) !== latest.version) invalidGrant();
@@ -245,12 +223,12 @@ export async function openObjectStore(configuration) {
       if (!source || source.model !== model || !await permitsRecord(authority, source, 'read')) forbidden();
       if (latest.status !== 'ready' || canonical(source.data) !== canonical(metadata(latest, 'ready'))) fail('OBJECT_NOT_READY', 'Object is not ready'); return latest;
     });
-    const path = join(objects, filename(current.file)); await verifyFile(path, current); const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-    return { bytes: current.bytes, sha256: current.sha256, stream: handle.createReadStream({ autoClose: true }) };
+    const {file,bytes,sha256} = current;
+    return {bytes, sha256, stream:await blobs.read({file,bytes,sha256})};
   }
   async function cleanup(current) {
-    for (const attempt of current.attempts) await absentUnlink(join(stages, filename(attempt)));
-    await absentUnlink(join(objects, filename(current.file))); await syncDirectory(stages); await syncDirectory(objects); await phase('cleanup:deleted', current);
+    await blobs.discard([...current.attempts],current.file);
+    await phase('cleanup:deleted', current);
     await engine.transact(async tx => { const latest = row(await tx.get(rowKey(current.version))); if (['tombstone', 'aborted'].includes(latest.status)) { await tx.set(rowKey(latest.version), { ...latest, status: 'cleaned' }); await tx.delete(grantKey(latest.grantDigest)); } });
   }
   async function reconcile(options = {}) {
@@ -276,7 +254,7 @@ export async function openObjectStore(configuration) {
         }
       }
       if (['aborted', 'tombstone'].includes(current.status)) { await cleanup(current); result.cleaned++; } else if (['pending', 'uploading', 'staged', 'finalizing'].includes(current.status)) result.pending++;
-      else if (current.status === 'ready') { for (const attempt of current.attempts) await absentUnlink(join(stages, filename(attempt))); await syncDirectory(stages); }
+      else if (current.status === 'ready') await blobs.discard([...current.attempts]);
     } return result;
   }
   async function checkFiles(options = {}) {
@@ -325,16 +303,12 @@ export async function openObjectStore(configuration) {
     for (const current of byVersion.values()) if (current.status === 'ready' && !expected.has(current.file)) fail('OBJECT_FILE_INTEGRITY', 'Ready object has no current source');
     const names = await inspectFiles(), manifest = []; let bytes = 0;
     if (names.stages.length + names.objects.length > caps.maxFiles) fail('WORK_LIMIT', 'Object file check budget exceeded');
-    for (const [kind, directory, known] of [['stages', stages, stagesKnown], ['objects', objects, objectsKnown]]) for (const name of names[kind]) {
+    for (const [kind, known] of [['stages', stagesKnown], ['objects', objectsKnown]]) for (const name of names[kind]) {
       filename(name); if (!known.has(name)) fail('OBJECT_FILE_INTEGRITY', 'Unrecognized private object file');
-      const path = join(directory, name), info = await lstat(path, { bigint: true });
-      if (!info.isFile() || info.isSymbolicLink() || info.size > BigInt(caps.maxBytes - bytes)) fail(info.size > BigInt(caps.maxBytes - bytes) ? 'WORK_LIMIT' : 'OBJECT_FILE_INTEGRITY', 'Invalid or excessive private file');
-      const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW), hash = createHash('sha256'), buffer = Buffer.alloc(64 * 1024); let offset = 0;
-      try {
-        while (offset < Number(info.size)) { const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, Number(info.size) - offset), offset); if (!bytesRead) fail('OBJECT_FILE_INTEGRITY', 'Private file is truncated'); hash.update(buffer.subarray(0, bytesRead)); offset += bytesRead; }
-        const final = await handle.stat({ bigint: true }); if (final.ino !== info.ino || final.size !== info.size || final.mtimeNs !== info.mtimeNs || final.ctimeNs !== info.ctimeNs) fail('OBJECT_STATE_CHANGED', 'Private file changed during checking');
-      } finally { await handle.close(); }
-      const sha256 = hash.digest('hex'); bytes += offset;
+      const {bytes:offset,sha256} = await blobs.inspect(kind,name,caps.maxBytes-bytes);
+      if (!natural(offset) || !/^[0-9a-f]{64}$/.test(sha256)) fail('OBJECT_FILE_INTEGRITY','Invalid storage facts');
+      bytes += offset;
+      if (bytes > caps.maxBytes) fail('WORK_LIMIT','Object byte budget exceeded');
       if (kind === 'objects' && expected.has(name)) { const fact = expected.get(name); if (fact.bytes !== offset || fact.sha256 !== sha256) fail('OBJECT_FILE_INTEGRITY', 'Ready bytes differ from source facts'); expected.delete(name); }
       manifest.push({ kind, name, bytes: offset, sha256 });
     }
@@ -349,6 +323,6 @@ export async function openObjectStore(configuration) {
     if (fingerprint([before.sources, before.stored, before.mappings]) !== fingerprint([after.sources, after.stored, after.mappings]) || canonical(names) !== canonical(await inspectFiles())) fail('OBJECT_STATE_CHANGED', 'Object inventory changed during checking');
     return { sources: before.selected.length, rows: before.stored.length, ready: before.selected.filter(source => source.data.state === 'ready').length, totalBytes: bytes, scannedKeys: before.scannedKeys + after.scannedKeys, files: manifest };
   }
-  async function inspectFiles() { return { stages: (await readdir(stages)).sort(), objects: (await readdir(objects)).sort() }; }
+  const inspectFiles = () => blobs.list();
   return Object.freeze({ tenant, model, begin, upload, finalize, remove, transfer, status, download, reconcile, inspectFiles, checkFiles });
 }

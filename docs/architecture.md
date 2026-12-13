@@ -262,8 +262,10 @@ administrator marker protects enrollment and grants no resource actions.
 Authorized writes recheck owners and supplied references with current authority
 after settlement. Raw writes and repairs remain privileged.
 
-Durable authority stores one row per principal, direct parent IDs, a child
-entry per edge and one downward entry per reachable pair. Each entry counts
+Durable authority uses an ordinary private Principal model. Its typed parent
+array produces the reverse entries, including each position, through the
+same transaction and checker as business models. The graph algorithm adds
+one downward entry per reachable pair. Each such entry counts
 the immediate children through which that descendant can be reached. Suppose
 two groups lead to Alice. Removing the first path changes two to one. Higher
 ancestors still reach Alice. Only zero to one or one to zero changes propagate.
@@ -275,7 +277,12 @@ A point check needs the actor and direct parents, then at most one pair lookup
 per distinct descendant in that scope. Enumerating owners reads the actor's
 descendant prefix. This saves traversal on reads at the cost of extra storage,
 up to quadratic in the number of principals. Rewiring can touch many ancestor
-and descendant pairs. Removing a principal also checks for owned records.
+and descendant pairs. Removing a principal probes an owner prefix with a
+one-key limit. Every source has one marker identified by owner and source
+ID in the active generation. An insert already protects the source ID.
+Transfers delete the old marker and write the new one. Unchanged owners
+require no marker edits. Inventory checks and rebuilds derive the markers
+again from sources. This avoids a shared counter and a tenant source scan.
 Full audits and large graph changes have to fit the adapter transaction limits.
 
 For ordered queries with equalities, the planner compares compatible, complete
@@ -337,17 +344,41 @@ leases stay transactional. Dispatch orders a bounded page by time and priority,
 then rechecks the source in the lease or application transaction. Unknown
 provider outcomes continue through the existing recovery protocol.
 
-The host may register and drain groups at runtime or provide a complete
-directory during reconciliation. A failed discovery retains its previous
-registrations. An unreadable tenant drops out until refreshed. One host can
-share the scheduler across tenant runtimes. Each runtime keeps its own
-storage, credentials, listener and shutdown boundary.
+In the shared host, a directory is the ordered primary index of private
+Tenant records. A scoped transaction prefixes point and range operations.
+The directory, principal records, credentials and initial business data
+commit together under one store transaction. A registration hint follows
+commit. A crash before that hint delays scheduling until reconciliation.
+There is no tenant registry in the client and no durable cross-tenant queue.
+
+Discovery reads the directory in pages of 128 and opens runtimes with
+bounded concurrency. It enumerates configured partitions and reads their
+roots. Its cost grows with tenants and subscribed partitions, including empty
+ones. A truncated directory read retains the last complete registrations.
+An individual configuration failure leaves that tenant out until recovery.
+A dedicated runtime can still use an external scheduler and its own store.
 
 Two built-in volatile trees order roots globally and per resource. A separate
 host projection can map each nonempty root into additional declared indexes
 with independent dimensions, orderings and summaries. Changes to custom
 aggregates refresh these projections even when count and due time stay fixed.
-No durable cross-tenant root or per-task copy is required.
+The primary order uses the earliest eligible time, a configurable tuple of
+integer ranks and a rotating tie breaker. This keeps a complete ready prefix
+for the demand calculation and preserves wakeups for future jobs.
+
+An authored record may participate only while its state matches a condition.
+The local worker rechecks the row and changes job and domain records in one
+transaction. Provider effects use the same queue but need durable lease and
+result evidence across a network call. Both use declared state transitions.
+
+Admission uses an ordinary time-ordered sum per quota partition. Each charge
+has positive weight. A strict suffix after the earliest new timestamp must
+contain exactly the later charges from this batch. Then one range fold per
+distinct endpoint and duration checks the tightest new cap. A charge stays
+in the index after delivery. A full audit uses sorted source rows and prefix
+sums. Separate commits can share a timestamp. Checking the smallest remaining
+allowance first verifies that at least one valid order exists. The snapshot
+cannot recover the actual order of those commits or past state transitions.
 
 Commit signals mark affected roots. A serialized refresh consumes a snapshot
 of those marks before reading. Signals arriving during refresh stay pending.
@@ -476,6 +507,11 @@ then commits one-use proof consumption with sealed original session issuance.
 Failed original or recovery guesses consume the same bounded allowance. Delivery
 does not grant authority: each session still uses the current owner graph.
 
+A byte storage adapter handles exclusive staging, publication, verified
+reads, inventory and deletion. It receives opaque names and byte facts.
+The local adapter syncs both directories around a rename. The lifecycle
+owns authorization and recovery, including an unknown promotion result.
+
 D4 separates public Object source facts from private file/version/grant evidence,
 using the same catalog and source mutation path. A file can be staged/promoted before
 ready publication; durable finalize intent and current issuing-session authority
@@ -487,9 +523,9 @@ with the complete private filesystem and detects concurrent changes. Filesystem
 hashing, reconciliation and protected scans are metered proportional work.
 
 The HTTP service exposes fixed host routes, current Bearer authority and selected
-publication contracts, with finite input/output/admission/time limits. A trusted
-model allowlist governs reads and a smaller authored allowlist governs generic
-writes. Anonymous proof endpoints are explicit host composition. Secret keys,
+publication contracts, with finite input/output/admission/time limits. The
+prepared model controls generic reads and writes through its `http` declaration.
+Grant checks continue inside the authenticated transaction. Anonymous proof endpoints are explicit host composition. Secret keys,
 context, transports, worker controls, raw transactions and inspection stay imports.
 Private error details and reader counters are never response fields. The service
 uses concurrent FoundationDB transactions; it adds no global write queue.

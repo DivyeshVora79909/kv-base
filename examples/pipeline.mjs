@@ -14,11 +14,11 @@ const index = (partitionFields, publication) => ({ version: '1', partitionFields
 /** One ordinary prepared catalog serves business, object and private delivery work. */
 export function pipelineDefinition(operations) {
   return { name: 'ledger-object-proof', version: '1', models: {
-    Ledger: { schema: { type: 'object', additionalProperties: false, properties: { name: { type: 'string' } }, required: ['name'] }, access: true,
+    Ledger: { schema: { type: 'object', additionalProperties: false, properties: { name: { type: 'string' } }, required: ['name'] }, access: true, http: 'write',
       indexes: [index(['ledger'], { anchorPartition: 0, aggregates: ['balance'] }), index(['ledger', 'owner'])] },
     Entry: { schema: { type: 'object', additionalProperties: false, properties: {
       ledgerId: { type: 'string', minLength: 1 }, at: integer, sequence: integer, amount: integer, attachment: { type: 'string', minLength: 1 },
-    }, required: ['ledgerId', 'at', 'sequence', 'amount'] }, access: true,
+    }, required: ['ledgerId', 'at', 'sequence', 'amount'] }, access: true, http: 'write',
       references: [reference('ledger', 'ledgerId', 'Ledger'), reference('attachment', 'attachment', 'Object')], memberships: [
         { slot: 'balance', index: ledgerIndex, partition: [field('ledgerId')], order: [field('at'), field('sequence')], inputs: { amount: field('amount') }, onMissing: 'reject' },
         { slot: 'owner', index: ownerIndex, partition: [field('ledgerId'), { header: 'owner' }], order: [field('at'), field('sequence')], inputs: { amount: field('amount') }, onMissing: 'reject' },

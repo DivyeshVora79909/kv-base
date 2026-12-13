@@ -126,11 +126,26 @@ export function prepareCatalog(definition, { monoids = standardMonoids, validato
     views[id] = { ...spec, contract: contracts[spec.contract], contractId: spec.contract };
   }
   for (const [id, spec] of Object.entries(object(declaration.models, 'Models'))) {
-    keysOnly(spec, ['schema','references','uniqueness','memberships','managed','calculations','dependencies','access','indexes'], 'Model');
+    keysOnly(spec, ['schema','references','uniqueness','memberships','managed','calculations','dependencies','access','indexes','transitions','http'], 'Model');
     if (!emptyDeferred(spec.dependencies)) fail('dependencies are unsupported in JS-P3b.1');
     if (spec.managed !== undefined && typeof spec.managed !== 'boolean') fail('Model managed must be a boolean');
     if (own(spec, 'access') && spec.access !== true) fail('Use access: true to enable authorized operations');
     const managed = spec.managed ?? false;
+    if (spec.http !== undefined && (!spec.access || managed || !['read','write'].includes(spec.http)))
+      fail('HTTP exposure requires an accessible authored model');
+    if (spec.transitions !== undefined) {
+      const rule = spec.transitions;
+      keysOnly(rule, ['field','initial','allow'], 'State transitions');
+      name(rule.field, 'State field');
+      const states = spec.schema.properties[rule.field]?.enum;
+      if (managed || rule.field === 'redacted' || !spec.schema.required?.includes(rule.field)
+        || !Array.isArray(states) || states.some(state => typeof state !== 'string'))
+        fail('Transitions require a required string enum');
+      const subset = list => Array.isArray(list) && new Set(list).size===list.length && list.every(value => states.includes(value));
+      if (!subset(rule.initial) || !rule.initial.length) fail('Invalid initial states');
+      for (const [from, to] of Object.entries(object(rule.allow, 'Allowed transitions')))
+        if (!states.includes(from) || !subset(to)) fail('Unknown transition state');
+    }
     const calculationDeclarations = spec.calculations ?? [];
     if (spec.calculations === null) fail('Model calculations must be an array');
     slots(calculationDeclarations, 'calculation');
@@ -159,9 +174,33 @@ export function prepareCatalog(definition, { monoids = standardMonoids, validato
     }
     for (const unique of uniqueness) { keysOnly(unique, ['slot','fields'], 'Uniqueness'); if (!Array.isArray(unique.fields) || !unique.fields.length) fail('Uniqueness requires fields'); unique.fields.forEach(value => selector(spec, value)); }
     for (const membership of memberships) {
-      keysOnly(membership, ['slot','view','partition','order','inputs','onMissing'], 'Membership');
+      keysOnly(membership, ['slot','view','partition','order','inputs','onMissing','when','window'], 'Membership');
       const view = views[membership.view]; if (!view) fail(`Unknown view ${membership.view}`);
       const contract = view.contract;
+      if (membership.when !== undefined) {
+        const {when} = membership;
+        keysOnly(when, ['field','in'], 'Membership condition');
+        selector(spec,{field:when.field});
+        const values = spec.schema.properties[when.field]?.enum;
+        if (managed || !Array.isArray(when.in) || !when.in.length || new Set(when.in).size!==when.in.length ||
+            when.in.some(v => typeof v !== 'string' || (values && !values.includes(v))))
+          fail('Invalid membership condition');
+      }
+      if (membership.window !== undefined) {
+        const rule = membership.window;
+        keysOnly(rule, ['aggregate','max','duration','optional'], 'Admission window');
+        if (managed || membership.when || membership.onMissing !== 'reject' ||
+            contract.order.length !== 1 || contract.order[0] !== 'integer' ||
+            contract.aggregates[rule.aggregate]?.monoid !== 'sum' || monoids.sum !== standardMonoids.sum ||
+            (rule.optional !== undefined && typeof rule.optional !== 'boolean'))
+          fail('Admission windows require a complete time ordering and sum');
+        for (const value of [rule.duration,rule.max]) {
+          if (!value || value.path || (!own(value,'field') && !own(value,'constant'))) fail('Expected a direct limit value');
+          selector(spec, value, 'integer', declaration.models, allowsType);
+          if (own(value,'constant') && BigInt(value.constant) < (value === rule.duration ? 1n : 0n))
+            fail('Invalid admission window bounds');
+        }
+      }
       if (!Array.isArray(membership.partition) || membership.partition.length !== contract.partition.length) fail('Wrong partition arity');
       membership.partition.forEach((value, index) => selector(spec, value, contract.partition[index], declaration.models, allowsType));
       if (Array.isArray(contract.order)) {
@@ -171,6 +210,8 @@ export function prepareCatalog(definition, { monoids = standardMonoids, validato
       object(membership.inputs, 'Membership inputs');
       if (Object.keys(membership.inputs).length !== Object.keys(contract.inputs).length || Object.keys(membership.inputs).some(key => !own(contract.inputs, key))) fail('Membership input mismatch');
       for (const [key, expected] of Object.entries(contract.inputs)) selector(spec, membership.inputs[key], expected, declaration.models, allowsType);
+      if (membership.window && [...membership.partition, ...membership.order, ...Object.values(membership.inputs)].some(s=>s.path))
+        fail('Charges must use local immutable inputs');
       if (!['reject', 'skip'].includes(membership.onMissing)) fail('Membership requires onMissing policy');
     }
     // Compile structural owner reads once. A role on the referenced parent or
@@ -190,11 +231,13 @@ export function prepareCatalog(definition, { monoids = standardMonoids, validato
       for (const selector of [...binding.partition, ...[binding.order].flat(), ...Object.values(binding.inputs)])
         if (selector.path) pathSelectors.set(canonical(selector), selector);
     }
-    models[id] = { ...spec, ownerPlans, paths:[...pathSelectors.values()], access: spec.access ?? null, managed, calculations: compiledCalculations, references, uniqueness, memberships, validate };
+    models[id] = { ...spec, windows:memberships.filter(m => m.window), ownerPlans, paths:[...pathSelectors.values()], access: spec.access ?? null, managed, calculations: compiledCalculations, references, uniqueness, memberships, validate };
   }
   const viewBindings = new Map();
   for (const model of Object.values(models)) for (const {view} of model.memberships)
     viewBindings.set(view, (viewBindings.get(view) ?? 0) + 1);
+  for (const model of Object.values(models)) for (const binding of model.windows)
+    if (viewBindings.get(binding.view)!==1) fail('Admission windows require a dedicated charge index');
   // Only a complete, dedicated scalar dimension proves exactly the incoming
   // relation. Shared/opening rows, path aliases and skipped projections cannot.
   const reverseViews = Object.create(null), incomingModels = new Set();
@@ -204,7 +247,7 @@ export function prepareCatalog(definition, { monoids = standardMonoids, validato
       continue;
     }
     const binding = model.memberships.find(m => m.slot === ref.reverseSlot);
-    if (ref.many || !binding || binding.onMissing !== 'reject' || !indexes[binding.view]
+    if (ref.many || !binding || binding.when || binding.onMissing !== 'reject' || !indexes[binding.view]
       || binding.partition.length !== 1 || binding.partition[0].field !== ref.field || binding.partition[0].path
       || views[binding.view].contract.partition[0] !== 'id' || viewBindings.get(binding.view) !== 1)
       fail('Reverse slot requires a dedicated, complete scalar reference partition');
@@ -219,7 +262,7 @@ export function prepareCatalog(definition, { monoids = standardMonoids, validato
       index.publication={tenantResource:true,aggregates:Object.keys(index.aggregates)};
     }
   }
-  const representationVersion = 3;
+  const representationVersion = 4;
   const hasReferencePaths = Object.values(models).some(model => model.paths.length);
   const identity = fingerprint({ representationVersion, declaration, monoids: usedMonoids, validators: usedValidators, ...(Object.keys(usedCalculations).length ? { calculations: usedCalculations } : {}) });
   for (const [id, view] of Object.entries(views)) view.identity = fingerprint({ catalog: identity, view: id });
@@ -241,6 +284,7 @@ export function validateRecord(prepared, record) {
 export function projectRecord(prepared, input, sources = new Map()) {
   const record = validateRecord(prepared, input), result = [];
   for (const membership of prepared.models[record.model].memberships) {
+    if (membership.when && !membership.when.in.includes(record.data[membership.when.field])) continue;
     const contract = prepared.views[membership.view].contract;
     let missing = false;
     const read = (selector, expected) => { const selected = selectPath(prepared, record, selector, sources); if (!selected.present) { missing = true; return undefined; } return decodeDomain(expected, selected.value); };

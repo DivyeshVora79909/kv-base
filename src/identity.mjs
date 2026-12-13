@@ -175,11 +175,12 @@ export function createIdentity(configuration) {
     return { token, expiresAt };
   }
 
-  async function initialize(input) {
+  async function initialize(input, setup) {
+    if (setup!==undefined && typeof setup!=='function') fail('INVALID_IDENTITY','Expected a trusted enrollment callback');
     fields(input, ['policy', 'credentials']); assertJson(input);
     const fixed = cloneData(input), preparedAuthority = prepareAuthority(catalog, fixed.policy);
     if (fixed.policy.tenant !== tenant || !Array.isArray(fixed.credentials) || !fixed.credentials.length) fail('INVALID_IDENTITY', 'Invalid enrollment scope');
-    const seen = new Set(), prepared = [];
+    const currentFence = await fence(), seen = new Set(), prepared = [];
     const actors=new Set(fixed.policy.principals.filter(p=>p.kind==='user' && p.active).map(p=>p.id));
     for (const entry of fixed.credentials) {
       fields(entry, ['actor', 'password']); id(entry.actor);
@@ -190,8 +191,9 @@ export function createIdentity(configuration) {
     return engine.transact(async tx => {
       for (const value of prepared) await tx.set(credentialKey(value.actor), value);
       await graphStore.initialize(tx,preparedAuthority);
+      if (setup) await setup(tx);
       return { enrolled: prepared.length };
-    });
+    }, { beforeCommit: commitFence(currentFence) });
   }
   async function enroll(input) {
     fields(input,['principal','password']); assertJson(input);

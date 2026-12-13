@@ -11,7 +11,7 @@ const witness=(name,run)=>test(name,{skip},run);
 async function runtime(f){
  const opened=await f.openStore(),descriptor={version:'1',clusterFile:f.clusterFile,prefix:opened.prefix,objectRoot:join(f.directory,'hosted-objects'),tenant:'t',catalogIdentity:f.catalog.identity,incarnation:'incarnation-hosted'},deploymentFile=join(f.directory,'hosted.json');
  await writeFile(deploymentFile,JSON.stringify(descriptor),{mode:0o600});
- return openSelfHosted({descriptor,deploymentFile,catalog:f.catalog,storage:opened.store,keys:{old:Buffer.alloc(32,7)},activeKey:'old',logins:{reader:'reader'},contacts:{reader:{email:'reader@example.test'}},channels:{email:{provider:'brevo',credentialId:'credential',credentialRevision:'1',from:'sender@example.test'}},providers:f.providers,publicModels:['Object','Message'],passwordPolicy:{N:1024,sessionMs:1000000},clock:()=>f.time});
+ return openSelfHosted({descriptor,deploymentFile,catalog:f.catalog,storage:opened.store,keys:{old:Buffer.alloc(32,7)},activeKey:'old',logins:{reader:'reader'},contacts:{reader:{email:'reader@example.test'}},channels:{email:{provider:'brevo',credentialId:'credential',credentialRevision:'1',from:'sender@example.test'}},providers:f.providers,passwordPolicy:{N:1024,sessionMs:1000000},clock:()=>f.time});
 }
 
 witness('D5 independent quiesce stops a drain whose descriptor fence check was already waiting',async t=>{

@@ -189,7 +189,7 @@ test('potential composite matches and ties agree with independently declared out
 
 test('representation identities reject incompatible state atomically',async()=>{
   const {catalog}=fixture(),store=createMemoryStore();
-  assert.equal(catalog.representationVersion,3);
+  assert.equal(catalog.representationVersion,4);
   await store.transact(tx=>tx.set(catalogKey('t'),'pre-tuple-v1'));
   const before=await store.read(tx=>tx.scan());
   await assert.rejects(mutate(store,catalog,'t',[put(fact('x','g',1,1))]),{code:'CATALOG_MISMATCH'});

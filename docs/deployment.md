@@ -6,6 +6,19 @@ concurrent. SQLite is an optional serialized engine adapter. The reusable APIs a
 specified in [api.md](api.md); gates and actual limits are in
 [checkpoints.md](checkpoints.md) and the [handoff](../CONTEXT.md).
 
+For a shared listener and store, use the [tenant host](api.md#one-host-for-many-tenants).
+Use one catalog and a private object namespace for each tenant's files.
+Enroll tenants through `host.create`. A restart uses the persisted directory.
+Keep provider keys separate per tenant. Make `getRestoreFence` read a value
+outside the database that changes after a restore. Reopen the host after
+rotating it. Start discovery before directing traffic to the listener.
+The operator supplies key custody, TLS, process limits and store shutdown.
+
+The dedicated `openSelfHosted` runtime below owns a single deployment
+descriptor, its local files and the backup and restoration procedure.
+That procedure has only been verified for a dedicated runtime with local
+storage. It does not capture a shared host or remote objects.
+
 Start with a fresh namespace and the same catalog on each subsequent open.
 Use Node 24+ and the locked dependencies (`npm ci`). Local verification uses
 Node 24.22.1, FoundationDB npm binding 2.0.1, API 720 and client/server 7.3.81.
@@ -66,7 +79,7 @@ restart checks readiness and the restore fence. Pass `audit:true` to `start`
 for full graph, source and file checks before ingress. Optional
 [signed webhooks](api.md#authenticated-webhook-inbox) share the same workers.
 
-To pool workers, start one `createRootScheduler` in a trusted host. Open one
+To pool workers across dedicated deployments, start one `createRootScheduler` in a trusted host. Open one
 runtime per tenant with its own descriptor, credentials and listener. Pass
 `scheduler` to each runtime's `start` and set worker budgets and intervals
 on the shared scheduler. Close the runtimes before stopping that scheduler.
@@ -84,7 +97,7 @@ Increase these declared budgets before growth reaches them; native transaction
 lifetime, total memory and full engine checks remain separate limits.
 
 Expose the loopback service through the host's chosen TLS proxy and keep one active
-write ingress. Public routes use Bearer sessions, fixed model allowlists and
+write ingress. Public routes use Bearer sessions, model `http` declarations and
 published summaries. Operator error logging receives sanitized codes. Browser
 Origin requests are outside the current service contract. The concrete fake
 Resend/Brevo transports support local pipeline tests; live delivery requires real

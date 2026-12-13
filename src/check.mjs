@@ -1,7 +1,7 @@
 import { sourceOracle } from './oracle.mjs';
 import { checkReactive } from './check-reactive.mjs';
 import { canonical, decodeDomain, fail } from './values.mjs';
-import { catalogKey, sourcePrefix, sourceKey, rootKey, nodeKey, occurrenceToken, allRootsPrefix, allNodesPrefix, allIncomingPrefix, allClaimsPrefix, incomingKey, claimKey } from './keys.mjs';
+import { ownerKey, ownersPrefix, catalogKey, sourcePrefix, sourceKey, rootKey, nodeKey, occurrenceToken, allRootsPrefix, allNodesPrefix, allIncomingPrefix, allClaimsPrefix, incomingKey, claimKey } from './keys.mjs';
 
 const ensure = (condition, message) => { if (!condition) fail('INTEGRITY', message); };
 const same = (a, b) => canonical(a) === canonical(b);
@@ -10,7 +10,43 @@ function inventory(actual, expected, label) {
   for (const [key, value] of expected) ensure(actual.has(key) && same(actual.get(key), value), `${label} entry ${key}`);
 }
 
-/** Complete active-generation check from source facts; deliberately O(total rows). */
+// Verify budgets from the flat, sorted source inventory. Committed rows
+// do not encode the order of separate admissions at one timestamp. The
+// tightest remaining allowance must be satisfiable first, then the next.
+function checkCharges(members, sources, {aggregate, max, duration, optional}) {
+  const prefix = [0n];
+  for (let start = 0; start < members.length;) {
+    const now = members[start].order[0], capped = [];
+    let end = start;
+    while (end < members.length && members[end].order[0] === now) {
+      const {sourceId, contributions} = members[end++];
+      const data = sources.get(sourceId).data, weight = contributions[aggregate];
+      ensure(weight > 0n, 'Invalid charge');
+      prefix.push(prefix.at(-1) + weight);
+      const bound = max.constant ?? data[max.field];
+      if (optional && bound === undefined) continue;
+      const span = decodeDomain('integer', duration.constant ?? data[duration.field]);
+      ensure(span > 0n, 'Invalid charge duration');
+      let lo = 0, hi = start;
+      while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (members[mid].order[0] <= now - span) lo = mid + 1;
+        else hi = mid;
+      }
+      const remaining = decodeDomain('integer', bound) - (prefix[start] - prefix[lo]);
+      capped.push({remaining, weight});
+    }
+    let total = 0n;
+    capped.sort((a,b) => a.remaining < b.remaining ? -1 : a.remaining > b.remaining ? 1 : 0);
+    for (const {remaining, weight} of capped) {
+      total += weight;
+      ensure(total <= remaining, 'Window limit exceeded');
+    }
+    start = end;
+  }
+}
+
+/** Complete source inventory, including independent sorting of each index. */
 export async function checkStore(store, catalog, tenant) {
   decodeDomain('id', tenant);
   return store.read(async tx => {
@@ -20,6 +56,8 @@ export async function checkStore(store, catalog, tenant) {
     for (const { key, value } of sources) ensure(value.tenant === tenant && key === sourceKey(tenant, value.id), 'Source storage identity');
     const expected = sourceOracle(catalog, sources.map(row => row.value));
     const load = async prefix => new Map((await tx.scan({ prefix })).map(row => [row.key, row.value]));
+    inventory(await load(ownersPrefix(catalog, tenant)),
+      new Map(sources.map(({ value }) => [ownerKey(catalog, value), value.model])), 'Owner');
     const roots = await load(allRootsPrefix(catalog, tenant));
     const nodes = await load(allNodesPrefix(catalog, tenant));
     const incoming = await load(allIncomingPrefix(catalog, tenant));
@@ -30,8 +68,13 @@ export async function checkStore(store, catalog, tenant) {
       .find(spec => spec.slot === ref.slot).reverseSlot);
     inventory(incoming, new Map(physical.map(ref => [incomingKey(catalog, tenant, ref.targetId, ref), ref])), 'Incoming');
     inventory(claims, new Map(expected.claims.map(claim => [claimKey(catalog, tenant, claim.model, claim.slot, claim.values), claim])), 'Unique');
+    const budgets = new Map();
+    for (const model of Object.values(catalog.models))
+      for (const binding of model.windows) budgets.set(binding.view, binding.window);
+    const records = budgets.size && new Map(sources.map(({value}) => [value.id,value]));
     const visited = new Set();
     for (const tree of expected.trees) {
+      if (budgets.has(tree.view)) checkCharges(tree.members, records, budgets.get(tree.view));
       const header = roots.get(rootKey(catalog, tree));
       ensure(header && typeof header.head === 'string' && Object.keys(header).length === 1, 'Root header');
       const contract = catalog.views[tree.view].contract;

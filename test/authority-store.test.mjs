@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { prepareCatalog, createMemoryStore } from '../src/index.mjs';
+import { ownerKey, ownerPrefix, sourcePrefix } from '../src/keys.mjs';
+import { createEngine, prepareCatalog, createMemoryStore } from '../src/index.mjs';
 import { authorityStore } from '../src/authority-store.mjs';
 import { prepareAuthority, permitsRecord, resolveRequestAuthority } from '../src/authority.mjs';
 
@@ -56,4 +57,35 @@ test('one-way closure matches plain graph traversal after simultaneous rewiring,
   const [pair]=await store.read(tx=>tx.scan({prefix:'test/graph/dominates/'}));
   await store.transact(tx=>tx.set(pair.key,{...pair.value,support:2}));
   await assert.rejects(store.read(graph.check),{code:'CORRUPT_IDENTITY'});
+});
+
+test('owner removal probes a single owner prefix and survives transfer and index rebuild', async () => {
+  const tenant = 't', store = createMemoryStore(), engine = createEngine({store, catalog, tenant});
+  const graph = authorityStore(catalog,tenant,'test/',id=>'credential/'+id);
+  const principals = [node('t',[],'tenant'),node('user',['t'],'user'),node('leaf',['user'])];
+  await engine.transact(async tx => {
+    await tx.set('credential/user',true);
+    await graph.initialize(tx,prepareAuthority(catalog,{tenant,principals}));
+  });
+  const invoice = {tenant,model:'Invoice',owner:'leaf',createdAt:'0',id:'invoice',data:{}};
+  await engine.mutate([invoice,...Array.from({length:100},(_,i)=>({...invoice,id:String(i),owner:'user'}))]
+    .map(record=>({type:'put',record})));
+  const probes = [];
+  const remove = () => engine.transact(tx=>graph.change({
+    ...tx, scan(options) {
+      assert.ok(options?.prefix && !options.prefix.startsWith(sourcePrefix(tenant)));
+      if (options.prefix.startsWith('owner/')) probes.push(options);
+      return tx.scan(options);
+    },
+  },{remove:['leaf']}));
+  await assert.rejects(remove(), {code:'INVALID_AUTHORITY'});
+  await engine.transact(tx=>tx.delete(ownerKey(catalog,invoice)));
+  await assert.rejects(engine.check(), {code:'INTEGRITY'});
+  await engine.rebuild();
+  await assert.rejects(remove(), {code:'INVALID_AUTHORITY'});
+  await engine.mutate([{type:'put',record:{...invoice,owner:'user'}}]);
+  await remove();
+  assert.deepEqual(probes,Array(3).fill({prefix:ownerPrefix(catalog,tenant,'leaf'),limit:1}));
+  assert.equal((await engine.read(graph.check)).principals,2);
+  assert.equal((await engine.check()).sources,101);
 });

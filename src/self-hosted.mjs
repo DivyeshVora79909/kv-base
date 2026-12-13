@@ -1,3 +1,4 @@
+import { fileStorage } from './file-storage.mjs';
 import { constants } from 'node:fs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 const contexts = new AsyncLocalStorage();
@@ -55,10 +56,11 @@ export async function writeDeployment({ deploymentFile, descriptor } = {}) {
 /** Trusted Linux runtime. Candidate open does not listen or run workers. Public
  * routes use this one prepared catalog and operator-enrolled username mapping. */
 export async function openSelfHosted({ descriptor, deploymentFile, definition, catalog: prepared, keys, activeKey, keyring: suppliedKeyring, keyringFile, logins, contacts, channels, providers,
-  deliveryActor = 'admin', deliveryContext: suppliedDeliveryContext, publicModels = ['Ledger', 'Entry', 'Object'], objectModel = 'Object', clock = Date.now,
-  webhooks, passwordPolicy, proofPolicy, objectLimits, objectCheckLimits = {}, engineLimits, serviceLimits = {}, workerLimits = {}, onError = () => {}, applyEffect, onBootstrapPhase = async () => {}, storage: suppliedStorage } = {}) {
+  deliveryActor = 'admin', deliveryContext: suppliedDeliveryContext, objectModel = 'Object', clock = Date.now,
+  webhooks, passwordPolicy, proofPolicy, objectLimits, objectCheckLimits = {}, engineLimits, serviceLimits = {}, workerLimits = {}, onError = () => {}, applyEffect, onBootstrapPhase = async () => {}, storage: suppliedStorage, ...unknown } = {}) {
+  fields(unknown, [], []);
   if (process.platform !== 'linux') fail('INVALID_DEPLOYMENT', 'Selected self-hosted target is Linux');
-  fields(serviceLimits, ['maxBodyBytes', 'maxResponseBytes', 'maxActive', 'maxPageSize', 'requestTimeoutMs', 'maxUploadBytes', 'maxDownloadBytes', 'writableModels'], []);
+  fields(serviceLimits, ['maxBodyBytes', 'maxResponseBytes', 'maxActive', 'maxPageSize', 'requestTimeoutMs', 'maxUploadBytes', 'maxDownloadBytes'], []);
   fields(workerLimits, ['workerId', 'leaseMs'], []);
   fields(objectCheckLimits, ['maxFiles', 'maxBytes', 'maxSources', 'maxRows'], []);
   if (!Object.values(objectCheckLimits).every(value => Number.isSafeInteger(value) && value > 0)) fail('INVALID_DEPLOYMENT', 'Finite positive object check limits required');
@@ -105,7 +107,7 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
     identity = createIdentity({ engine, keyring, getRestoreFence, clock, ...(passwordPolicy ? { passwordPolicy } : {}) });
     custody = createCredentialCustody({ catalog, keyring, getAuthority: tx => identity.getAuthorityInTransaction(tx), getRestoreFence, getPreviousRestoreFence: () => descriptor.previousIncarnations ?? [], clock });
     proofs = createIdentityProofs({ engine, identity, keyring, getRestoreFence, custody, providers, deliveryContext, contacts, channels, clock, ...(proofPolicy ? { proofPolicy } : {}) });
-    objects = await openObjectStore({ engine, identity, keyring, getRestoreFence, directory: descriptor.objectRoot, model: objectModel, clock, ...(objectLimits ? { limits: objectLimits } : {}) });
+    objects = await openObjectStore({ engine, identity, keyring, getRestoreFence, storage: fileStorage(descriptor.objectRoot), model: objectModel, clock, ...(objectLimits ? { limits: objectLimits } : {}) });
     worker = createEffectWorker({ engine, custody, providers, workerId: 'self-hosted-worker', clock, ...workerLimits,
       apply: async (tx, event) => { const changes = await proofs.applyDelivery(tx, event); return event.effect.id.startsWith('identity-proof:') || !applyEffect ? changes : [...changes, ...await applyEffect(tx, event)]; } });
   } catch (error) { await storage.close(); throw error; }
@@ -176,7 +178,7 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
         await getRestoreFence(); if ((await health()).status !== 'ready') fail('IDENTITY_UNINITIALIZED', 'Bootstrap must complete before service start');
         if (audit) { await identity.checkAuthority(); await engine.check(); await objects.checkFiles(objectCheckLimits); }
         if (closing || draining || closed) fail('SERVICE_CLOSED', 'Startup lost admission');
-        service = createService({ engine: safeEngine, inbox, identity: safeIdentity, objects: safeObjects, logins, publicModels, operations, getHealth: admittedHealth, admitRequest: callback => admit(callback), clock, onError, ...serviceLimits });
+        service = createService({ engine: safeEngine, inbox, identity: safeIdentity, objects: safeObjects, logins, operations, getHealth: admittedHealth, admitRequest: callback => admit(callback), clock, onError, ...serviceLimits });
         const address=await service.listen({ host, port });
         try {
           if (closing || draining || closed) fail('SERVICE_CLOSED', 'Startup lost admission');

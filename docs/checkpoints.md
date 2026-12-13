@@ -1,5 +1,59 @@
 # Checkpoints and acceptance gates
 
+## Shared model rules, tenant hosting and adapter boundaries
+
+**Verified locally on 2026-12-13.** All 672 tests passed with no skips,
+failures or cancellations on Node 24.22.1. This run used an isolated
+FoundationDB 7.3.81 server, SQLite and the checked installed package.
+See the [evidence and commands](evidence/2026-12-13-shared-models.json).
+
+### What a developer now owns
+
+Start with [the report app](../examples/reports.mjs) and the
+[host example](api.md#one-host-for-many-tenants). Define the schema,
+grants, state transitions, charge window and queue. Supply a small function
+to calculate the result. The engine applies the local result and queue
+change in one commit. The [durable tests](../test/helpers/durable-engine.mjs)
+exercise this workflow on both stores with real HTTP requests.
+
+| Design question | Verified behavior | Limit |
+| --- | --- | --- |
+| How does a tenant appear? | One transaction creates the directory entry, principals, credentials and seed data. A listener serves multiple tenants. On SQLite two hosts recovered a missed announcement. Discovery read 130 directory rows in pages of 128 and 2 and probed 130 queue roots. | Operator enrollment only. The host caches opened tenants and registered partitions. Full reconciliation visits even the empty subscriptions. |
+| What is ordinary data? | Principal records, parent references and tenant entries use the source engine inside private key spaces. The graph checker also verifies ordinary relationships. An owner lookup with a one-key limit protects removal after transfer and rebuild. | Reachability counts, active administrators, session envelopes and password lockouts retain dedicated checks. |
+| How does a developer add a rule? | The model controls HTTP exposure and state changes. The same time-window sum limits credential starts, per-owner starts and report submissions. Tests cover weighted payments, equal times, backdating, exact large values, rollback and audit after tampering. | Charges are positive, append-only and use server-controlled policy. A rolling sum does not model password lockouts that reset on success. |
+| How do jobs run? | Local jobs, webhooks and durable effects use conditional memberships. Terminal rows leave the queue. Custom integer ranks break wake-time ties. Independent runtime indexes provide additional ordering and aggregates. | External calls retain lease, proof, recovery and idempotency logic. Host capacity and ranking are explicit policies. |
+| What can a provider replace? | HMAC or custom signature verification precedes parsing. An Ed25519 test covers tenant binding and duplicate delivery without sequences. Both local files and an in-memory byte adapter recovered promotion after lost acknowledgments. | No live payment, messaging or remote object provider was exercised. Backup and restore remain verified for the dedicated local-file runtime. |
+
+### Costs and reproducibility
+
+The engine gained 1,251 net source lines relative to `c9896aa`, including
+formatting. The goal is to reduce application-specific implementation and
+duplicate enforcement. Format 4 requires a fresh namespace. Catalog identity
+still fails closed on changed declarations. There is no migration path.
+
+| Same in-memory workload on both revisions | Previous | Current |
+| --- | ---: | ---: |
+| Add 512 records to 512, logical keys read | 1,537 | 1,537 |
+| Add 512 records to 512, staged keys | 1,418 | 1,930 |
+| Edit 128 records with one shared parent, logical keys read | 781 | 781 |
+| Edit 128 records with one shared parent, staged keys | 512 | 512 |
+
+Each insertion adds one owner marker. Neither workload issued a scan.
+The two runs produced identical counts, sums, heights and minimum prefixes
+where applicable. Reads count individual gets and keys in batched calls.
+
+In 20 pairs of overlapping FoundationDB writes, independent roots produced
+zero conflicts. A shared root produced 20 conflicts and 20 explicit retries.
+The separate scheduler benchmark used synthetic root snapshots. With
+100,000 groups, cold refresh took 6.80 seconds, repair took 1.79 seconds
+and refreshing one signaled root took 2.82 ms. These single local timings
+exclude remote I/O and the cost of opening real tenant runtimes.
+
+Run `node test/helpers/verified-environment.mjs` with the two FoundationDB
+binary variables in [deployment](deployment.md). The evidence includes
+the source, lock and catalog digests and exact Git trees for comparison.
+The earlier entries below describe their respective revisions.
+
 ## Indexed permissions, bulk edits and shared scheduling
 
 **Verified locally on 2026-12-12.** All 659 tests passed on Node 24.22.1,

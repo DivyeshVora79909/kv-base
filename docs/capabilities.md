@@ -5,7 +5,12 @@ adapters, models or tools are present in kv-base. Pinned links identify predeces
 contracts and historical evidence. Current local implementation status is authoritative
 in [checkpoints](checkpoints.md). No historical result is new acceptance.
 
-Preserve capabilities and obligations, rather than exported names or compatibility.
+Use the [model rules](api.md#model-rules-and-local-work) for new state
+transitions, queues and rolling charges. The [tenant host](api.md#one-host-for-many-tenants)
+is the shared deployment API. Provider-specific verification, delivery
+and byte storage still need evidence against the selected real service.
+
+Preserve capabilities and obligations across implementation changes.
 Legacy semantics are design inputs, not an instruction to port SurrealQL, its
 compiler, storage bindings or every business model. B+ tree replacement and
 SurrealDB coupling are outside the selected design. The target is ordinary Node

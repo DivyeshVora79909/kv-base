@@ -1,0 +1,218 @@
+{
+  "checkpoint": "Shared model rules, tenant hosting and adapter boundaries",
+  "date": "2026-12-13",
+  "baseRevision": "c9896aaaab8500867c3d92f89711ecb8e40431af",
+  "runtime": {
+    "node": "v24.22.1",
+    "npm": "11.9.0",
+    "platform": "linux",
+    "arch": "x64"
+  },
+  "sourceIdentity": {
+    "revision": "c9896aaaab8500867c3d92f89711ecb8e40431af+verified-worktree",
+    "sourceHash": "ef88bb1c3c7ee43690ff7c1b154911f2371aff13aa6dbf9385c4e99cc938dbdd",
+    "lockHash": "d12b9b2e3c0f04faf380c321a41c8e10a189f1f1fe8411d4c7bb92899cce4599",
+    "catalogIdentity": "a6d21a7dd259c0042854c9827167f63a161af42135ca0d0d3c509709fedb8384"
+  },
+  "gitTrees": {
+    "src": "a426f9b97d0d4d48f185af81039bb1a15f8a00ab",
+    "examples": "0405edea7da0bd9a207755d85ec918af7524f029",
+    "test": "cffe1572627bb1c77968c6b9dcaa1976e10182b2"
+  },
+  "native": {
+    "server": "FoundationDB 7.3 (v7.3.81)\nsource version d40f65d20e4ac102c788e9bdec4160c1c1306dd3\nprotocol fdb00b073000000",
+    "cli": "FoundationDB CLI 7.3 (v7.3.81)\nsource version d40f65d20e4ac102c788e9bdec4160c1c1306dd3\nprotocol fdb00b073000000"
+  },
+  "tests": {
+    "total": 672,
+    "passed": 672,
+    "failed": 0,
+    "skipped": 0,
+    "cancelled": 0
+  },
+  "commands": [
+    "node test/helpers/verified-environment.mjs",
+    "npm test -- --test-reporter=spec (inside the helper with an isolated native cluster and checked installed package)",
+    "git diff --cached --check",
+    "baseline=$(mktemp -d)",
+    "git archive c9896aa src | tar -x -C \"$baseline\"",
+    "ln -s \"$PWD/node_modules\" \"$baseline/node_modules\"",
+    "KV_BASE_BENCH_MODULE=\"$baseline/src/index.mjs\" node test/benchmarks/updates.mjs",
+    "node test/benchmarks/updates.mjs",
+    "node test/benchmarks/contention.mjs",
+    "node --max-old-space-size=10000 test/benchmarks/scheduler.mjs"
+  ],
+  "measurements": {
+    "before": [
+      {
+        "catalog": "e36302cd88702592db7c377bc85e804937bf9860f97011989a9b806de112cfc2",
+        "seed": {
+          "gets": 5,
+          "getMany": 9,
+          "scans": 0,
+          "scannedKeys": 0,
+          "stagedWrites": 1027,
+          "touchedEntries": 1027,
+          "batchedKeys": 1026
+        },
+        "incremental": {
+          "gets": 5,
+          "getMany": 18,
+          "scans": 0,
+          "scannedKeys": 0,
+          "stagedWrites": 1418,
+          "touchedEntries": 1418,
+          "batchedKeys": 1532
+        },
+        "check": {
+          "sources": 1024,
+          "trees": 1,
+          "occurrences": 1024,
+          "references": 0,
+          "claims": 0
+        },
+        "height": 11,
+        "sum": "-26",
+        "minPrefix": "-129"
+      },
+      {
+        "catalog": "95928d303501056d32f74fc4e807647b80d15d3b5f2469c29e563da9be3d0574",
+        "sharedParent": {
+          "gets": 13,
+          "getMany": 26,
+          "scans": 0,
+          "scannedKeys": 0,
+          "stagedWrites": 512,
+          "touchedEntries": 512,
+          "batchedKeys": 768
+        },
+        "check": {
+          "sources": 129,
+          "trees": 3,
+          "occurrences": 384,
+          "references": 128,
+          "claims": 128
+        },
+        "total": "1408"
+      }
+    ],
+    "current": [
+      {
+        "catalog": "4e81fa6f09d9c6319614860a45dc99d440dddbfa28b843a587704f30a55fb4e6",
+        "seed": {
+          "gets": 5,
+          "getMany": 9,
+          "scans": 0,
+          "scannedKeys": 0,
+          "stagedWrites": 1539,
+          "touchedEntries": 1539,
+          "batchedKeys": 1026
+        },
+        "incremental": {
+          "gets": 5,
+          "getMany": 18,
+          "scans": 0,
+          "scannedKeys": 0,
+          "stagedWrites": 1930,
+          "touchedEntries": 1930,
+          "batchedKeys": 1532
+        },
+        "check": {
+          "sources": 1024,
+          "trees": 1,
+          "occurrences": 1024,
+          "references": 0,
+          "claims": 0
+        },
+        "height": 11,
+        "sum": "-26",
+        "minPrefix": "-129"
+      },
+      {
+        "catalog": "d0f57b6576333a497293147eea0c0270154a193086da4dd1a0cc3b30677cec4e",
+        "sharedParent": {
+          "gets": 13,
+          "getMany": 26,
+          "scans": 0,
+          "scannedKeys": 0,
+          "stagedWrites": 512,
+          "touchedEntries": 512,
+          "batchedKeys": 768
+        },
+        "check": {
+          "sources": 129,
+          "trees": 3,
+          "occurrences": 384,
+          "references": 128,
+          "claims": 128
+        },
+        "total": "1408"
+      }
+    ],
+    "contention": [
+      {
+        "shared": false,
+        "rounds": 20,
+        "conflicts": 0,
+        "ms": 139.71,
+        "commitsPerSecond": 286,
+        "attempts": 40,
+        "peakKiB": 82860,
+        "nativeReads": 576,
+        "nativeReadBytes": 267196,
+        "nativeWrites": 314,
+        "nativeWriteBytes": 168958
+      },
+      {
+        "shared": true,
+        "rounds": 20,
+        "conflicts": 20,
+        "ms": 196.9,
+        "commitsPerSecond": 203,
+        "attempts": 60,
+        "peakKiB": 87212,
+        "nativeReads": 1012,
+        "nativeReadBytes": 501813,
+        "nativeWrites": 509,
+        "nativeWriteBytes": 284402
+      }
+    ],
+    "scheduler": [
+      {
+        "size": 1000,
+        "coldMs": 153.55,
+        "signalMs": 3.09,
+        "repairMs": 45.95,
+        "gets": 4002,
+        "signals": 1,
+        "peakKiB": 90896
+      },
+      {
+        "size": 10000,
+        "coldMs": 895.27,
+        "signalMs": 2.21,
+        "repairMs": 177.65,
+        "gets": 40002,
+        "signals": 1,
+        "peakKiB": 260244
+      },
+      {
+        "size": 100000,
+        "coldMs": 6797.81,
+        "signalMs": 2.82,
+        "repairMs": 1791.87,
+        "gets": 400002,
+        "signals": 1,
+        "peakKiB": 1111884
+      }
+    ]
+  },
+  "limits": [
+    "The installed source identity comes from the working tree based on the recorded parent. Compare its source, lock and pipeline catalog hashes and the three Git trees.",
+    "In-memory update counts include gets and individual keys in batched calls. The order of workloads is populated insert followed by shared-parent updates.",
+    "Owner markers cost one additional staged key per inserted source. Transfers replace the old marker.",
+    "The contention runs force overlap on a single local FoundationDB server. Counts and latency do not predict replicated throughput.",
+    "The scheduler timings cover synthetic snapshots and real in-memory indexes. The separate directory test uses 130 SQLite tenants plus a missed enrollment.",
+    "Provider and alternative object storage tests are deterministic local witnesses. Live services and multi-host failure recovery remain unverified."
+  ]
+}

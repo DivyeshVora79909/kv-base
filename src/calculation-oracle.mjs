@@ -68,6 +68,7 @@ function readShape(catalog, input, records) {
 function project(catalog, record, records) {
   const result = [];
   for (const binding of catalog.compiled.models[record.model].memberships ?? []) {
+    if (binding.when && !binding.when.in.some(value=>record.data[binding.when.field]===value)) continue;
     const contract = declaration(catalog,binding.view);
     let missing = false;
     const select = (s, domain) => {

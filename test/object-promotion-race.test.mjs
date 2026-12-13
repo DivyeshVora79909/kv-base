@@ -13,7 +13,7 @@ for(const first of ['finalize','reconcile'])test(`object promotion preserves byt
  const missing=gate(),resumeMissing=gate(),promoted=gate(),resumePromoted=gate();let reserve=true,firstPromotion=true;
  await f.store.close();await f.open({onPhase:async phase=>{if(reserve&&phase==='finalize:intent')throw Error('persist intent only');if(phase==='finalize:promoted'&&firstPromotion){firstPromotion=false;promoted.release();await resumePromoted.promise;}}});
  const input={operationId:'original-finalize',id:'blob',uploadToken:grant.uploadToken};await assert.rejects(f.objects.finalize(f.token,input),/persist intent only/);reserve=false;
- const persisted=(await f.engine.read(tx=>tx.scan({prefix:'objects/'}))).find(entry=>entry.value.protocol==='local-object-1').value,target=join(f.directory,'objects',persisted.file),originalOpen=fs.open;let delayed=true,a,b;
+ const persisted=(await f.engine.read(tx=>tx.scan({prefix:'objects/'}))).find(entry=>entry.value.protocol==='object-2').value,target=join(f.directory,'objects',persisted.file),originalOpen=fs.open;let delayed=true,a,b;
  fs.open=async(path,...arguments_)=>{try{return await originalOpen(path,...arguments_);}catch(error){if(path===target&&error.code==='ENOENT'&&delayed){delayed=false;missing.release();await resumeMissing.promise;}throw error;}};syncBuiltinESMExports();
  try{
   a=first==='finalize'?f.objects.finalize(f.token,input):f.objects.reconcile();void a.catch(()=>{});await missing.promise;

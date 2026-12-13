@@ -1,3 +1,5 @@
+import { createKeyring,createTenantHost } from '../../src/index.mjs';
+import { reportCatalog,reportQueues,enrollment } from '../../examples/reports.mjs';
 import { catalog as bulkCatalog, entry, tenant as bulkTenant, index as bulkIndex } from './bulk-entries.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -10,6 +12,76 @@ import { causalDefinition, causalCalculations, causalDiamond, causalOutput } fro
 
 export function registerDurableEngineConformance(name, database) {
 const put = record => ({ type: 'put', record });
+
+test(name + ': atomic tenant enrollment, isolated HTTP and recovery from the durable tenant index', async t => {
+  const open=await database(t), password='correct horse battery staple', key=Buffer.alloc(32,12);
+  const keyring=createKeyring({keys:{one:key},activeKey:'one'});
+  let now=1000, offline=false, store=await open();
+  const configure=({tenant})=>{
+    if (offline && tenant==='red') throw Error('red unavailable');
+    return {keyring,getRestoreFence:()=>tenant+'-restore',logins:{owner:'operator'},
+      passwordPolicy:{N:1024},queues:reportQueues};
+  };
+  const launch=async()=>{
+    const instance=createTenantHost({store,catalog:reportCatalog,clock:()=>now,configure});
+    t.after(()=>instance.close());
+    const {port}=await instance.start({reconcileMs:0});
+    return {instance,port};
+  };
+  let {instance,port}=await launch();
+  const post=async(tenant,path,body,token)=>{
+    const result=await fetch('http://127.0.0.1:'+port+'/tenants/'+encodeURIComponent(tenant)+'/v1/'+path,{
+      method:'POST',headers:{'content-type':'application/json',...(token?{authorization:'Bearer '+token}:{})},
+      body:JSON.stringify(body),
+    });
+    return {status:result.status,result:await result.json().catch(()=>undefined)};
+  };
+  const login=async tenant=>(await post(tenant,'login',{username:'owner',password,operationId:'login'})).result.token;
+  const submit=(tenant,token,id,values,state='queued')=>post(tenant,'mutate',{operationId:'op-'+id,changes:[
+    {type:'put',record:{id,model:'Report',data:{format:'summary',values,state,dueAt:'0',...(state==='ready'?{total:'77'}:{})}}},
+  ]},token);
+  const read=(tenant,token)=>post(tenant,'query',{kind:'point',model:'Report',query:{id:'same'}},token);
+  await assert.rejects(instance.create(enrollment('ghost',password),()=>{throw Error('discard seed');}),/discard seed/);
+  assert.deepEqual(await Array.fromAsync(instance.list()),[]);
+  assert.deepEqual(await store.read(tx=>tx.scan()),[]);
+  assert.equal((await post('ghost','login',{})).status,404);
+  await instance.create(enrollment('blue',password));
+  await instance.create(enrollment('red',password));
+  await assert.rejects(instance.create(enrollment('blue',password)),{code:'IDENTITY_EXISTS'});
+  assert.deepEqual(await Array.fromAsync(instance.list()),['blue','red']);
+  const blue=await login('blue'), red=await login('red');
+  assert.ok(blue && red && blue!==red);
+  assert.equal((await read('blue',red)).status,401);
+  assert.equal((await submit('blue',blue,'fake',[1],'ready')).status,409);
+  assert.equal((await submit('blue',blue,'same',[4,6])).status,200);
+  assert.equal((await submit('red',red,'same',[3])).status,200);
+  assert.equal((await submit('red',red,'same',[3])).status,200);
+  assert.equal((await instance.scheduler.flush()).roots,2);
+  assert.equal((await instance.scheduler.summary()).count,2n);
+  await instance.close();
+  await store.close();
+  store=await open(); offline=true;
+  ({instance,port}=await launch());
+  assert.equal((await instance.scheduler.summary()).groups,1);
+  assert.equal((await instance.scheduler.dispatch({maxJobs:1}))[0].tenant,'blue');
+  assert.equal((await read('blue',blue)).result.records[0].data.total,'10');
+  offline=false;
+  await instance.scheduler.reconcile();
+  assert.equal((await instance.scheduler.dispatch({maxJobs:1}))[0].tenant,'red');
+  assert.equal((await read('red',red)).result.records[0].data.total,'3');
+  assert.equal((await instance.scheduler.summary()).groups,0);
+  const runtime=await instance.open('blue');
+  assert.equal((await runtime.engine.check()).occurrences,1);
+  await runtime.engine.rebuild();
+  await runtime.identity.checkAuthority();
+  for (const id of ['two','three']) assert.equal((await submit('blue',blue,id,[3])).status,200);
+  assert.equal((await submit('blue',blue,'four',[5])).status,429);
+  now+=60000;
+  assert.equal((await submit('blue',blue,'four',[5])).status,200);
+  assert.equal((await runtime.engine.check()).sources,4);
+  await instance.close();
+});
+
 
 test(name + ': populated joins roll back as a batch and preserve both membership slots after reopen', async t => {
   const open=await database(t), options={catalog:bulkCatalog,tenant:bulkTenant};

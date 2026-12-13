@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { createMemoryStore } from './memory.mjs';
+import { rebuilding } from './constraints.mjs';
 import { stagedRoots } from './stage.mjs';
 import { mutate } from './mutate.mjs';
 import { mutateAuthorized } from './authorized-mutate.mjs';
@@ -46,7 +47,7 @@ export function createEngine(configuration){
   decodeDomain('id',tenant);const caps=limits(configured),tag=canonical(tenant);
   const activeKey=activeGenerationKey(catalog,tenant),generationBase=`generation/v1/${tag}/${catalog.identity}/`;
   const ids=[catalog.identity,fingerprint(['internal-potential-avl-v1',catalog.identity]),fingerprint(['internal-route-interval-avl-v1',catalog.identity])];
-  const owned=[...['root','node','incoming','claim'].flatMap(kind=>ids.map(id=>`${kind}/${tag}/${id}/`)),`reactive/v1/${tag}/${catalog.identity}/`,`routes/v1/${tag}/${catalog.identity}/`];
+  const owned=[...['root','node','incoming','claim','owner'].flatMap(kind=>ids.map(id=>`${kind}/${tag}/${id}/`)),`reactive/v1/${tag}/${catalog.identity}/`,`routes/v1/${tag}/${catalog.identity}/`];
   const isOwned=key=>typeof key==='string'&&owned.some(prefix=>key.startsWith(prefix));
   const prefix=generation=>`${generationBase}${generation}/`;
   const physical=(key,generation)=>generation&&isOwned(key)?prefix(generation)+key:key;
@@ -267,7 +268,8 @@ export function createEngine(configuration){
       const current=await state(tx),logical=transaction(tx,current.generation),witness=await sources(logical),scratch=createMemoryStore();
       const ledger=await logical.scan({prefix:reservationPrefix(catalog,tenant)});
       await scratch.transact(async target=>{for(const row of ledger)await target.set(row.key,row.value);});
-      const built=await mutate(scratch,catalog,tenant,witness.records.filter(r=>!catalog.models[r.model]?.managed).map(record=>({type:'put',record})),fixedMutation);
+      const replay = {transact:fn => scratch.transact(tx => fn({...tx,[rebuilding]:true}))};
+      const built=await mutate(replay,catalog,tenant,witness.records.filter(r=>!catalog.models[r.model]?.managed).map(record=>({type:'put',record})),fixedMutation);
       const checked=await checkStore(scratch,catalog,tenant),snapshot=await scratch.read(target=>target.scan({limit:caps.maxCandidateKeys+1}));
       if(snapshot.length>caps.maxCandidateKeys)fail('WORK_LIMIT','Candidate key budget exceeded');
       const candidateBytes=snapshot.reduce((n,row)=>n+Buffer.byteLength(row.key)+bytes(row.value),0);

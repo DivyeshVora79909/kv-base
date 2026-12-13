@@ -121,7 +121,7 @@ test('primary FoundationDB HTTP: body output page limits and malformed UTF8 fail
 });
 
 test('primary FoundationDB HTTP: invalid writable lifecycle and cross-tenant host compositions reject before listening', { skip }, async t => {
-  const f = await pipelineFixture(t), configuration = { engine: f.engine, identity: f.identity, objects: f.objects, logins: f.logins, publicModels: ['Ledger', 'Entry', 'Object'] };
+  const f = await pipelineFixture(t), configuration = { engine: f.engine, identity: f.identity, objects: f.objects, logins: f.logins };
   for (const patch of [{ writableModels: ['Object'] }, { writableModels: ['Effect'] }, { writableModels: 'Entry' }, { identity: { ...f.identity, tenant: 'other' } }, { objects: { ...f.objects, tenant: 'other' } }, { requestTimeoutMs: 2 ** 40 }]) assert.throws(() => createService({ ...configuration, ...patch }), { code: 'INVALID_SERVICE' });
 });
 

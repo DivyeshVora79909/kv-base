@@ -55,6 +55,7 @@ export function sourceOracle(prepared, records) {
       claims.push({ tenant: record.tenant, model: record.model, slot: unique.slot, values, sourceId: record.id });
     }
     for (const binding of model.memberships ?? []) {
+      if (binding.when && !binding.when.in.some(value=>record.data[binding.when.field]===value)) continue;
       const contractId = prepared.compiled.views[binding.view].contract;
       const declaration = prepared.compiled.contracts[contractId];
       const contract = prepared.contracts[contractId];

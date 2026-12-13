@@ -20,12 +20,16 @@ export { inspectEngine, populateAdaptive, runSeededWorkload } from './developer-
 export { createKeyring } from './keyring.mjs';
 export { createIdentity } from './identity.mjs';
 export { createWebhookInbox, webhookModel, WEBHOOK_QUEUE } from './webhooks.mjs';
+export { defineWindow } from './constraints.mjs';
+export { defineQueue } from './queue.mjs';
 export { createRootScheduler } from './root-scheduler.mjs';
 export { effectModels, messagingOperations, effectRevisionId, effectSubscriptions, EFFECT_QUEUE, EFFECT_STARTS, EFFECT_OWNER_STARTS, createCredentialCustody, acceptEffectInTransaction, createEffectWorker } from './effects.mjs';
 export { createEmailProvider, createSmsProvider, createFakeEmailClient, createFakeSmsClient, createFakeProviderServer } from './providers.mjs';
 export { createIdentityProofs } from './identity-proofs.mjs';
+export { fileStorage } from './file-storage.mjs';
 export { objectModel, openObjectStore } from './objects.mjs';
 export { createService } from './service.mjs';
 export { openSelfHosted, readDeployment, readKeyringFile, writeDeployment } from './self-hosted.mjs';
 export { writeBackup, readBackup, prepareRestoration, activateRestoration } from './operations.mjs';
 export { prepareRelease, checkRelease } from './release.mjs';
+export { createTenantHost } from './tenant-host.mjs';

@@ -1,3 +1,4 @@
+import { fileStorage } from '../../src/file-storage.mjs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -28,7 +29,7 @@ export async function fixture(t, options = {}) {
     f.store = await openFoundationDbStore({ clusterFile: process.env.KV_BASE_FDB_CLUSTER_FILE, prefix: f.prefix }); f.engine = createEngine({ store: f.store, catalog: f.catalog, tenant: 't' });
     f.keyring = createKeyring({ keys: { old: Buffer.alloc(32, 7) }, activeKey: 'old' });
     f.identity = createIdentity({ engine: f.engine, keyring: f.keyring, getRestoreFence: () => f.fence, clock: () => f.time, passwordPolicy: { N: 1024, minBytes: 12, sessionMs: 1_000_000 } });
-    f.objects = await openObjectStore({ engine: f.engine, identity: f.identity, keyring: f.keyring, getRestoreFence: () => f.fence, clock: () => f.time, directory: f.directory, model: 'Object', limits: { grantMs: 1000, uploadMs: 500, maxReconcile: 3, ...options.limits }, ...configuration });
+    f.objects = await openObjectStore({ engine: f.engine, identity: f.identity, keyring: f.keyring, getRestoreFence: () => f.fence, clock: () => f.time, storage: fileStorage(f.directory), model: 'Object', limits: { grantMs: 1000, uploadMs: 500, maxReconcile: 3, ...options.limits }, ...configuration });
   };
   await f.open(); t.after(async () => { await f.store.close(); await rm(f.directory, { recursive: true, force: true }); });
   await f.identity.initialize({ policy: graph(), credentials: ['admin', 'reader', 'other'].map(actor => ({ actor, password })) });
