@@ -453,3 +453,61 @@ test('distinct queries cannot disclose the sort keys of a referenced private par
     { code: 'INVALID_READ' },
   );
 });
+
+test('sparse root and owner probes agree across a change in the cheaper side of a checked page', async () => {
+  const { createEngine } = await import('../src/index.mjs');
+  const policy = graph();
+  for (let i = 0; i < 20; i++)
+    policy.principals.push({
+      id: 'leaf' + i,
+      kind: 'group',
+      parents: ['u'],
+      active: true,
+      grants: { admin: false, resources: {} },
+    });
+  const owned = Array.from({ length: 10 }, (_, i) => record('mine' + i, 'leaf' + i, i));
+  const other = Array.from({ length: 80 }, (_, i) =>
+    record('other' + i, 'hidden' + i, -i, { active: false }),
+  );
+  const { store, catalog } = await fixture([anchor(), ...owned, ...other]);
+  const engine = createEngine({ tenant: 't', store, catalog });
+  const authority = prepareAuthority(catalog, policy);
+  const options = { getAuthority: () => authority, maxStreams: 10 };
+  const page = { ...query, limit: 3 };
+  let counts;
+  const first = await engine.authorizedPage(context, page, { ...options, onMetrics: m => (counts = m) });
+  assert.equal(counts.streams, 10);
+  assert.equal(counts.candidates, 10);
+  assert.deepEqual(
+    first.records.map(r => r.id),
+    ['mine0', 'mine1', 'mine2'],
+  );
+  // Owners are the middle field. Wrong suffixes and hidden roots do not
+  // participate in the continuation or force opening unreadable streams.
+  await engine.mutate(other.map(r => ({ type: 'put', record: { ...r, data: { ...r.data, active: true } } })));
+  const second = await engine.authorizedPage(context, page, { ...options, cursor: first.cursor });
+  assert.deepEqual(
+    second.records.map(r => r.id),
+    ['mine3', 'mine4', 'mine5'],
+  );
+  const scans = [];
+  const wrapped = {
+    read: fn =>
+      engine.read(tx =>
+        fn({
+          ...tx,
+          async scan(opts) {
+            const rows = await tx.scan(opts);
+            scans.push(rows.length);
+            return rows;
+          },
+        }),
+      ),
+  };
+  const result = await readAuthorized(wrapped, catalog, context, query, options);
+  assert.deepEqual(
+    result.records.map(r => r.id),
+    owned.map(r => r.id),
+  );
+  assert.deepEqual(scans, [23]);
+});

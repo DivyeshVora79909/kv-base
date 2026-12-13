@@ -305,6 +305,10 @@ export function prepareCatalog(definition, { monoids = standardMonoids, validato
     const minima = Object.entries(index.contract.aggregates).filter(
       ([,agg]) => agg.monoid === 'min' && index.contract.inputs[agg.input] === 'integer');
     index.timed = minima.length > 0;
+    const owners = new Set();
+    for (const binding of viewBindings.get(index.view) ?? [])
+      binding.partition.forEach((s,i) => { if (!s.path && s.header === 'owner') owners.add(i); });
+    if (owners.size === 1) index.rootOwner = owners.values().next().value;
     // A prefix count is valid only if every contributor supplies the same
     // exact integer for the minimum and the first ordering component.
     index.orderedMinima = minima.filter(([,agg]) => index.contract.order[0] === 'integer' &&

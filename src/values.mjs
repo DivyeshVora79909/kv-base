@@ -114,7 +114,25 @@ export function selectValue(record, selector) {
   return { present: Object.hasOwn(object, key), value: object[key] };
 }
 
-const valueHeader = Buffer.from('kv-base-value-2\0');
+export const kvFormat = 'kv-base-node-v8-2';
+const valueHeader = Buffer.from([0x4b, 0x56, 3]);
+// Positional V8 values omit recurring field names. Only an exact ordered
+// shape can use a tag. Keep a root with back-references intact so cycles,
+// shared objects and binary views still round-trip through one V8 graph.
+const layouts = [
+  null,
+  ['sourceId', 'slot', 'order', 'contributions', 'left', 'right', 'height', 'size', 'aggregates'],
+  ['head', 'revision', 'partition', 'size', 'aggregates'],
+];
+function layout(value) {
+  if (!value || typeof value !== 'object' || Object.getPrototypeOf(value) !== Object.prototype) return 0;
+  const tag = Object.hasOwn(value, 'sourceId') ? 1 : Object.hasOwn(value, 'head') ? 2 : 0;
+  if (!tag) return 0;
+  const fields = layouts[tag],
+    keys = Object.keys(value);
+  return fields.length === keys.length && fields.every((k, i) => k === keys[i]) ? tag : 0;
+}
+
 const viewNames = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float16Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array', 'DataView'];
 class ValueSerializer extends Serializer {
   constructor() { super(); this._setTreatArrayBufferViewsAsHostObjects(true); }
@@ -136,14 +154,40 @@ class ValueDeserializer extends Deserializer {
 /** V8 keeps object identities; view hooks retain the actual backing reference
  * instead of V8 DefaultSerializer's separately copied byte slices. */
 export function encodeKvData(value) {
-  const serializer = new ValueSerializer(); serializer.writeHeader(); serializer.writeValue(copyKvData(value));
+  let recursive = false;
+  const detached = copyKvData(value, () => {
+    recursive = true;
+  });
+  const tag = recursive ? 0 : layout(detached);
+  const serializer = new ValueSerializer();
+  serializer.writeHeader();
+  serializer.writeUint32(tag);
+  // layout() checked key order. Object.values creates a dense tuple even
+  // after V8 optimizes the call site. A mapped array can acquire hole
+  // markers and make the same graph serialize differently after warmup.
+  serializer.writeValue(tag ? Object.values(detached) : detached);
   return Buffer.concat([valueHeader, serializer.releaseBuffer()]);
 }
 export function decodeKvData(bytes) {
   if (!(bytes instanceof Uint8Array)) fail('INVALID_VALUE', 'Expected encoded bytes');
   const encoded = Buffer.from(bytes);
-  if (!encoded.subarray(0, valueHeader.length).equals(valueHeader)) fail('INVALID_VALUE', 'Unsupported KV value format');
-  const decoder = new ValueDeserializer(encoded.subarray(valueHeader.length)); decoder.readHeader(); return copyKvData(decoder.readValue());
+  if (!encoded.subarray(0, valueHeader.length).equals(valueHeader))
+    fail('INVALID_VALUE', 'Unsupported KV value format');
+  const decoder = new ValueDeserializer(encoded.subarray(valueHeader.length));
+  decoder.readHeader();
+  const tag = decoder.readUint32(),
+    fields = layouts[tag],
+    value = decoder.readValue();
+  if (!tag) return copyKvData(value);
+  if (
+    !fields ||
+    !Array.isArray(value) ||
+    value.length !== fields.length ||
+    Object.keys(value).length !== fields.length ||
+    !fields.every((_, i) => Object.hasOwn(value, i))
+  )
+    fail('INVALID_VALUE', 'Invalid packed KV value');
+  return copyKvData(Object.fromEntries(fields.map((key, i) => [key, value[i]])));
 }
 
 function hasBinaryBacking(value, seen = new WeakSet()) {

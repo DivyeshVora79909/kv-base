@@ -4,7 +4,7 @@ import { readBatches } from './kv-data.mjs';
 import { validateRecord, projectRecord } from './catalog.mjs';
 import { canonical, decodeDomain, selectValue } from './values.mjs';
 import { rootKey, ownerKey, sourceKey, catalogKey, incomingPrefix, incomingKey, claimKey, activeGenerationKey, definitionsKey } from './keys.mjs';
-import { partitionEdits, readRoot } from './tree.mjs';
+import { partitionEdits, readRoot, treeAggregate } from './tree.mjs';
 import { affectedPathContributors, loadPathSources } from './reference-path.mjs';
 
 // The engine collects scopes across composed mutations. Only the transaction
@@ -274,8 +274,7 @@ export async function createMutation(tx, catalog, tenant, beforeTrees) {
       for (const scope of scopes.values()) {
         const contract = catalog.views[scope.view].contract;
         if (!contract.validators.length) continue;
-        const root = await readRoot(tx, catalog, scope);
-        const aggregates = root?.aggregates ?? Object.fromEntries(Object.entries(contract.aggregates).map(([name, spec]) => [name, spec.implementation.identity()]));
+        const aggregates = await treeAggregate(tx, catalog, scope);
         for (const rule of contract.validators) {
           const result = rule.implementation.validate(structuredClone(aggregates), { scope: structuredClone(scope) });
           if (result && typeof result.then === 'function') Promise.resolve(result).catch(() => {});

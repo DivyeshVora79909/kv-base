@@ -11,7 +11,7 @@ import { checkStore } from './check.mjs';
 import { readWindow } from './read-window.mjs';
 import { normalizeRange } from './range.mjs';
 import { resolveIndex } from './index-declaration.mjs';
-import { sourcePrefix, definitionsKey, catalogKey, reservationPrefix, activeGenerationKey, initialGeneration } from './keys.mjs';
+import { space, reactivePrefix, routesPrefix, sourcePrefix, definitionsKey, catalogKey, reservationPrefix, activeGenerationKey, initialGeneration } from './keys.mjs';
 import { assertJson, canonical, decodeDomain, fingerprint, fail } from './values.mjs';
 
 const bytes=value=>Buffer.byteLength(canonical(value));
@@ -47,7 +47,10 @@ export function createEngine(configuration){
   const {storageId}=catalog;
   const activeKey=activeGenerationKey(catalog,tenant),generationBase=`generation/v1/${tag}/${storageId}/`;
   const ids=[storageId,fingerprint(['internal-potential-avl-v1',storageId]),fingerprint(['internal-route-interval-avl-v1',storageId])];
-  const owned=[...['root','node','incoming','claim','owner'].flatMap(kind=>ids.map(id=>`${kind}/${tag}/${id}/`)),`reactive/v1/${tag}/${storageId}/`,`routes/v1/${tag}/${storageId}/`];
+  const owned=[
+    ...['root','node','incoming','claim','owner'].flatMap(kind=>ids.map(identity=>space(kind,{identity},tenant))),
+    reactivePrefix(catalog,tenant), routesPrefix(catalog,tenant),
+  ];
   const isOwned=key=>typeof key==='string'&&owned.some(prefix=>key.startsWith(prefix));
   const prefix=generation=>`${generationBase}${generation}/`;
   const physical=(key,generation)=>generation&&isOwned(key)?prefix(generation)+key:key;

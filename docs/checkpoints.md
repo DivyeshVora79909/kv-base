@@ -1,5 +1,59 @@
 # Checkpoints and acceptance gates
 
+## Compact indexes and exact owner discovery
+
+**Verified locally on 2026-12-13.** All 738 tests passed with zero failures,
+skips or cancellations. Node 24.22.1 ran the installed package, SQLite and
+an isolated FoundationDB 7.3.81 server. See the
+[commands, measurements, source hashes and limitations](evidence/2026-12-13-compact-indexes.json).
+Start with a fresh format 6 namespace. Both durable adapters reject older
+formats. Earlier checkpoints describe the formats tested at the time.
+
+### Comparison with `a5f2f94`
+
+A FoundationDB transaction updated one entry in each of 24 populated
+partitions, with two membership slots per entry. Both versions made 290
+native reads and 192 native writes per update. A separate audit verified 384
+source records and 768 occurrences. We ran two fresh processes per version,
+each with three warmup transactions and 20 measured transactions.
+
+| FoundationDB measurement | Previous | Format 6 |
+| --- | ---: | ---: |
+| Median time per transaction | 45.987 ms | 24.569 ms |
+| Median bytes read | 175,004 | 86,564 |
+| Median bytes written | 112,328 | 56,600 |
+| Native reads for 24 whole-partition summaries | 48 | 24 |
+
+The [SQLite workload](../test/benchmarks/reactive.mjs) updated an input
+feeding 1,000 rows and 32 range readers through one multiplier. Both
+versions ran 1,033 calculations and committed 2,075 changes in the full
+cascade. The independent checker verified 2,067 sources after each step.
+
+| SQLite measurement | Previous | Format 6 |
+| --- | ---: | ---: |
+| Initial encoded payload | 6,627,316 bytes | 5,042,722 bytes |
+| Full cascade encoded payload | 1,187,762 bytes | 718,892 bytes |
+| Full cascade time, one run | 719 ms | 657 ms |
+
+These local timings include all changes together. SQLite payload counts sum
+the UTF-8 keys and encoded values. FoundationDB byte counts include physical
+key prefixes. Neither measurement includes replication or disk overhead.
+
+### Exactness and failure checks
+
+- A 17-partition mutation reached eight overlapping root reads. A failure in
+  the first batch drained outstanding reads, stopped later batches and
+  left the entire store unchanged. The next mutation and audit succeeded.
+- Both durable adapters found three readable streams among 128 descendants
+  after scanning eight reachability entries and four root headers. Exact
+  owner checks excluded a hidden root. A separate checked page resumed
+  across a switch in the cheaper discovery direction. A change to a
+  parent link can invalidate other authorized cursors in that tenant.
+- Compact key and value tests covered embedded NUL, Unicode, full digests,
+  cycles, aliases and stable bytes across serializer warmup. Whole-tree
+  validation uses one header read. Independent audits still reconstruct
+  the expected tree from records.
+
 ## Change-driven bulk settlement
 
 **Verified locally on 2026-12-13.** All 731 tests passed on Node 24.22.1

@@ -1,0 +1,338 @@
+{
+  "checkpoint": "Compact indexes, independent partition writes and exact owner discovery",
+  "date": "2026-12-13",
+  "baseRevision": "a5f2f94238e21026ff7f8a3fd57be374c4e122c7",
+  "runtime": {
+    "node": "v24.22.1",
+    "npm": "11.9.0",
+    "platform": "linux",
+    "arch": "x64"
+  },
+  "sourceIdentity": {
+    "revision": "a5f2f94238e21026ff7f8a3fd57be374c4e122c7+verified-worktree",
+    "sourceHash": "076c6d219a00a21c11100ca0c4a4d616a7ef732d53dae57007c6ab9ffa3b5514",
+    "lockHash": "d12b9b2e3c0f04faf380c321a41c8e10a189f1f1fe8411d4c7bb92899cce4599",
+    "catalogIdentity": "e7e678f4e1f0c30d385d32a6a7dd853a52b0ab82c0c53efbb5e3c0b65d2f6551"
+  },
+  "candidateTree": "25daf47c9f5b2a9fad3190ffd314d305cd21ccc5",
+  "gitTrees": {
+    "src": "93fa7cb3cc5893bd14a4ae39411accfd1edb6bce",
+    "test": "3f205fa82c5a73f81c63f2222b254a8a8cb4b865",
+    "examples": "0405edea7da0bd9a207755d85ec918af7524f029"
+  },
+  "native": {
+    "server": "FoundationDB 7.3 (v7.3.81)\nsource version d40f65d20e4ac102c788e9bdec4160c1c1306dd3\nprotocol fdb00b073000000",
+    "cli": "FoundationDB CLI 7.3 (v7.3.81)\nsource version d40f65d20e4ac102c788e9bdec4160c1c1306dd3\nprotocol fdb00b073000000"
+  },
+  "tests": {
+    "total": 738,
+    "passed": 738,
+    "failed": 0,
+    "skipped": 0,
+    "cancelled": 0
+  },
+  "commands": [
+    "node test/helpers/verified-environment.mjs",
+    "git diff --cached --check",
+    "base=$(mktemp -d)",
+    "git archive a5f2f94 src examples test/helpers/bulk-entries.mjs | tar -x -C \"$base\"",
+    "ln -s \"$PWD/node_modules\" \"$base/node_modules\"",
+    "KV_BASE_BENCH_WIDTH=1000 KV_BASE_BENCH_SRC=\"$base/src\" node test/benchmarks/reactive.mjs",
+    "KV_BASE_BENCH_WIDTH=1000 node test/benchmarks/reactive.mjs"
+  ],
+  "measurements": {
+    "sqlite": {
+      "width": 1000,
+      "readers": 32,
+      "before": [
+        {
+          "experiment": "initial",
+          "elapsedMs": 1760,
+          "payloadBytes": 6627316,
+          "finalWrites": 14415,
+          "evaluations": 1033,
+          "audit": {
+            "sources": 2067,
+            "trees": 5,
+            "occurrences": 1036,
+            "references": 0,
+            "claims": 0
+          }
+        },
+        {
+          "experiment": "unchanged-gate",
+          "elapsedMs": 5,
+          "payloadBytes": 2823,
+          "finalWrites": 6,
+          "evaluations": 1,
+          "audit": {
+            "sources": 2067,
+            "trees": 5,
+            "occurrences": 1036,
+            "references": 0,
+            "claims": 0
+          }
+        },
+        {
+          "experiment": "enable",
+          "elapsedMs": 713,
+          "payloadBytes": 1185837,
+          "finalWrites": 2071,
+          "evaluations": 1033,
+          "audit": {
+            "sources": 2067,
+            "trees": 5,
+            "occurrences": 1036,
+            "references": 0,
+            "claims": 0
+          }
+        },
+        {
+          "experiment": "cascade",
+          "elapsedMs": 719,
+          "payloadBytes": 1187762,
+          "finalWrites": 2075,
+          "evaluations": 1033,
+          "audit": {
+            "sources": 2067,
+            "trees": 5,
+            "occurrences": 1036,
+            "references": 0,
+            "claims": 0
+          }
+        }
+      ],
+      "after": [
+        {
+          "experiment": "initial",
+          "elapsedMs": 1319,
+          "payloadBytes": 5042722,
+          "finalWrites": 14415,
+          "evaluations": 1033,
+          "audit": {
+            "sources": 2067,
+            "trees": 5,
+            "occurrences": 1036,
+            "references": 0,
+            "claims": 0
+          }
+        },
+        {
+          "experiment": "unchanged-gate",
+          "elapsedMs": 6,
+          "payloadBytes": 1466,
+          "finalWrites": 6,
+          "evaluations": 1,
+          "audit": {
+            "sources": 2067,
+            "trees": 5,
+            "occurrences": 1036,
+            "references": 0,
+            "claims": 0
+          }
+        },
+        {
+          "experiment": "enable",
+          "elapsedMs": 682,
+          "payloadBytes": 718201,
+          "finalWrites": 2071,
+          "evaluations": 1033,
+          "audit": {
+            "sources": 2067,
+            "trees": 5,
+            "occurrences": 1036,
+            "references": 0,
+            "claims": 0
+          }
+        },
+        {
+          "experiment": "cascade",
+          "elapsedMs": 657,
+          "payloadBytes": 718892,
+          "finalWrites": 2075,
+          "evaluations": 1033,
+          "audit": {
+            "sources": 2067,
+            "trees": 5,
+            "occurrences": 1036,
+            "references": 0,
+            "claims": 0
+          }
+        }
+      ]
+    },
+    "foundationdb": {
+      "protocol": [
+        "Use test/helpers/foundationdb-environment.mjs with KV_BASE_FDB_SERVER and KV_BASE_FDB_CLI for a local isolated cluster. Run four fresh Node processes in baseline, candidate, candidate, baseline order. Each opens its own randomUUID namespace.",
+        "Use catalog, tenant, index and entry from each revision of test/helpers/bulk-entries.mjs. Create 384 records with entry(i, \"g\" + (i % 24), i, 0) for i from 0 through 383. Each has two slots.",
+        "In rounds 1 through 23 update the first 24 records in one engine.mutate call. Pass the round as the fourth entry argument. Capture adapter metrics in beforeCommit. Time the entire mutation with performance.now(). Discard the first three rounds per process as warmup.",
+        "Run engine.check() after each process workload. Within one engine.read call, measure the increase in nativeReads for 24 unbounded treeAggregate calls. Check each running sum equals 46n.",
+        "Medians pool 40 measured transactions per version. Native operation counts stay constant. Byte ranges include changes in the number of digits in the record values."
+      ],
+      "audit": {
+        "sources": 384,
+        "trees": 24,
+        "occurrences": 768,
+        "references": 0,
+        "claims": 0
+      },
+      "before": {
+        "transactions": 40,
+        "wholeSummaryReads": 48,
+        "median": {
+          "ms": 45.987,
+          "nativeReads": 290,
+          "nativeReadBytes": 175004,
+          "nativeWrites": 192,
+          "nativeWriteBytes": 112328
+        },
+        "nativeReadBytesRange": [
+          174980,
+          175004
+        ],
+        "nativeWriteBytesRange": [
+          112304,
+          112328
+        ],
+        "elapsedMs": [
+          [
+            46.507,
+            45.496,
+            45.86,
+            44.814,
+            48.504,
+            43.245,
+            48.835,
+            42.406,
+            44.266,
+            59.987,
+            48.117,
+            41.849,
+            77.739,
+            59.524,
+            55.162,
+            48.482,
+            44.062,
+            44.188,
+            41.633,
+            43.899
+          ],
+          [
+            50.541,
+            46.114,
+            51.445,
+            51.388,
+            50.23,
+            56.582,
+            47.956,
+            45.424,
+            43.717,
+            45.566,
+            46.747,
+            43.269,
+            50.705,
+            44.285,
+            51.344,
+            44.983,
+            41.483,
+            43.802,
+            41.984,
+            59.521
+          ]
+        ]
+      },
+      "after": {
+        "transactions": 40,
+        "wholeSummaryReads": 24,
+        "median": {
+          "ms": 24.569,
+          "nativeReads": 290,
+          "nativeReadBytes": 86564,
+          "nativeWrites": 192,
+          "nativeWriteBytes": 56600
+        },
+        "nativeReadBytesRange": [
+          86540,
+          86564
+        ],
+        "nativeWriteBytesRange": [
+          56576,
+          56600
+        ],
+        "elapsedMs": [
+          [
+            27.771,
+            25.161,
+            24.556,
+            22.874,
+            24.207,
+            24.874,
+            23.215,
+            24.848,
+            23.194,
+            22.687,
+            23.13,
+            24.582,
+            25.764,
+            22.945,
+            22.812,
+            22.164,
+            22.699,
+            29.907,
+            23.733,
+            29.156
+          ],
+          [
+            27.434,
+            25.527,
+            30.458,
+            23.792,
+            24.758,
+            25.425,
+            23.263,
+            23.395,
+            22.979,
+            22.586,
+            22.566,
+            23.242,
+            32.533,
+            32.204,
+            31.428,
+            35.489,
+            30.955,
+            68.46,
+            22.554,
+            66.002
+          ]
+        ]
+      }
+    },
+    "sparseAuthority": {
+      "witness": "test/helpers/durable-engine.mjs",
+      "adapters": [
+        "SQLite",
+        "FoundationDB"
+      ],
+      "descendants": 128,
+      "matchingRootHeaders": 4,
+      "descendantPrefixRows": 8,
+      "permittedStreams": 3,
+      "hydratedCandidates": 3,
+      "scannedKeys": 12,
+      "discoveryBudget": 24
+    },
+    "partitionOverlap": {
+      "witness": "test/compact-indexes.test.mjs",
+      "partitions": 17,
+      "peakSimultaneousRootReads": 8,
+      "committedChangesOnInjectedFailure": 0
+    }
+  },
+  "limits": [
+    "The candidate hash covers the packaged release before adding this evidence and its checkpoint entry. Git tree IDs label the exact code, examples and tests. The installed package ran with an isolated FoundationDB 7.3.81 cluster and SQLite.",
+    "SQLite figures are single runs. Payload bytes count logical UTF-8 keys and encoded values. FoundationDB measurements include adapter key prefixes but exclude conflict ranges, wire overhead, physical disk layout and replication.",
+    "The FoundationDB run compares the combined implementation under one local writer. It does not establish production throughput or the individual timing contribution of each change.",
+    "Both durable adapters require fresh namespaces. Changes to parent links can invalidate other authorized cursors in the same tenant. In-memory fixture authority still traverses its graph and memory range scans enumerate the Map.",
+    "Overlapping range aggregation, reverse interval algorithms, quota retention, migration, storage limits, contention control, DAG compression and cursor persistence are outside this checkpoint."
+  ]
+}

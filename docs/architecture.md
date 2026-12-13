@@ -82,10 +82,21 @@ maintained order and subscriber matches against an independent source-derived
 reference. A store with an incompatible key format requires explicit rejection or
 rebuild. Candidate generation keys must be disjoint from the active generation.
 
+Format 6 encodes physical key components with byte tags and escaped NUL
+terminators inside the shared UTF-8 key contract. Fixed-width digests retain
+all bits in base64url. Index signatures use the JSON encoding of the
+validated string arrays. Numeric ordering remains an AVL comparison. The
+key codec needs equality and exact prefix boundaries for these components.
+Both durable adapters use one versioned V8 codec. It stores the ordered fields
+of ordinary tree nodes and headers positionally. Other shapes and objects
+that refer back to their root keep the general graph encoding.
+
 Each occurrence owns left/right links, height or balance metadata, structural size
 and summaries. A business root header stores the head token, partition, size,
-aggregates and a 128-bit random revision. One point read supplies the planner
-and scheduler. Deleting the final member drops the header. Internal runtime
+aggregates and a 128-bit random revision. One point read supplies a full
+fold, final validation, planning or scheduling. Header shape and partition
+are checked at the fold. The independent checker compares stored values
+against recomputed source facts. Deleting the final member drops the header. Internal runtime
 and routing trees only need the head token. Keep source bodies separate
 from engine-owned membership entries so unrelated index-node changes do not all
 rewrite the source body. All entries still share one atomic transaction. Logical
@@ -95,6 +106,12 @@ segment objects need not be serialized as one giant source record.
 old/final membership multisets: remove old positions, insert new, repair changed
 contributions, skip unchanged projections. Retargets affect old and new partitions;
 deleting the final occurrence changes that partition to the monoid identity.
+Group edits by physical root. Up to eight disjoint groups at the same
+dependency level can overlap asynchronous reads. Each has its own node
+workspace. Drain the batch before starting the next one or propagating a
+failure. Each group retains the sorted AVL bulk algorithm. Final checks
+and one commit still cover the complete mutation.
+
 Repeated references/participation require stable occurrence IDs and defined duplicate
 semantics. Structural occurrence count and distinct-source count are different.
 
@@ -321,8 +338,24 @@ enclosing keys prove exclusion. Once earlier components can differ, a later
 axis can restart and further pruning needs a narrower subtree. Worst-case
 work for an unconstrained leading field can be linear.
 
-The shipped reader opens one partition per accessible owner and merges streams in
-order with bounded initialization and candidate work. The catalog compiles
+For a consistent owner dimension, the physical root suffix puts the owner
+last. This keeps all owners for the other bound dimensions under one prefix.
+The public tuple, stored header and AVL order keep their declared positions.
+No additional directory or global count is maintained. The reader checks a
+small owner set directly. For wider queries it advances bounded pages of
+both the descendant prefix and the matching root prefix. A completed prefix
+defines the candidates for exact probes against the other side. Headers and
+permission checks are reused across index selection and stream setup.
+A checked cursor binds sorted pairs of populated owner and revision so a
+different discovery direction preserves the same proof.
+
+To avoid reading every descendant just to fence a cursor, administrative
+edge edits advance an exact revision on the tenant's existing authority
+state record. A change elsewhere in the same tenant graph can therefore
+invalidate a cursor. Business data edits leave this revision alone.
+
+The reader merges eligible streams in order with bounded initialization
+and candidate work. The catalog compiles
 trusted owner positions and eligible slots once per model and index. A shared
 tree can contain other models or slots. Source hydration verifies all candidates
 before disclosing eligible records.
@@ -525,7 +558,7 @@ login while rejecting old sessions/results. Authorized cursors include the priva
 session binding in their authority fence. Enrollment and individual principal
 changes are privileged operator functions.
 
-Format 5 separates storage identity from the installed catalog revision.
+Format 6 separates storage identity from the installed catalog revision.
 The format, catalog name and application version determine the storage
 namespace. Hashes cover models, tagged variants, structural indexes,
 contributors and used implementation versions. Pages of up to 512 entries

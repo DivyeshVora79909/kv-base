@@ -126,8 +126,10 @@ The compiler and independent inspectors use generated contracts internally.
 ### Adding a model or operation
 
 Keep the catalog name and version fixed when extending the same application.
-Start a new store on format 5. The first write installs the catalog. For an
-existing format 5 tenant, prepare the complete next declaration, then run
+Start with an empty format 6 namespace. SQLite and FoundationDB check the
+shared value format on open and reject an older store. There is no in-place
+conversion. The first write installs the catalog. For an existing format 6
+tenant, prepare the complete next declaration, then run
 `install` on the new engine before serving requests.
 
 ```js
@@ -405,7 +407,9 @@ pre-existing omission.
 - `treeSelect(tx, catalog, scope, rank)`: zero-based structural occurrence selection.
   Missing keys/out-of-range ranks return `undefined`; invalid ranks reject.
 - `treeAggregate(tx, catalog, scope, { lower, upper }?)`: ordered aggregate map.
-  Bounds are `{ value, inclusive? }` on the declared order domain (inclusive by default),
+  With no bounds a persistent business tree needs one header read. This also
+  supplies the complete fold for final validators. Use `readRoot` when you
+  need the actual node. Bounds are `{ value, inclusive? }` on the declared order domain (inclusive by default),
   applying equally to all record/slot ties. A complete occurrence bound adds both
   `sourceId` and `slot`: `{ value, sourceId, slot, inclusive? }`, cutting within a tie
   group in order/source/slot order. Empty ranges return monoid identities.
@@ -719,7 +723,10 @@ evidence and publishes a touched-key overlay without copying the complete store.
 Point operations use Map lookup; prefix scans enumerate the entire Map and sort matches,
 so reference guards using scans are not logarithmic index queries. AVL point/select/range
 reads and per-membership repairs take O(h) logical path work for bounded summaries;
-a whole-root fold takes O(1) logical reads. Unchanged projections still require O(h)
+a whole-root fold takes O(1) logical reads. Bulk maintenance can have up to
+eight independent partitions in progress per batch. Their storage reads can
+overlap on asynchronous adapters. All partitions share the same transaction.
+Unchanged projections still require O(h)
 guarded lookup but cause zero physical occurrence writes; a complete no-op on an
 initialized valid store causes zero physical writes. Variable-width BigInt cost,
 multiple memberships, cascades and adapter scans add work. Values are detached;
@@ -934,8 +941,17 @@ the limit. This estimate counts all occurrences in those partitions, including
 other contributors and rows outside the requested range. The host can inspect
 the chosen signature in `onMetrics`. Budget for these reads and owner discovery.
 
-Resolve owner scope once, open each permitted owner stream, hydrate its head, and
-merge with a heap using exact order/source/slot comparison. Advancing a popped stream
+Small permission sets use direct root probes. For wider sets, if the index
+has a consistent owner position, the server pages through two prefixes in
+one snapshot. One contains reachable owners and the other contains populated
+roots for the bound dimensions. When the roots run out first, it checks each
+owner against current permissions. When the owners run out first, it probes
+their roots. It also handles the actor and directly readable parent groups.
+An ambiguous physical layout uses the owner path. A standalone in-memory
+policy still resolves its graph in memory.
+
+The reader opens the resulting streams and merges their hydrated heads with
+a heap using exact order/source/slot comparison. Advancing a popped stream
 retains its traversal stack; it does not seek from the root for each row. Source
 hydration validates the schema, tenant, ID, model, projected partition, occurrence
 slot/order and contribution before disclosure. Dangling/mismatched candidates reject
@@ -959,15 +975,15 @@ Every exhausted limit throws `WORK_LIMIT` and returns no partial page:
 
 | Option | Default | Charged work |
 | --- | ---: | --- |
-| `maxDiscovery` | 10000 | Actor visit, traversed descendant edges, direct parents, owner stream candidates or incoming entries |
-| `maxStreams` | 256 | Owner stream setups, including absent roots |
+| `maxDiscovery` | 10000 | Actor, parents, descendant entries, root candidates, permission probes or incoming entries |
+| `maxStreams` | 256 | Owner stream setups, including absent roots on small direct probes |
 | `maxCandidates` | 10000 | Hydrated candidate occurrences/references, including filtered incoming entries |
 | `maxRefills` | 10000 | Stream advances after an output is popped, including exhausted streams |
 | `maxNodeVisits` | 100000 | Loaded tree nodes |
 | `maxBatchCalls` | 10000 | Reader `getMany` calls, including catalog/root/source reads |
-| `maxReadBytes` | 16777216 | UTF-8 keys plus canonical encoded fetched values and incoming entries |
+| `maxReadBytes` | 16777216 | UTF-8 keys and canonical values of metered fetches and discovery pages |
 | `maxOutputBytes` | 4194304 | Canonical encoded disclosed records |
-| `maxScannedKeys` | 1000000 | Physical enumerated keys reported by memory `tx.inspect()` |
+| `maxScannedKeys` | 1000000 | Physical keys inspected by discovery scans on the selected adapter |
 | `batchSize` | 32 | Positive maximum keys per fetch call; it does not promise full batches |
 
 An optional trusted `onMetrics(metrics)` receives `discovery`, `streams`, `candidates`,
@@ -1149,7 +1165,10 @@ pages, each request reads the current committed state after the last complete
 key. Rows inserted ahead may appear. A change of sort position can repeat
 or omit a row. Live handles still bind the query, chosen index, generation
 and current authority, including the HTTP session and restore fence.
-Changing modes requires a fresh query.
+Both modes bind the tenant's durable authority graph revision. Adding or
+removing any parent link in that tenant invalidates an authorized cursor,
+even when the link concerns another user. Start a fresh query on
+`STALE_CURSOR` or when changing modes.
 
 Each populated business root holds a random revision, size and aggregates.
 Changes to member records update the affected headers, including payload-only

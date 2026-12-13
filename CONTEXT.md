@@ -30,6 +30,8 @@ Retain full replay when changed ranges may affect generated outputs.
 Seek by the last complete key. Check partition revisions by default or opt
 into a live view while retaining permission checks. A later component of a
 composite order can exclude whole branches when earlier components are fixed.
+For owner queries, intersect existing populated roots with exact permissions.
+Use direct probes for small owner sets. Keep this decision inside one snapshot.
 
 The [shared host](src/tenant-host.mjs) discovers tenants through the ordered
 keys of private Tenant records. The [authority store](src/authority-store.mjs)
@@ -51,7 +53,7 @@ fences, password checks and provider protocols remain server responsibilities.
    by the same record, even when their sort keys match.
 3. Only populated groups have roots. An ordered AVL tree stores enough
    information to skip whole subtrees, page by rank and combine ranges.
-   A count answers how many. A sum gives the balance. A minimum running
+   Read the stored header for a whole partition. A count answers how many. A sum gives the balance. A minimum running
    balance catches a temporary overdraft even when the final sum is positive.
    One model can use an index alone or several can contribute to it.
 4. A correction can move a charge between invoices and change a past balance.
@@ -63,6 +65,7 @@ fences, password checks and provider protocols remain server responsibilities.
    Stop a branch when its consumed values stay equal. Reject cycles,
    duplicate claims, dangling references and invalid final balances. Apply
    all source changes, derived values and index edits together or none.
+   Independent tree edits can overlap their reads inside that one transaction.
 5. Reuse a complete single-dimension index for reverse lookups and deletion
    checks. Keep separate evidence when the index misses references or loses
    their positions. The dependency on an interval includes the exact index,

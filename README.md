@@ -25,7 +25,8 @@ queue summaries to choose work across resources. Its global views live in
 memory and are rebuilt from durable roots. [Signed webhook events](docs/api.md#authenticated-webhook-inbox)
 use the same queue machinery.
 
-Start with a fresh format 5 namespace. You can [install another model or
+Start with a fresh format 6 namespace. Both durable stores use a new binary
+value format and reject older stores. You can [install another model or
 operation](docs/api.md#adding-a-model-or-operation) without rebuilding
 existing indexes. To add an ordering to populated data, preview
 `target.planBackfill(previousCatalog)` and run a checked
@@ -38,7 +39,8 @@ from the last key as records change. Full inventory checks remain available thro
 `engine.check()`. Models are private unless they opt in with
 `access: true`. Declare `http: 'read'` or `http: 'write'` for the generic
 routes. Authorized reads can select a compatible index by observed
-partition sizes. A group can grant actions
+partition sizes. On wide permission sets, they can check the owners of
+populated roots without listing every descendant. A group can grant actions
 without granting the right to edit its own records. The
 [authorized example](examples/authorized.mjs) shows the distinction.
 

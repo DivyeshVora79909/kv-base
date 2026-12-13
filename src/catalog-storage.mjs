@@ -2,7 +2,7 @@ import { readBatches } from './kv-data.mjs';
 import { fail, fingerprint } from './values.mjs';
 import { activeGenerationKey, catalogKey, definitionsKey, initialGeneration } from './keys.mjs';
 
-export const representationVersion = 5;
+export const representationVersion = 6;
 const mismatch = () => fail('CATALOG_MISMATCH', 'Installed definitions require validation or rebuilding');
 
 // Compare independently hashed declarations. An additional contributor changes

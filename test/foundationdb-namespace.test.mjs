@@ -18,7 +18,7 @@ for (const order of ['parent-first', 'nul-extension-first']) test(`primary FDB e
     assert.deepEqual(checkpoint.rows.map(([key]) => key), [suffix(0, 'source/value'), suffix(1, 'original'), suffix(2, 'format')]);
     assert.deepEqual(decodeKvData(checkpoint.rows[0][1]), { namespace: prefix, exact: 90071992547409931234567n });
     assert.deepEqual(decodeKvData(checkpoint.rows[1][1]), { id: 'original', digest: prefix, result: { original: prefix } });
-    assert.equal(checkpoint.rows[2][1].toString(), 'kv-base-node-v8-1');
+    assert.equal(checkpoint.rows[2][1].toString(), 'kv-base-node-v8-2');
   }
   await stores.get(prefixes[2]).transact(tx => tx.set('source/later', 'only deepest namespace'));
   assert.deepEqual(await stores.get(prefixes[0]).captureCheckpoint(), originals.get(prefixes[0])); assert.deepEqual(await stores.get(prefixes[1]).captureCheckpoint(), originals.get(prefixes[1]));

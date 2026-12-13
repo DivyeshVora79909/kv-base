@@ -1,9 +1,9 @@
 import { resolve } from 'node:path';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { copyKvData as copy, checkKvKey, WriteOverlay } from './kv-data.mjs';
-import { encodeKvData, decodeKvData, sameKvData } from './values.mjs';
+import { kvFormat as format, encodeKvData, decodeKvData, sameKvData } from './values.mjs';
 
-const context = new AsyncLocalStorage(), format = 'kv-base-node-v8-1', apiVersion = 720;
+const context = new AsyncLocalStorage(), apiVersion = 720;
 const error = (code, message, cause) => Object.assign(new Error(message, cause ? { cause } : undefined), { code });
 let sdk;
 async function loadSdk() {

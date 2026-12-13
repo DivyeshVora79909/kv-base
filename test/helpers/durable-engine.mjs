@@ -1,3 +1,6 @@
+import { authorityStore } from '../../src/authority-store.mjs';
+import { prepareAuthority } from '../../src/authority.mjs';
+import { byOwner, dimensionsCatalog } from '../../examples/dimensions.mjs';
 import {added,extended} from './ordering-extension.mjs';
 import { intent,externalKey } from '../effects-fixture.mjs';
 import { createKeyring,createTenantHost, effectModels, messagingOperations,acceptEffectInTransaction } from '../../src/index.mjs';
@@ -14,6 +17,120 @@ import { causalDefinition, causalCalculations, causalDiamond, causalOutput, caus
 
 export function registerDurableEngineConformance(name, database) {
 const put = record => ({ type: 'put', record });
+
+test(
+  name + ': sparse owner discovery, checked and live pages share exact transactional authority',
+  async t => {
+    const store = await (await database(t))(),
+      catalog = dimensionsCatalog(),
+      tenant = 'T';
+    t.after(() => store.close());
+    const engine = createEngine({ store, catalog, tenant });
+    const graph = authorityStore(catalog, tenant, 'auth/', id => 'credential/' + id);
+    const node = (id, kind, parents) => ({
+      id,
+      kind,
+      parents,
+      active: true,
+      grants: { admin: id === 'reader', resources: { Line: ['read'] } },
+    });
+    const descendants = Array.from({ length: 128 }, (_, i) => node('sub' + i, 'group', ['reader']));
+    const policy = prepareAuthority(catalog, {
+      tenant,
+      principals: [
+        node(tenant, 'tenant', []),
+        node('group', 'group', [tenant]),
+        node('reader', 'user', ['group']),
+        node('hidden', 'group', [tenant]),
+        ...descendants,
+      ],
+    });
+    await engine.transact(async tx => {
+      await tx.set('credential/reader', true);
+      await graph.initialize(tx, policy);
+    });
+    const context = { tenant, actor: 'reader' },
+      options = { getAuthority: graph.authority, maxDiscovery: 24, maxStreams: 3 };
+    const query = { model: 'Line', index: byOwner, partition: ['a'], limit: 10 };
+    const invoice = id => ({ tenant, id, model: 'Invoice', owner: 'group', createdAt: '0', data: {} });
+    const line = (owner, at, invoiceId = 'a') => ({
+      tenant,
+      id: invoiceId + at,
+      model: 'Line',
+      owner,
+      createdAt: String(at),
+      data: { invoiceId, cents: '1', posted: String(at) },
+    });
+    const initial = [
+      invoice('a'),
+      invoice('b'),
+      line('hidden', 0),
+      line('reader', 1),
+      line('group', 2),
+      line('sub99', 3),
+      ...descendants.slice(0, 60).map((s, i) => line(s.id, i, 'b')),
+    ];
+    await engine.mutate(initial.map(put));
+    const read = (q = query, opts = {}) => engine.readAuthorized(context, q, { ...options, ...opts });
+    let metrics;
+    const expected = ['a1', 'a2', 'a3'];
+    assert.deepEqual(
+      (await read(query, { onMetrics: m => (metrics = m) })).records.map(r => r.id),
+      expected,
+    );
+    assert.equal(metrics.scans, 2);
+    assert.equal(metrics.scannedKeys, 12); // eight domination entries and four root headers
+    assert.equal(metrics.streams, 3);
+    assert.equal(metrics.candidates, 3);
+    for (const budget of [{ maxScannedKeys: 11 }, { maxDiscovery: metrics.discovery - 1 }, { maxStreams: 2 }])
+      await assert.rejects(read(query, budget), { code: 'WORK_LIMIT' });
+    const automatic = { model: 'Line', orderBy: ['createdAt'], where: { invoiceId: 'a' }, limit: 10 };
+    assert.deepEqual(
+      (await read(automatic)).records.map(r => r.id),
+      expected,
+    );
+    const distinct = { model: 'Line', index: byOwner, partitions: [['a']], prefixLength: 1, limit: 10 };
+    assert.deepEqual(await engine.distinctAuthorized(context, distinct, options), {
+      values: [[1n], [2n], [3n]],
+    });
+    assert.deepEqual(await read({ ...query, partition: ['missing'] }), { records: [] });
+    const wide = await read(
+      { ...query, partition: ['b'], limit: 100 },
+      { maxStreams: 60, maxDiscovery: 180 },
+    );
+    assert.deepEqual(
+      wide.records.map(r => r.id),
+      Array.from({ length: 60 }, (_, i) => 'b' + i),
+    );
+    await engine.rebuild();
+    assert.deepEqual(
+      (await read()).records.map(r => r.id),
+      expected,
+    );
+    const page = consistency => engine.authorizedPage(context, { ...query, limit: 1, consistency }, options);
+    const resume = (consistency, cursor) =>
+      engine.authorizedPage(
+        context,
+        { ...query, limit: 1, consistency },
+        { ...options, maxStreams: 5, cursor },
+      );
+    const checked = await page('checked'),
+      live = await page('live');
+    await engine.mutate([put(line('sub50', 4))]);
+    await assert.rejects(resume('checked', checked.cursor), { code: 'STALE_CURSOR' });
+    const second = await resume('live', live.cursor);
+    assert.equal(second.records[0].id, 'a2');
+    await engine.transact(tx => graph.change(tx, { put: [node('sub99', 'group', [tenant])] }));
+    await assert.rejects(resume('live', second.cursor), { code: 'STALE_CURSOR' });
+    assert.deepEqual(
+      (await read()).records.map(r => r.id),
+      ['a1', 'a2', 'a4'],
+    );
+    await engine.read(graph.check);
+    await engine.check();
+  },
+);
+
 test(
   name + ': paged ordering build preserves old indexes, rolls back and resumes after lost progress',
   async t => {

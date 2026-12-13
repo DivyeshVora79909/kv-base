@@ -1,7 +1,7 @@
 import { settlementOracle } from './calculation-oracle.mjs';
 import { GENERATED_PREFIX } from './calculation-identity.mjs';
 import { canonical, fingerprint, compareDomain, decodeDomain, fail } from './values.mjs';
-import { reactivePrefix, producerKey, reservationKey, potentialOwnerKey, rootKey, nodeKey, occurrenceToken, allRootsPrefix, allNodesPrefix } from './keys.mjs';
+import { reactivePrefix, routesPrefix, producerKey, reservationKey, potentialOwnerKey, rootKey, nodeKey, occurrenceToken, allRootsPrefix, allNodesPrefix } from './keys.mjs';
 
 const ensure = (condition, message) => { if (!condition) fail('INTEGRITY', message); };
 const same = (a,b) => canonical(a) === canonical(b);
@@ -116,7 +116,7 @@ export async function checkReactive(tx,catalog,tenant,actualRecords) {
   inventory(privateRows,expectedPrivate,'Reactive private');
   const potentialCatalog = {identity:fingerprint(['internal-potential-avl-v1',catalog.storageId]),views:Object.fromEntries(Object.entries(catalog.views).map(([name,v]) => [name,{contract:{partition:v.contract.partition,order:v.contract.order,aggregates:{}}}]))};
   const potential = await checkForest(tx,potentialCatalog,tenant,potentials,'Potential');
-  const routeBase = `routes/v1/${canonical(tenant)}/${catalog.storageId}/`, expectedRoutes = new Map(), intervals = [];
+  const routeBase = routesPrefix(catalog,tenant), expectedRoutes = new Map(), intervals = [];
   const intervalViews = Object.create(null);
   for (const [name,v] of Object.entries(catalog.views)) for (const bounded of [false,true]) {
     const domain = v.contract.order;

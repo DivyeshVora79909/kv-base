@@ -1,7 +1,7 @@
 import { canonical, fingerprint, decodeDomain, compareDomain, fail } from './values.mjs';
 import { readBatches } from './kv-data.mjs';
 import { normalizeRange, belowRange, aboveRange, compareKey } from './range.mjs';
-import { rootKey, nodeKey, occurrenceToken } from './keys.mjs';
+import { rootKey, nodeKey, occurrenceToken, routesPrefix as base } from './keys.mjs';
 import { partitionEdits } from './tree.mjs';
 import { normalizeScope } from './index-declaration.mjs';
 
@@ -55,7 +55,6 @@ function registration(catalog, r) {
   for (const k of ['lower', 'upper']) if (own(r, k)) range[k] = r[k];
   return { slot, kind: r.kind, ...s, ...normalizeRange(catalog.views[s.view].contract.order, range) };
 }
-const base = (c, t) => `routes/v1/${canonical(t)}/${c.storageId ?? c.identity}/`;
 const listKey = (c, t, s) => `${base(c, t)}list/${canonical(s)}`;
 const rowKey = (c, t, s, slot) => `${base(c, t)}row/${canonical([s, slot])}`;
 const directPrefix = (c, t, r) => `${base(c, t)}direct/${canonical([r.sourceId, r.selector])}/`;

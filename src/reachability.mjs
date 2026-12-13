@@ -17,18 +17,29 @@ export function reachability(prefix, { corrupt, cycle }) {
     return support(await tx.get(from(ancestor) + canonical(target)), target) > 0;
   }
 
-  async function descendants(tx, ancestor, limit = Infinity) {
+  async function page(tx, ancestor, limit, gt) {
     const prefix = from(ancestor);
     const rows = await tx.scan({
       prefix,
-      ...(Number.isSafeInteger(limit) && limit < Number.MAX_SAFE_INTEGER ? { limit: limit + 1 } : {}),
+      ...(gt !== undefined && { gt }),
+      ...(Number.isSafeInteger(limit) && { limit }),
     });
-    if (rows.length > limit) fail('WORK_LIMIT', 'Descendant discovery budget exceeded');
-    return rows.map(({ key, value }) => {
-      if (!value || key !== prefix + canonical(value.id) || !support(value, value.id) || value.id === ancestor)
+    for (const { key, value } of rows) {
+      if (
+        !value ||
+        key !== prefix + canonical(value.id) ||
+        !support(value, value.id) ||
+        value.id === ancestor
+      )
         corrupt();
-      return value.id;
-    });
+    }
+    return rows;
+  }
+
+  async function descendants(tx, ancestor, limit = Infinity) {
+    const rows = await page(tx, ancestor, limit + 1);
+    if (rows.length > limit) fail('WORK_LIMIT', 'Descendant discovery budget exceeded');
+    return rows.map(row => row.value.id);
   }
 
   // Apply a single edge change against the caller's current topology in
@@ -54,5 +65,5 @@ export function reachability(prefix, { corrupt, cycle }) {
       if (changed.length) for (const p of await parentsOf(parent)) work.push({ parent: p, targets: changed });
     }
   }
-  return { has, descendants, propagate };
+  return { has, descendants, page, propagate };
 }

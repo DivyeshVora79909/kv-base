@@ -1,6 +1,6 @@
 import { minHeap } from './min-heap.mjs';
 import { randomBytes } from 'node:crypto';
-import { readBatches } from './kv-data.mjs';
+import { forBatches, readBatches } from './kv-data.mjs';
 import { canonical, decodeDomain, fail } from './values.mjs';
 import { compareKey, normalizeRange, belowRange, aboveRange } from './range.mjs';
 import { rootKey, nodeKey, occurrenceToken } from './keys.mjs';
@@ -83,6 +83,38 @@ export async function readRoot(tx,catalog,scope) {
   if (!header || typeof header.head !== 'string') fail('CORRUPT_STATE', 'Invalid root header');
   return context(tx,catalog,scope).get(header.head);
 }
+// Persistent roots carry the complete fold. Pointer-only trees (including
+// the volatile forest) still keep that information in the first node.
+async function fullSummary(tx, catalog, scope, c) {
+  const key = rootKey(catalog, scope),
+    header = await tx.get(key);
+  if (header === undefined) return c.identity();
+  const corrupt = () => fail('CORRUPT_STATE', 'Invalid root summary');
+  if (!header || typeof header.head !== 'string' || !header.head.length) corrupt();
+  const fields = Object.keys(header).length;
+  if (fields === 1) return (await c.get(header.head)).aggregates;
+  const { aggregates, partition, revision, size } = header;
+  if (
+    fields !== 5 ||
+    !Number.isSafeInteger(size) ||
+    size < 1 ||
+    typeof revision !== 'string' ||
+    !/^[0-9a-f]{32}$/.test(revision) ||
+    !aggregates ||
+    typeof aggregates !== 'object' ||
+    ![Object.prototype, null].includes(Object.getPrototypeOf(aggregates)) ||
+    Object.keys(aggregates).length !== Object.keys(c.contract.aggregates).length ||
+    Object.keys(c.contract.aggregates).some(name => !Object.hasOwn(aggregates, name))
+  )
+    corrupt();
+  try {
+    if (rootKey(catalog, { ...scope, partition }) !== key) corrupt();
+  } catch {
+    corrupt();
+  }
+  return aggregates;
+}
+
 async function setHead(tx,catalog,scope,before,after) {
   if (before === after) return;
   if (after === null) await tx.delete(rootKey(catalog,scope));
@@ -90,22 +122,30 @@ async function setHead(tx,catalog,scope,before,after) {
 }
 // Group projected occurrences without losing repeated membership slots.
 export function partitionEdits(catalog, originalRevisions) {
-  const partitions=new Map();
-  function collect(rows,side,changed) {
+  const partitions = new Map();
+  function collect(rows, side, changed) {
     for (const row of rows) {
-      const {tenant,view,partition}=row;
-      const key=canonical([tenant,view,partition]);
-      if (!partitions.has(key)) partitions.set(key,{scope:{tenant,view,partition},before:[],after:[]});
-      const group=partitions.get(key);
+      const { tenant, view, partition } = row;
+      const key = rootKey(catalog, row);
+      if (!partitions.has(key))
+        partitions.set(key, { scope: { tenant, view, partition }, before: [], after: [] });
+      const group = partitions.get(key);
       group[side].push(row);
-      if (changed) group.changed=true;
+      if (changed) group.changed = true;
     }
   }
   return {
-    add(before,after,changed=false) { collect(before,'before',changed); collect(after,'after',changed); },
+    add(before, after, changed = false) {
+      collect(before, 'before', changed);
+      collect(after, 'after', changed);
+    },
     async apply(tx) {
-      for(const {scope,before,after,changed} of partitions.values())
-        await editPartition(tx,catalog,scope,before,after,originalRevisions, changed);
+      // Disjoint roots own disjoint node keys. Overlap their I/O within this
+      // transaction, draining the entire batch before validation or rollback.
+      const edit = ({ scope, before, after, changed }) =>
+        editPartition(tx, catalog, scope, before, after, originalRevisions, changed);
+      if (partitions.size === 1) return edit(partitions.values().next().value);
+      await forBatches(partitions.values(), 8, edit);
     },
   };
 }
@@ -291,8 +331,8 @@ export async function treeAggregate(tx,catalog,scope,options={}) {
   // all subtrees between those spines contribute their stored summaries.
   async function suffix(n) { if(!n)return c.identity(); enter(seen,occurrenceToken(n)); if(below(n))return suffix(await c.get(n.right)); return c.combine(c.combine(await suffix(await c.get(n.left)),n.contributions),(await c.get(n.right))?.aggregates??c.identity()); }
   async function prefix(n) { if(!n)return c.identity(); enter(seen,occurrenceToken(n)); if(above(n))return prefix(await c.get(n.left)); return c.combine(c.combine((await c.get(n.left))?.aggregates??c.identity(),n.contributions),await prefix(await c.get(n.right))); }
+  if(lower===undefined&&upper===undefined)return fullSummary(tx,catalog,scope,c);
   let n=await readRoot(tx,catalog,scope);
-  if(lower===undefined&&upper===undefined)return n?.aggregates??c.identity();
   while(n) { enter(seen,occurrenceToken(n)); if(below(n))n=await c.get(n.right);else if(above(n))n=await c.get(n.left);else return c.combine(c.combine(await suffix(await c.get(n.left)),n.contributions),await prefix(await c.get(n.right))); }
   return c.identity();
 }

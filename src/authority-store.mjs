@@ -62,7 +62,7 @@ export function authorityStore(catalog, tenant, prefix, credentialKey) {
     record: { tenant, id, owner: id, model: 'Principal', createdAt: '0', data },
   });
   const pairs = base + 'dominates/';
-  const { has, descendants, propagate } = reachability(pairs, {
+  const { has, descendants, page, propagate } = reachability(pairs, {
     corrupt,
     cycle: () => invalid('Principal cycle'),
   });
@@ -82,16 +82,22 @@ export function authorityStore(catalog, tenant, prefix, credentialKey) {
       corrupt();
     }
   }
-  async function authority(tx) {
+  async function readState(tx) {
     const state = await tx.get(stateKey);
     if (state === undefined) fail('IDENTITY_UNINITIALIZED', 'Identity has not been initialized');
     if (
-      state?.version !== 'identity-3' ||
+      state?.version !== 'identity-4' ||
       state.tenant !== tenant ||
       state.catalog !== catalog.storageId ||
-      typeof state.enrollment !== 'string'
+      typeof state.enrollment !== 'string' ||
+      typeof state.topology !== 'string' ||
+      !/^(0|[1-9][0-9]*)$/.test(state.topology)
     )
       corrupt();
+    return state;
+  }
+  async function authority(tx) {
+    const state = await readState(tx);
     return bindAuthority(catalog, tenant, state.enrollment, tx, async (actor, charge, enumerate) => {
       charge(1);
       const stored = await tx.get(key(actor));
@@ -117,7 +123,17 @@ export function authorityStore(catalog, tenant, prefix, credentialKey) {
         }
         return hits.get(id);
       }
-      return { node: value, nodes, descendants: visible, lookup: enumerate === false ? lookup : undefined };
+      async function owners(limit, gt) {
+        const rows = await page(tx, actor, limit, gt);
+        for (const row of rows) hits.set(row.value.id, true);
+        return rows;
+      }
+      return {
+        node: value,
+        nodes,
+        descendants: visible,
+        ...(enumerate === false && { lookup, owners, topology: state.topology }),
+      };
     });
   }
   async function user(tx, actor) {
@@ -169,10 +185,11 @@ export function authorityStore(catalog, tenant, prefix, credentialKey) {
     const rows = await inventory(tx, prepared);
     for (const [k, v] of rows) await tx.set(k, v);
     await tx.set(stateKey, {
-      version: 'identity-3',
+      version: 'identity-4',
       tenant,
       catalog: catalog.storageId,
       enrollment: prepared.identity,
+      topology: '0',
     });
   }
   async function check(tx) {
@@ -199,7 +216,7 @@ export function authorityStore(catalog, tenant, prefix, credentialKey) {
       !Array.isArray(remove)
     )
       invalid('Expected principal edits');
-    await authority(tx);
+    const state = await readState(tx);
     const updates = new Map(),
       review = new Set(enrolled ? [enrolled] : []),
       drop = new Set(remove);
@@ -261,7 +278,8 @@ export function authorityStore(catalog, tenant, prefix, credentialKey) {
       await propagate(tx, parent, child, -1, parentsOf);
     }
     for (const [parent, child] of additions) {
-      if (drop.has(parent) || (!updates.has(parent) && !(await tx.get(key(parent))))) invalid('Unknown parent');
+      if (drop.has(parent) || (!updates.has(parent) && !(await tx.get(key(parent)))))
+        invalid('Unknown parent');
       await propagate(tx, parent, child, 1, parentsOf);
       working.get(child).add(parent);
     }
@@ -288,6 +306,10 @@ export function authorityStore(catalog, tenant, prefix, credentialKey) {
     }
     if (!(await tx.scan({ prefix: admins, limit: 1 })).length)
       invalid('Retain an enrolled active administrator');
+    // A cursor can bind the graph without listing every descendant. Only
+    // administrative edge changes advance this tenant's existing state row.
+    if (additions.length || deletions.length)
+      await tx.set(stateKey, { ...state, topology: String(BigInt(state.topology) + 1n) });
     return { addedEdges: additions.length, removedEdges: deletions.length };
   }
   return { initialize, authority, user, resolve, change, check };

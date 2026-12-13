@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { prepareCatalog, createMemoryStore, indexId, prepareAuthority, treeAggregate, canonical } from '../src/index.mjs';
 import { createEngine } from '../src/lifecycle.mjs';
-import { rootKey, sourcePrefix, sourceKey, allNodesPrefix, reservationPrefix } from '../src/keys.mjs';
+import { rootKey, sourcePrefix, sourceKey, allRootsPrefix, allNodesPrefix, reservationPrefix } from '../src/keys.mjs';
 import { causalDefinition,causalCalculations,causalDiamond,causalOutput } from '../examples/causal.mjs';
 const integer={type:'string',pattern:'^(0|-?[1-9][0-9]*)$'},str={type:'string'},field=name=>({field:name});
 const schema=properties=>({type:'object',additionalProperties:false,properties,required:Object.keys(properties)});
@@ -168,7 +168,7 @@ test('mapped ancestor prefixes and logical key ranges preserve ordering and limi
     const compare=(a,b)=>Buffer.compare(Buffer.from(a),Buffer.from(b)),low=roots[1].key,high=roots.at(-1).key;
     assert.deepEqual(await tx.scan({prefix:'root/',gte:low,lt:high,limit:2}),roots.filter(row=>compare(row.key,low)>=0&&compare(row.key,high)<0).slice(0,2));
     assert.deepEqual(await tx.scan({gt:low,lte:high,limit:1}),all.filter(row=>compare(row.key,low)>0&&compare(row.key,high)<=0).slice(0,1));
-    const ownedPrefix=`root/${canonical('t')}/${catalog.storageId}/`;
+    const ownedPrefix=allRootsPrefix(catalog,'t');
     assert.deepEqual(await tx.scan({prefix:ownedPrefix,gte:'a',limit:2}),roots.slice(0,2));
   });
 });

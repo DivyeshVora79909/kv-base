@@ -1,50 +1,85 @@
 import { canonical, decodeDomain, fail } from './values.mjs';
 import { normalizeScope } from './index-declaration.mjs';
 
+// Binary tuple components stay valid UTF-8 so every adapter can use its
+// existing ordered string interface. 00 00 ends text, 00 01 escapes NUL.
+// Digest tags retain all 256 bits. No hash or dictionary of user keys.
+const digest = /^(@next\/derived\/|@next\/producer\/)?([0-9a-f]{64})$/;
+function part(value) {
+  if (typeof value === 'boolean') return value ? '\x05' : '\x06';
+  if (typeof value === 'bigint') return '\x07' + value.toString() + '\0';
+  decodeDomain('string', value);
+  const match = value.length >= 64 && digest.exec(value);
+  if (match) {
+    const tag = !match[1] ? '\x02' : match[1] === '@next/derived/' ? '\x03' : '\x04';
+    return tag + Buffer.from(match[2], 'hex').toString('base64url');
+  }
+  return '\x01' + value.replaceAll('\0', '\0\x01') + '\0\0';
+}
+const tuple = values => values.map(part).join('');
+
 export const definitionsKey = tenant => `definitions/${canonical(tenant)}`;
 export const catalogKey = tenant => `catalog/${canonical(tenant)}`;
-export const activeGenerationKey = (catalog, tenant) => `engine/v1/${canonical(tenant)}/${catalog.storageId}/active`;
-export const initialGeneration = catalog => ({catalog: catalog.identity, generation: 0, retired: []});
-export const sourcePrefix = tenant => `source/${canonical(tenant)}/`;
-export const sourceKey = (tenant, id) => `${sourcePrefix(tenant)}${canonical(id)}`;
-const space = (kind, catalog, tenant) => `${kind}/${canonical(tenant)}/${catalog.storageId ?? catalog.identity}/`;
+export const activeGenerationKey = (catalog, tenant) =>
+  `engine/v1/${canonical(tenant)}/${catalog.storageId}/active`;
+export const initialGeneration = catalog => ({ catalog: catalog.identity, generation: 0, retired: [] });
+export const sourcePrefix = tenant => `source/${part(tenant)}/`;
+export const sourceKey = (tenant, id) => `${sourcePrefix(tenant)}${part(id)}`;
+export const space = (kind, catalog, tenant) =>
+  `${kind}/${part(tenant)}${part(catalog.storageId ?? catalog.identity)}/`;
 export const allRootsPrefix = (catalog, tenant) => space('root', catalog, tenant);
 export const allNodesPrefix = (catalog, tenant) => space('node', catalog, tenant);
 export const allIncomingPrefix = (catalog, tenant) => space('incoming', catalog, tenant);
 // Every owner can be probed independently. No counter is shared by writers.
 export const ownersPrefix = (catalog, tenant) => space('owner', catalog, tenant);
-export const ownerPrefix = (catalog, tenant, owner) => `${ownersPrefix(catalog,tenant)}${canonical(owner)}/`;
-export const ownerKey = (catalog, record) => ownerPrefix(catalog, record.tenant, record.owner) + canonical(record.id);
+export const ownerPrefix = (catalog, tenant, owner) => `${ownersPrefix(catalog, tenant)}${part(owner)}/`;
+export const ownerKey = (catalog, record) =>
+  ownerPrefix(catalog, record.tenant, record.owner) + part(record.id);
 export const allClaimsPrefix = (catalog, tenant) => space('claim', catalog, tenant);
 function scopeParts(catalog, scope) {
   scope = normalizeScope(catalog, scope);
   const view = scope && Object.hasOwn(catalog.views, scope.view) && catalog.views[scope.view];
-  if (!view || !Array.isArray(scope.partition) || scope.partition.length !== view.contract.partition.length) fail('INVALID_SCOPE', 'Unknown view or incompatible partition');
+  if (!view || !Array.isArray(scope.partition) || scope.partition.length !== view.contract.partition.length)
+    fail('INVALID_SCOPE', 'Unknown view or incompatible partition');
   decodeDomain('id', scope.tenant);
-  return [scope.view, scope.partition.map((value, index) => decodeDomain(view.contract.partition[index], value))];
+  return [scope.view, decodeDomain(view.contract.partition, scope.partition)];
 }
 // Group roots eligible for scheduling without writing a second directory.
-export const timedRootsPrefix = (catalog,tenant) => allRootsPrefix(catalog,tenant)+'timed/';
-export const indexRootsPrefix = (catalog,tenant,view) =>
-  (catalog.indexes?.[view]?.timed ? timedRootsPrefix : allRootsPrefix)(catalog,tenant)+canonical(view)+'/';
-export function rootKey(catalog, scope) {
-  const [view,partition]=scopeParts(catalog,scope);
-  return indexRootsPrefix(catalog,scope.tenant,view)+canonical(partition);
-}
-export const occurrenceToken = occurrence => canonical([occurrence.sourceId, occurrence.slot]);
-// Nodes encode [view, partition] as a canonical tuple. Keep the outer
-// array open at the comma so similarly named indexes cannot overlap.
-export const indexNodesPrefix = (catalog,tenant,view) =>
-  allNodesPrefix(catalog,tenant) + canonical([view]).slice(0,-2) + ',';
-export const nodeKey = (catalog, scope, token) => `${allNodesPrefix(catalog, scope.tenant)}${canonical(scopeParts(catalog, scope))}/${token}`;
-export const incomingPrefix = (catalog, tenant, targetId) => `${allIncomingPrefix(catalog, tenant)}${canonical(targetId)}/`;
-export const incomingKey = (catalog, tenant, targetId, occurrence) => `${incomingPrefix(catalog, tenant, targetId)}${canonical([occurrence.sourceId, occurrence.slot, occurrence.position])}`;
-export const claimKey = (catalog, tenant, model, slot, values) => `${allClaimsPrefix(catalog, tenant)}${canonical([model, slot, values])}`;
+export const timedRootsPrefix = (catalog, tenant) => allRootsPrefix(catalog, tenant) + 'timed/';
+export const indexRootsPrefix = (catalog, tenant, view) =>
+  (catalog.indexes?.[view]?.timed ? timedRootsPrefix : allRootsPrefix)(catalog, tenant) + part(view) + '/';
 
-export const reactivePrefix = (catalog, tenant) => `reactive/v1/${canonical(tenant)}/${catalog.storageId ?? catalog.identity}/`;
+// Place the common owner dimension last in root keys only. The public
+// partition tuple and the AVL comparison order always stay as declared.
+export function ownerRootsPrefix(catalog, tenant, view, base, position) {
+  if (catalog.indexes[view].rootOwner !== position) return;
+  return indexRootsPrefix(catalog, tenant, view) + tuple(base.filter((_, i) => i !== position));
+}
+export function rootKey(catalog, scope) {
+  const [view, partition] = scopeParts(catalog, scope);
+  const position = catalog.indexes?.[view]?.rootOwner;
+  if (position !== undefined) partition.push(...partition.splice(position, 1));
+  return indexRootsPrefix(catalog, scope.tenant, view) + tuple(partition);
+}
+export const occurrenceToken = occurrence => part(occurrence.sourceId) + part(occurrence.slot);
+export const indexNodesPrefix = (catalog, tenant, view) => allNodesPrefix(catalog, tenant) + part(view) + '/';
+export function nodeKey(catalog, scope, token) {
+  const [view, partition] = scopeParts(catalog, scope);
+  return indexNodesPrefix(catalog, scope.tenant, view) + tuple(partition) + '/' + token;
+}
+export const incomingPrefix = (catalog, tenant, targetId) =>
+  `${allIncomingPrefix(catalog, tenant)}${part(targetId)}/`;
+export const incomingKey = (catalog, tenant, targetId, occurrence) =>
+  `${incomingPrefix(catalog, tenant, targetId)}${occurrenceToken(occurrence)}/${occurrence.position}`;
+export const claimKey = (catalog, tenant, model, slot, values) =>
+  `${allClaimsPrefix(catalog, tenant)}${canonical([model, slot, values])}`;
+
+export const reactivePrefix = (catalog, tenant) => space('reactive/v1', catalog, tenant);
+export const routesPrefix = (catalog, tenant) => space('routes/v1', catalog, tenant);
 export const producerPrefix = (catalog, tenant) => `${reactivePrefix(catalog, tenant)}producer/`;
-export const producerKey = (catalog, tenant, id) => `${producerPrefix(catalog, tenant)}${canonical(id)}`;
+export const producerKey = (catalog, tenant, id) => `${producerPrefix(catalog, tenant)}${part(id)}`;
 export const reservationPrefix = (catalog, tenant) => `${reactivePrefix(catalog, tenant)}reservation/`;
-export const reservationKey = (catalog, tenant, id) => `${reservationPrefix(catalog, tenant)}${canonical(id)}`;
+export const reservationKey = (catalog, tenant, id) => `${reservationPrefix(catalog, tenant)}${part(id)}`;
 export const potentialOwnerPrefix = (catalog, tenant) => `${reactivePrefix(catalog, tenant)}owner/`;
-export const potentialOwnerKey = (catalog, tenant, id) => `${potentialOwnerPrefix(catalog, tenant)}${canonical(id)}`;
+export const potentialOwnerKey = (catalog, tenant, id) =>
+  `${potentialOwnerPrefix(catalog, tenant)}${part(id)}`;

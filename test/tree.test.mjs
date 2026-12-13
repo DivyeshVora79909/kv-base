@@ -78,7 +78,7 @@ test('rotations, successor promotion, move rejection and rollback',async()=>{
   }
 });
 
-test('point-operation work follows height and root summary uses two gets',async()=>{
+test('point-operation work follows height and a pointer-only tree summary uses two gets',async()=>{
   const store=createMemoryStore();
   await store.transact(async tx=>{for(let i=0;i<512;i++)await insert(tx,catalog,occurrence(i,i));});
   await store.read(async tx=>{await treeAggregate(tx,catalog,scope);assert.equal(tx.inspect().metrics.gets,2);});

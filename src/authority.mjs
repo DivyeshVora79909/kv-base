@@ -140,17 +140,19 @@ export function bindAuthority(catalog,tenant,identity,tx,resolve) {
   return handle;
 }
 
-function scopeFor(catalog,tenant,node,nodes,descendants,lookup) {
+function scopeFor(catalog,tenant,node,nodes,descendants,{lookup,owners,topology}={}) {
   const accessible=new Set([node.id,...descendants]);
   for (const parent of node.parents) if (nodes.get(parent).kind==='group') accessible.add(parent);
   const grants=effective(node,nodes);
-  const scope=freezeDeep({tenant,actor:node.id,active:true,accessible:[...accessible],descendants:[...descendants],grants});
-  scopeData.set(scope,{catalog,accessible,descendants,lookup});
+  const scope=freezeDeep({tenant,actor:node.id,active:true,accessible:[...accessible],descendants:[...descendants],grants,...(owners && {topology})});
+  scopeData.set(scope,{catalog,accessible,descendants,lookup,owners});
   return scope;
 }
 
-/** Only ordered owner streams need the whole descendant prefix. Other
- * operations check a specific pair in the same transaction as the resource. */
+// A transaction-bound scan is available only for indexed authority. A
+// standalone prepared policy has already resolved its in-memory descendants.
+export const ownerScan = scope => scopeData.get(scope).owners;
+
 export async function resolveRequestAuthority(tx,catalog,context,getAuthority,charge=()=>{},enumerate=false) {
   if (typeof getAuthority !== 'function') fail('A transaction-bound authority provider is required');
   json(context); exact(context, ['tenant', 'actor'], 'authority context'); id(context.tenant); id(context.actor);
@@ -158,8 +160,8 @@ export async function resolveRequestAuthority(tx,catalog,context,getAuthority,ch
   if (!data || data.catalog.identity!==catalog.identity) fail('Authority catalog differs','CATALOG_MISMATCH');
   if (!data.resolve) return resolveScope(prepared,fixed,charge);
   if (data.tx!==tx || fixed.tenant!==prepared.tenant) fail('Operation is not permitted','FORBIDDEN');
-  const {node,nodes,descendants,lookup}=await data.resolve(fixed.actor,charge,enumerate);
-  return scopeFor(catalog,prepared.tenant,node,nodes,descendants,lookup);
+  const {node,nodes,descendants,...access}=await data.resolve(fixed.actor,charge,enumerate);
+  return scopeFor(catalog,prepared.tenant,node,nodes,descendants,access);
 }
 
 export async function dominates(scope,owner) {

@@ -1,9 +1,13 @@
 /** Detach adapter values; only fixed private ArrayBuffers are supported. */
-export function copyKvData(value) {
+export function copyKvData(value, onRootReference) {
   const detached = structuredClone(value),
     seen = new WeakSet();
   function check(item) {
-    if (item === null || typeof item !== 'object' || seen.has(item)) return;
+    if (item === null || typeof item !== 'object') return;
+    if (seen.has(item)) {
+      if (item === detached) onRootReference?.();
+      return;
+    }
     seen.add(item);
     if (
       item instanceof SharedArrayBuffer ||
@@ -47,6 +51,25 @@ export function checkKvKey(key) {
 
 export const compareKvKeys = (left, right) => Buffer.compare(Buffer.from(left), Buffer.from(right));
 
+// Start at most width independent operations. Drain every sibling before
+// reporting the first error in input order to the transaction owner.
+export async function forBatches(items, width, run) {
+  let batch = [],
+    index = 0;
+  const invoke = async (item, i) => run(item, i);
+  async function finish() {
+    const results = await Promise.allSettled(batch);
+    const failure = results.find(result => result.status === 'rejected');
+    if (failure) throw failure.reason;
+    batch = [];
+  }
+  for (const item of items) {
+    batch.push(invoke(item, index++));
+    if (batch.length === width) await finish();
+  }
+  if (batch.length) await finish();
+}
+
 /** Bound simultaneous point reads without losing positional absence evidence. */
 export async function readBatches(tx, keys) {
   const values = [];
@@ -75,7 +98,7 @@ export class WriteOverlay extends Map {
 
   #index() {
     if (!this.#pending.length) return;
-    const run = this.#pending.map((key) => ({ key, bytes: Buffer.from(key) }));
+    const run = this.#pending.map(key => ({ key, bytes: Buffer.from(key) }));
     this.#pending = [];
     while (this.#runs.length && this.#runs.at(-1).length < 2 * run.length) {
       for (const item of this.#runs.pop()) run.push(item);
@@ -92,7 +115,7 @@ export class WriteOverlay extends Map {
       this.#index();
       const start = Buffer.from(
         [prefix, gt, gte]
-          .filter((v) => v !== undefined)
+          .filter(v => v !== undefined)
           .sort(compareKvKeys)
           .at(-1),
       );

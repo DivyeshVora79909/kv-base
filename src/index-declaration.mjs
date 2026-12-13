@@ -1,11 +1,14 @@
-import { canonical, cloneData, fail } from './values.mjs';
+import { assertJson, cloneData, fail } from './values.mjs';
 
 const invalid = message => fail('INVALID_CATALOG', message);
 const domains = new Set(['id', 'string', 'integer', 'boolean']);
 export function indexId(signature) {
   if (!Array.isArray(signature) || signature.length !== 3 || typeof signature[0] !== 'string' || !signature[0].length
     || signature.slice(1).some(fields => !Array.isArray(fields) || fields.some(field => typeof field !== 'string' || !field.length))) invalid('Invalid structural index signature');
-  return `@index/${canonical(signature)}`;
+  // A validated signature only contains strings and arrays. Its JSON
+  // encoding is already unambiguous and is repeated in every tree key.
+  assertJson(signature);
+  return `@index/${JSON.stringify(signature)}`;
 }
 export function resolveIndex(catalog, signature) {
   const id = indexId(signature), index = catalog.indexes?.[id];
