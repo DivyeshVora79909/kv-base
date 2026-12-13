@@ -139,20 +139,23 @@ export async function settlementOracle(catalog, tenant, authored, { reservations
   if (count > maxProducers) fail('CALCULATION_BUDGET','Producer budget exceeded');
   const anchors = [...records.values()].sort((a,b) => cmp(a.id,b.id));
   for (const record of anchors) for (const rule of catalog.models[record.model].calculations) {
-    const resolveReads = new Map(); let open = true;
+    const resolveReads = new Map(), local = new Map(); let open = true, snapshot;
     const readField = (id,s) => {
       if (!open) bad('Resolver read facade closed');
       decodeDomain('id',id);
       if (id.startsWith('@next/derived/')) bad('Resolver cannot read managed topology');
       const selected = selector(catalog,s,records.get(id));
-      for (const sel of [selected,{header:'id'}]) {
+      if (id === record.id) local.set(canonical(selected), selected);
+      else for (const sel of [selected,{header:'id'}]) {
         const slot = 'resolve:' + fingerprint([id,sel]);
         resolveReads.set(slot,{ slot,kind:'field',sourceId:id,selector:sel });
       }
       return detached(direct(records,{sourceId:id,selector:selected}));
     };
     let shape;
-    try { shape = await rule.implementation.resolve(Object.freeze({record:detached(record),readField})); } finally { open = false; }
+    try { shape = await rule.implementation.resolve(Object.freeze({
+      readField,anchorId:record.id,get record() {return snapshot ??= detached(record);}
+    })); } finally { open = false; }
     shape = detached(shape); fields(shape,['parameters','reads','outputs']);
     const reads = array(shape.reads).map(r => readShape(catalog,r,records));
     if (new Set(reads.map(r => r.slot)).size !== reads.length) bad('Duplicate read slots');
@@ -193,7 +196,7 @@ export async function settlementOracle(catalog, tenant, authored, { reservations
         }
       }
     }
-    producers.push({id,anchorId:record.id,calculation:rule.slot,parameters:shape.parameters,reads,outputs,resolveReads:[...resolveReads.values()], implementation:rule.implementation});
+    producers.push({id,anchorReads:snapshot?null:[...local.values()],anchorId:record.id,calculation:rule.slot,parameters:shape.parameters,reads,outputs,resolveReads:[...resolveReads.values()], implementation:rule.implementation});
   }
   // Validate direct selectors against declared generated models, even while absent.
   const templates = new Map(producers.flatMap(p => p.outputs.map(o => [o.record.id,o.record])));
@@ -217,9 +220,13 @@ export async function settlementOracle(catalog, tenant, authored, { reservations
     if (next === undefined) fail('CALCULATION_CYCLE','Potential calculation graph contains a cycle');
     pending.delete(next); order.push(next); for (const deps of pending.values()) deps.delete(next);
   }
-  const generated = [];
+  const generated = [], levels = new Map();
   for (const id of order) {
     const producer = producers.find(p => p.id === id), values = Object.create(null);
+    const incoming = edges.filter(edge => edge.to === id);
+    producer.predecessors = incoming.length;
+    producer.level = incoming.reduce((level, edge) => Math.max(level, levels.get(edge.from) + 1), 0);
+    levels.set(id, producer.level);
     for (const read of producer.reads) values[read.slot] = read.kind === 'field' ? direct(records,read) : rangeValue(catalog,read,records);
     const result = producer.implementation.evaluate(detached({parameters:producer.parameters,values}));
     if (result && typeof result.then === 'function') { Promise.resolve(result).catch(() => {}); bad('Evaluation must be synchronous'); }

@@ -65,7 +65,11 @@ await store.read(tx => engine.treeAggregate(tx, catalog, scope));
 ```
 
 The serialized volatile adapter supports atomic source/index/reference/uniqueness
-updates and reactive settlement. Authorized owner-stream reads, reverse
+updates and [reactive settlement](docs/api.md#js-p3b2-transactional-settlement).
+Single edits and batches use one transaction. A changed value reaches its
+direct and range readers. Independent calculations at the same dependency
+level share input reads and one batch of output edits. Unchanged results
+stop propagation. Authorized owner-stream reads, reverse
 reference discovery and mutations now compose the same transaction boundary.
 Structural declarations, composite ordering, authored reference paths, selected
 anchor publication, owner queries and mutations are implemented. The importable

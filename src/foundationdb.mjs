@@ -1,6 +1,6 @@
 import { resolve } from 'node:path';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { copyKvData as copy, checkKvKey, compareKvKeys as compare } from './kv-data.mjs';
+import { copyKvData as copy, checkKvKey, WriteOverlay } from './kv-data.mjs';
 import { encodeKvData, decodeKvData, sameKvData } from './values.mjs';
 
 const context = new AsyncLocalStorage(), format = 'kv-base-node-v8-1', apiVersion = 720;
@@ -90,7 +90,7 @@ export async function openFoundationDbStore(options = {}) {
     if (readOnly && !readonly) return Promise.reject(error('READ_ONLY', 'Store is read-only'));
     const parents = context.getStore() ?? new Set();
     const task = context.run(new Set([...parents, identity]), async () => {
-      const tn = db.rawCreateTransaction(nativeOptions), overlay = new Map(), base = new Map(), points = new Map(), ranges = [];
+      const tn = db.rawCreateTransaction(nativeOptions), overlay = new WriteOverlay(), base = new Map(), points = new Map(), ranges = [];
       const metrics = { gets: 0, getMany: 0, scans: 0, scannedKeys: 0, stagedWrites: 0, nativeReads: 0, nativeWrites: 0, nativeReadBytes: 0, nativeWriteBytes: 0 };
       let open = true, attempted = false, committed = false;
       const assertOpen = () => { if (!open) throw error('TRANSACTION_CLOSED', 'Transaction is closed'); };
@@ -114,7 +114,7 @@ export async function openFoundationDbStore(options = {}) {
           if (r.gte !== undefined) lower(key(r.gte)); if (r.gt !== undefined) lower(after(key(r.gt)));
           if (r.lt !== undefined) upper(key(r.lt)); if (r.lte !== undefined) upper(after(key(r.lte)));
           if (start.length > 10_000 || end.length > 10_000) throw error('STORAGE_LIMIT', 'Physical range endpoint exceeds native key limit');
-          const rows = new Map();
+          const rows = new Map(), page = overlay.scan(r, metrics);
           if (Buffer.compare(start, end) < 0) {
             // FDB's limited reads protect their native result footprint. The
             // adapter contract protects the complete declared range, even when
@@ -122,15 +122,13 @@ export async function openFoundationDbStore(options = {}) {
             tn.addReadConflictRange(start, end);
             if (r.limit === 0) await tn.getReadVersion();
             if (r.limit !== 0) {
-              const amount = r.limit === Infinity ? undefined : Math.min(2_147_483_647, r.limit + overlay.size);
+              const amount = r.limit === Infinity ? undefined : Math.min(2_147_483_647, page.amount);
               metrics.nativeReads++; const stored = await tn.getRangeAll(start, end, amount === undefined ? {} : { limit: amount });
               metrics.scannedKeys += stored.length;
               for (const [physical, bytes] of stored) { metrics.nativeReadBytes += physical.length + bytes.length; const name = Buffer.from(physical).subarray(dataPrefix.length).toString(); rows.set(name, decode(bytes)); }
             }
           }
-          metrics.scannedKeys += overlay.size;
-          for (const [name, entry] of overlay) { if (entry.exists) rows.set(name, entry.value); else rows.delete(name); }
-          assertOpen(); return [...rows].filter(([name]) => (r.prefix === undefined || name.startsWith(r.prefix)) && (r.gte === undefined || compare(name, r.gte) >= 0) && (r.gt === undefined || compare(name, r.gt) > 0) && (r.lte === undefined || compare(name, r.lte) <= 0) && (r.lt === undefined || compare(name, r.lt) < 0)).sort(([a], [b]) => compare(a, b)).slice(0, r.limit).map(([name, value]) => ({ key: name, value: copy(value) }));
+          assertOpen(); return page.merge(rows);
         },
         inspect() { assertOpen(); return copy({ metrics: { ...metrics, touchedEntries: overlay.size }, guards: [...points.values(), ...ranges] }); },
       }); }

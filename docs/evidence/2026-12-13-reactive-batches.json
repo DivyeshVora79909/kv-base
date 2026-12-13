@@ -1,0 +1,336 @@
+{
+  "checkpoint": "Change-driven bulk settlement",
+  "date": "2026-12-13",
+  "baseRevision": "90cd8468f54bf2c9cc74f3ebdcbe75a181a96f83",
+  "runtime": {
+    "node": "v24.22.1",
+    "npm": "11.9.0",
+    "platform": "linux",
+    "arch": "x64"
+  },
+  "sourceIdentity": {
+    "revision": "90cd8468f54bf2c9cc74f3ebdcbe75a181a96f83+verified-worktree",
+    "sourceHash": "4bc8f2a1cd751b065ba431cc8969dabcaaeda50b042c883af679ca1afe39a69b",
+    "lockHash": "d12b9b2e3c0f04faf380c321a41c8e10a189f1f1fe8411d4c7bb92899cce4599",
+    "catalogIdentity": "514a7b9136246e1df9c9ba1f50703d1a98a1a48fc0eef2f09e280fafae8c22c3"
+  },
+  "gitTrees": {
+    "src": "f73429d3d99f8e41be146ee01b71352c79d10ae2",
+    "examples": "0405edea7da0bd9a207755d85ec918af7524f029",
+    "test": "8360438232d913962b7bf0aafc2ca20f79e92a47"
+  },
+  "native": {
+    "server": "FoundationDB 7.3 (v7.3.81)\nsource version d40f65d20e4ac102c788e9bdec4160c1c1306dd3\nprotocol fdb00b073000000",
+    "cli": "FoundationDB CLI 7.3 (v7.3.81)\nsource version d40f65d20e4ac102c788e9bdec4160c1c1306dd3\nprotocol fdb00b073000000"
+  },
+  "tests": {
+    "total": 731,
+    "passed": 731,
+    "failed": 0,
+    "skipped": 0,
+    "cancelled": 0
+  },
+  "commands": [
+    "node test/helpers/verified-environment.mjs",
+    "git diff --cached --check",
+    "base=$(mktemp -d)",
+    "git archive 90cd846 src examples | tar -x -C \"$base\"",
+    "ln -s \"$PWD/node_modules\" \"$base/node_modules\"",
+    "KV_BASE_BENCH_WIDTH=1000 KV_BASE_BENCH_SRC=\"$base/src\" node test/benchmarks/reactive.mjs",
+    "KV_BASE_BENCH_WIDTH=1000 node test/benchmarks/reactive.mjs"
+  ],
+  "measurements": {
+    "before": [
+      {
+        "experiment": "initial",
+        "width": 1000,
+        "readers": 32,
+        "elapsedMs": 25031,
+        "settlement": {
+          "resolved": 1033,
+          "evaluated": 1033,
+          "routeVisits": 34000,
+          "potentialVisits": 65001,
+          "edges": 33000,
+          "pending": 1033
+        },
+        "sharedRootWrites": 1000,
+        "gets": 160002,
+        "getMany": 19239,
+        "scans": 26898,
+        "scannedKeys": 104362284,
+        "stagedWrites": 33496,
+        "sqlReads": 42367,
+        "pointGuards": 15469,
+        "finalWrites": 14415,
+        "payloadBytes": 6587003,
+        "audit": {
+          "sources": 2067,
+          "trees": 5,
+          "occurrences": 1036,
+          "references": 0,
+          "claims": 0
+        }
+      },
+      {
+        "experiment": "unchanged-gate",
+        "width": 1000,
+        "readers": 32,
+        "elapsedMs": 5305,
+        "settlement": {
+          "resolved": 0,
+          "evaluated": 1033,
+          "routeVisits": 36001,
+          "potentialVisits": 65001,
+          "edges": 33000,
+          "pending": 1033
+        },
+        "sharedRootWrites": 2000,
+        "gets": 158871,
+        "getMany": 26845,
+        "scans": 8273,
+        "scannedKeys": 4334391,
+        "stagedWrites": 24139,
+        "sqlReads": 20641,
+        "pointGuards": 12368,
+        "finalWrites": 6,
+        "payloadBytes": 2823,
+        "audit": {
+          "sources": 2067,
+          "trees": 5,
+          "occurrences": 1036,
+          "references": 0,
+          "claims": 0
+        }
+      },
+      {
+        "experiment": "enable",
+        "width": 1000,
+        "readers": 32,
+        "elapsedMs": 5161,
+        "settlement": {
+          "resolved": 1,
+          "evaluated": 1033,
+          "routeVisits": 36000,
+          "potentialVisits": 65001,
+          "edges": 33000,
+          "pending": 1033
+        },
+        "sharedRootWrites": 1999,
+        "gets": 158848,
+        "getMany": 26844,
+        "scans": 8273,
+        "scannedKeys": 4293025,
+        "stagedWrites": 24131,
+        "sqlReads": 20628,
+        "pointGuards": 12355,
+        "finalWrites": 2071,
+        "payloadBytes": 1185804,
+        "audit": {
+          "sources": 2067,
+          "trees": 5,
+          "occurrences": 1036,
+          "references": 0,
+          "claims": 0
+        }
+      },
+      {
+        "experiment": "cascade",
+        "width": 1000,
+        "readers": 32,
+        "elapsedMs": 5193,
+        "settlement": {
+          "resolved": 0,
+          "evaluated": 1033,
+          "routeVisits": 36001,
+          "potentialVisits": 65001,
+          "edges": 33000,
+          "pending": 1033
+        },
+        "sharedRootWrites": 1999,
+        "gets": 158868,
+        "getMany": 26845,
+        "scans": 8273,
+        "scannedKeys": 4334391,
+        "stagedWrites": 24136,
+        "sqlReads": 20641,
+        "pointGuards": 12368,
+        "finalWrites": 2075,
+        "payloadBytes": 1187768,
+        "audit": {
+          "sources": 2067,
+          "trees": 5,
+          "occurrences": 1036,
+          "references": 0,
+          "claims": 0
+        }
+      },
+      {
+        "experiment": "route",
+        "width": 1000,
+        "readers": 32,
+        "intervalNodes": 32000,
+        "directEntries": 0,
+        "matches": 32
+      }
+    ],
+    "after": [
+      {
+        "experiment": "initial",
+        "width": 1000,
+        "readers": 32,
+        "elapsedMs": 1895,
+        "settlement": {
+          "resolved": 1033,
+          "evaluated": 1033,
+          "routeVisits": 2064,
+          "potentialVisits": 2001,
+          "edges": 33000,
+          "pending": 1033,
+          "reordered": 1032,
+          "frontiers": 3,
+          "outputBatches": 3,
+          "unchangedInputs": 0
+        },
+        "sharedRootWrites": 1,
+        "gets": 46,
+        "getMany": 175,
+        "scans": 3100,
+        "scannedKeys": 2000,
+        "stagedWrites": 14415,
+        "sqlReads": 17534,
+        "pointGuards": 14434,
+        "finalWrites": 14415,
+        "payloadBytes": 6627316,
+        "audit": {
+          "sources": 2067,
+          "trees": 5,
+          "occurrences": 1036,
+          "references": 0,
+          "claims": 0
+        }
+      },
+      {
+        "experiment": "unchanged-gate",
+        "width": 1000,
+        "readers": 32,
+        "elapsedMs": 5,
+        "settlement": {
+          "resolved": 0,
+          "evaluated": 1,
+          "routeVisits": 1,
+          "potentialVisits": 1,
+          "edges": 0,
+          "pending": 1,
+          "reordered": 0,
+          "frontiers": 1,
+          "outputBatches": 0,
+          "unchangedInputs": 0
+        },
+        "sharedRootWrites": 0,
+        "gets": 5,
+        "getMany": 11,
+        "scans": 1,
+        "scannedKeys": 1,
+        "stagedWrites": 6,
+        "sqlReads": 24,
+        "pointGuards": 23,
+        "finalWrites": 6,
+        "payloadBytes": 2823,
+        "audit": {
+          "sources": 2067,
+          "trees": 5,
+          "occurrences": 1036,
+          "references": 0,
+          "claims": 0
+        }
+      },
+      {
+        "experiment": "enable",
+        "width": 1000,
+        "readers": 32,
+        "elapsedMs": 734,
+        "settlement": {
+          "resolved": 1,
+          "evaluated": 1033,
+          "routeVisits": 1032,
+          "potentialVisits": 1033,
+          "edges": 33000,
+          "pending": 1033,
+          "reordered": 0,
+          "frontiers": 3,
+          "outputBatches": 3,
+          "unchangedInputs": 0
+        },
+        "sharedRootWrites": 1,
+        "gets": 42,
+        "getMany": 103,
+        "scans": 1034,
+        "scannedKeys": 1000,
+        "stagedWrites": 2071,
+        "sqlReads": 9347,
+        "pointGuards": 8313,
+        "finalWrites": 2071,
+        "payloadBytes": 1185837,
+        "audit": {
+          "sources": 2067,
+          "trees": 5,
+          "occurrences": 1036,
+          "references": 0,
+          "claims": 0
+        }
+      },
+      {
+        "experiment": "cascade",
+        "width": 1000,
+        "readers": 32,
+        "elapsedMs": 675,
+        "settlement": {
+          "resolved": 0,
+          "evaluated": 1033,
+          "routeVisits": 1033,
+          "potentialVisits": 1033,
+          "edges": 33000,
+          "pending": 1033,
+          "reordered": 0,
+          "frontiers": 3,
+          "outputBatches": 3,
+          "unchangedInputs": 0
+        },
+        "sharedRootWrites": 1,
+        "gets": 46,
+        "getMany": 106,
+        "scans": 1034,
+        "scannedKeys": 1001,
+        "stagedWrites": 2075,
+        "sqlReads": 9361,
+        "pointGuards": 8327,
+        "finalWrites": 2075,
+        "payloadBytes": 1187762,
+        "audit": {
+          "sources": 2067,
+          "trees": 5,
+          "occurrences": 1036,
+          "references": 0,
+          "claims": 0
+        }
+      },
+      {
+        "experiment": "route",
+        "width": 1000,
+        "readers": 32,
+        "intervalNodes": 32,
+        "directEntries": 0,
+        "matches": 32
+      }
+    ]
+  },
+  "limits": [
+    "The verification helper uses configured FoundationDB 7.3.81 binaries and runs the suite against the installed package. SQLite benchmarks are local single runs with no concurrent writers.",
+    "The workload measures transaction time including beforeCommit and excludes the independent full audit after each step. The separate route experiment reports interval node visits. Timing and serialized byte sizes can vary.",
+    "Staged writes count adapter set and delete calls. Final writes count committed differences. Payload bytes sum logical UTF-8 keys and encoded values, excluding physical prefixes, native mutation and conflict overhead.",
+    "The scannedKeys metric now counts native candidates and the relevant staged entries examined. Previously each scan enumerated the whole staged map. Sorting and binary search are not counted as scanned entries.",
+    "Producer format 2 stores local selections, level and predecessor count. No older calculation catalog conversion was attempted. Topology changes can traverse the entire affected graph and interval reporting can visit an entire partition.",
+    "No production throughput, transaction size guarantee, live provider traffic or distributed failure recovery is established by this workload."
+  ]
+}

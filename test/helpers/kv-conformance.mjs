@@ -108,6 +108,36 @@ export function registerKvConformance(name, open, { receipts = false } = {}) {
     });
     assert.deepEqual(await snapshot(store), image(expected));
   });
+  run('interleaved ordered overlay reads match byte-sorted final facts for every cut', async store => {
+    const alphabet = ['d', 'd\0', 'd2', 'd/🌍', 'd/\uE000', 'd/é', 'e', '🪴'];
+    const keys = alphabet.flatMap(p => Array.from({ length: 9 }, (_, i) => p + i));
+    const facts = new Map(keys.flatMap((key,i) => i%3 ? [[key,i]] : []));
+    await seed(store, facts);
+    let random = 4527;
+    const pick = n => (random = (Math.imul(random,1664525)+1013904223)>>>0) % n;
+    await store.transact(async tx => {
+      for (let step=0;step<48;step++) {
+        for(let i=0;i<1+step%7;i++) {
+          const key=keys[pick(keys.length)];
+          if(pick(5)<2) { facts.delete(key);await tx.delete(key); }
+          else { facts.set(key,step);await tx.set(key,step); }
+        }
+        const range={limit:step%6};
+        if(step%3) range.prefix=alphabet[pick(alphabet.length)];
+        for(const side of ['gt','gte','lt','lte']) if(pick(3)===0) range[side]=keys[pick(keys.length)];
+        const expected=image(facts).filter(({key})=>
+          (!range.prefix||key.startsWith(range.prefix)) &&
+          (!range.gt||compare(key,range.gt)>0) && (!range.gte||compare(key,range.gte)>=0) &&
+          (!range.lt||compare(key,range.lt)<0) && (!range.lte||compare(key,range.lte)<=0));
+        assert.deepEqual(await tx.scan(range),expected.slice(0,range.limit));
+      }
+      assert.deepEqual(await tx.scan(),image(facts));
+      const before=tx.inspect().metrics.scannedKeys;
+      assert.deepEqual(await tx.scan({prefix:'missing/',limit:1}),[]);
+      if(store.capabilities.durable)assert.equal(tx.inspect().metrics.scannedKeys,before);
+    });
+    assert.deepEqual(await snapshot(store),image(facts));
+  });
   run('no-op writes retain present absent and empty range guards', async store => {
     await seed(store, [['source/a', { n: 1n }]]); let published;
     await store.transact(async tx => {

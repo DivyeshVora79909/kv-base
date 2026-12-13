@@ -1,5 +1,66 @@
 # Checkpoints and acceptance gates
 
+## Change-driven bulk settlement
+
+**Verified locally on 2026-12-13.** All 731 tests passed on Node 24.22.1
+with zero failures, cancellations or skips. The installed package ran with
+SQLite and an isolated FoundationDB 7.3.81 server. See the
+[commands, measurements and source identities](evidence/2026-12-13-reactive-batches.json)
+and [calculation API](api.md#js-p3b2-transactional-settlement).
+
+- A producer whose value stayed at zero stopped before loading any of
+  80 direct dependents. A field change and a header change reached
+  different readers. Switching to a different input with the same value
+  installed the new subscription without evaluating either calculation.
+- A seeded workload changed the graph 35 times. Full replay independently
+  reconstructed the levels, edge counts, outputs, subscriptions and indexes
+  after each transaction. Tests also covered unequal path lengths, cycles
+  through absent outputs, reserved identities, moves and offsetting sums.
+- Both durable adapters reopened a three-level graph, skipped unchanged
+  descendants, rolled back an injected publication failure and committed
+  the next attempt with all 18 calculated outputs in three batches.
+  Interleaved scans, replacements and deletions matched a byte-sorted
+  reference with Unicode keys and open, closed and limited ranges.
+- An interval search over tied, duplicated and widely separated points
+  read each visited node once. Overlapping forward ranges shared their node
+  and owner probes. An unrelated change to an ancestor skipped reverse
+  reference discovery entirely.
+
+### Local SQLite comparison with `90cd846`
+
+The [benchmark](../test/benchmarks/reactive.mjs) changed one input feeding
+a multiplier, 1,000 records in a shared index and 32 readers of overlapping
+ranges. With the multiplier at zero, the result was unchanged. After
+enabling it, a second input change reached all 1,033 calculations. A
+separate full audit checked 2,067 sources, five trees and 1,036 occurrences
+after every step. Both versions produced the expected totals.
+
+| Measurement | Previous | Change-driven |
+| --- | ---: | ---: |
+| Initial transaction | 25,031 ms | 1,895 ms |
+| Unchanged multiplier result | 5,305 ms | 5 ms |
+| Calculations run for the unchanged result | 1,033 | 1 |
+| Full cascade | 5,193 ms | 675 ms |
+| Staged writes in the full cascade | 24,136 | 2,075 |
+| Staged writes to the shared root | 1,999 | 1 |
+| Final committed changes in the full cascade | 2,075 | 2,075 |
+| Interval nodes visited for 1,000 points and 32 readers | 32,000 | 32 |
+
+Times are one run per version, including the commit hook and excluding
+the audit. Both versions already committed once. The reduction comes from
+avoiding recalculation, repeated tree edits and unrelated staged key scans.
+The full cascade encoded 1,187,762 logical key and value bytes on the
+new version. The initial transaction encoded 6,627,316 bytes, up from
+6,587,003 bytes with the earlier producer metadata. These figures exclude
+native storage overhead and conflict ranges.
+
+The new private producer format requires a fresh namespace for calculation
+catalogs. Broad changes to dependency structure can still reach many
+calculations. Every genuinely changed materialized value still requires
+work. Transaction limits, the maintenance policy and external provider
+behavior are unchanged. This workload does not measure distributed
+contention, live provider traffic or production throughput.
+
 ## Selective index backfills and lightweight queue registrations
 
 **Verified locally on 2026-12-13.** The installed package passed 713 tests

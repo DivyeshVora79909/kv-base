@@ -85,3 +85,23 @@ test('narrow predecessor queries charge bounded height work and enforce exact bu
     await assert.rejects(potentialPredecessors(tx,catalog,'t',reads,{maxVisits:result.visits-1}),{code:'POTENTIAL_BUDGET'});
   });
 });
+
+test('overlapping potential ranges and repeated direct reads share node and owner probes',async()=>{
+  const store=createMemoryStore(),outputs=Array.from({length:48},(_,i)=>output('v'+i,i));
+  await store.transact(async tx=>{
+    for(const row of outputs)await replacePotential(tx,catalog,'t','p'+row.record.id,[],[row]);
+  });
+  const reads=Array.from({length:28},(_,i)=>query('k'+i,{lower:{value:[BigInt(i%12)]},upper:{value:[BigInt(47-i%9)]}}));
+  await store.read(async tx=>{
+    const keys=new Set();
+    const traced={...tx,getMany(batch){
+      for(const key of batch){assert.ok(!keys.has(key),'duplicate lookup '+key);keys.add(key);}
+      return tx.getMany(batch);
+    }};
+    const result=await potentialPredecessors(traced,catalog,'t',[...reads,field('v1'),field('v1')]);
+    assert.deepEqual(result.bySlot.slice(0,reads.length),reads.map(q=>({slot:q.slot,producers:flat(outputs,q)})));
+    assert.deepEqual(result.bySlot.at(-1).producers,['pv1']);
+    // Two repeated memberships and one owner key per output.
+    assert.equal(result.visits,3*outputs.length);
+  });
+});

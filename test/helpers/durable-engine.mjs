@@ -9,7 +9,7 @@ import { prepareCatalog, createEngine, settlementOracle, treeAggregate } from '.
 import { mutateInTransaction } from '../../src/mutate.mjs';
 import { sourcePrefix, sourceKey, catalogKey, definitionsKey, activeGenerationKey } from '../../src/keys.mjs';
 import { referencePathDefinition, referencePathRecords, invoiceIndex } from '../../examples/reference-path.mjs';
-import { causalDefinition, causalCalculations, causalDiamond, causalOutput } from '../../examples/causal.mjs';
+import { causalDefinition, causalCalculations, causalDiamond, causalOutput, causalAnchor, causalRecord } from '../../examples/causal.mjs';
 
 
 export function registerDurableEngineConformance(name, database) {
@@ -524,6 +524,37 @@ test(name + ': durable structural path memberships and rotating generations surv
   const before = await engine.read(tx => tx.scan());
   await assert.rejects(engine.rebuild({ beforeCommit() { throw Error('reject activation'); } }), /reject activation/);
   assert.deepEqual(await engine.read(tx => tx.scan()), before);
+});
+
+test(name + ': persisted levels stop unchanged fan-out and apply a full frontier atomically after reopen', async t => {
+  const open = await database(t);
+  const catalog = prepareCatalog(causalDefinition, { calculations: causalCalculations() });
+  const source = causalRecord('f','fact',{amount:'5', group:'facts',at:'0'});
+  const gate = causalAnchor('gate',['f'],'0');
+  const children = Array.from({length:16}, (_,i) =>
+    causalAnchor('child' + i, [causalOutput('gate')], '2', {group:'shared',at:String(i)}));
+  const total = causalAnchor('total',children.map(child=>causalOutput(child.id)));
+  let store = await open();
+  t.after(()=>store.close());
+  let engine = createEngine({store,catalog,tenant:'t'});
+  await engine.mutate([total,...children,gate,source].map(put));
+  await store.close();
+  store = await open();
+  engine = createEngine({store,catalog,tenant:'t'});
+  source.data.amount='7';
+  const pruned = await engine.mutate([put(source)],{maxProducers:1});
+  assert.equal(pruned.settlement.pending,1);
+  assert.equal(pruned.settlement.evaluated,1);
+  const before = await engine.read(tx=>tx.scan());
+  gate.data.factor='3';
+  await assert.rejects(engine.mutate([put(gate)],{beforeCommit(){throw Error('frontier failure');}}),/frontier failure/);
+  assert.deepEqual(await engine.read(tx=>tx.scan()),before);
+  const result = await engine.mutate([put(gate)]);
+  assert.equal(result.settlement.frontiers,3);
+  assert.equal(result.settlement.evaluated,18);
+  assert.equal(result.settlement.outputBatches,3);
+  assert.equal((await engine.read(tx=>tx.get(sourceKey('t',causalOutput('total'))))).data.amount,'672');
+  await engine.check();
 });
 
 test(name + ': durable reactive settlement matches full source recomputation after reopen and subsequent edits', async t => {

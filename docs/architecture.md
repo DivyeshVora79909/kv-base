@@ -190,24 +190,39 @@ do not discover edges by evaluating arbitrary callbacks against stale computed r
 Trusted callbacks are not sandboxed: ordinary JS can access ambient globals, so
 purity is an author obligation, not an isolation claim.
 
-Keep potential emissions separate from actual memberships, including roles currently
-emitting nothing. Resolve all affected authored shapes before numerical settlement;
-route old/new positions through original and final registrations, close causal
-descendants, and test the final graph for cycles, including paths through unchanged
-producers. Explicit adjacency traversal is acceptable with charged edge work; graph
-compression is an optimization, not a prerequisite. Evaluate predecessors first;
-unresolved contributions cannot be read as the identity. A moved query may remove
-an old edge in the same transaction that creates its reverse. Two zero-output
-producers can still form an invalid potential cycle. Both are required witnesses.
+A producer stores its declared reads, possible output positions, dependency
+level and the number of distinct predecessors. Level zero has no predecessors.
+Every other level is one greater than the maximum level of its predecessors.
+This includes templates whose actual output is absent. The independent audit
+recomputes both numbers from authored facts. No separate graph table is needed.
 
-Incremental integration must finish resolving and installing final potential positions
-before evaluating values. In the transaction overlay, withdraw old actual outputs
-belonging to the pending closure before reevaluation: an output moving out of a query
-must not leave its stale contribution visible until its producer happens to run.
-Topological readiness distinguishes a settled absent output from an unresolved one.
-Maintain an indexed potential-output inventory for finding predecessors of new/moved
-queries; actual memberships alone cannot provide it. No tenant-wide source scan belongs
-in the ordinary writer. The independent full-snapshot oracle intentionally scans instead.
+When the topology changes, install the final registrations and potential
+positions in bulk. Every changed edge ends at a reader whose declaration
+changed or whose range or field covers a changed potential position. Find
+these readers through the reverse indexes. Include their final descendants,
+then recompute levels in dependency order using existing levels at the
+boundary. An unprocessed cycle aborts before evaluation, even when all
+outputs on that cycle are absent. Changing the direction of an edge in
+one batch is legal when the resulting graph is acyclic. A wide topology
+change can still require visiting the entire affected graph.
+
+For ordinary value changes, start with the matching readers. Take the
+lowest dirty level, share its field reads and range folds, and apply the
+changed output records in one call to the same mutation workspace used for
+authored records. Every path into a reader comes from a strictly lower
+level, including when a short path and a long path converge. A consumer
+therefore runs at most once. No evaluation of its descendants is needed
+unless a relevant field or projected summary changes.
+
+Withdraw retired outputs and stale positions together before evaluating
+the first level. This prevents a reader that has become independent of a
+moved output from observing its old contribution. Stable positions can
+stay in the tree until their level is ready. The workspace remembers the
+first observed public tree headers, nodes and source values during editing.
+A range reader can compare its original and final inputs even across
+rotations or multiple levels. Unchanged branches use protected adapter
+reads. The workspace is discarded after the attempt.
+
 Both resolver and evaluation field reads protect existence as well as the requested
 field. An asynchronous KV read facade must retain/await outstanding reads and latch
 failures before accepting a resolver result; discarding a returned promise cannot
@@ -222,15 +237,23 @@ creation time at the first **potential declaration**, including one that emits n
 reactivation must redeclare those same values, otherwise it rejects. Source commands
 cannot take over managed identities. These integrated managed/causal guarantees are implemented through JS-P3b.2.
 
-A range fold computes a value. Reverse interval stabbing discovers subscribers of
-a changed point. These are separate algorithms. Route contribution changes, old/new
-positions, old/new partitions, changed bounds and partition-empty transitions; replace
-old registrations atomically. Empty ranges and producers currently emitting nothing
-remain registered. Final-graph causality governs diamonds and moved queries, not
-command order or the historical graph. Use an explicit pending worklist/evaluation
-stack with pending-item coalescing and input-version invalidation; a permanent visited
-set would miss changes after an earlier evaluation. Recursive helpers are fine;
-unbounded JavaScript call-stack depth and hidden repeated scans are not contracts.
+For reverse interval lookup, group all changed points by index, partition
+and aggregate. Sort the distinct complete keys once. Each relevant interval
+node is visited at most once per group and routing call. A right branch
+inherits the earliest possible point from its lower bound. A subtree whose
+maximum upper bound falls below that point can be skipped. Binary search on
+the complete lower cut and a test against the upper cut handle ties, open
+ends and slot boundaries. Unbounded lower cuts have their own tree.
+The inverse lookup shares nodes across overlapping potential ranges and
+deduplicates owner probes.
+
+This avoids a separate tree walk for each point. With `b` points and `v`
+visited interval nodes in one group, comparison work for sorting and
+searching is bounded by `O((b + v) log(b + 1))` before output sorting.
+Adversarial overlaps can still force a whole interval tree visit. Building
+the dependency graph also costs work proportional to the edges considered.
+Keep direct reads, callback work, adapter scans, validation and retries in
+any end-to-end measurement.
 
 Reject causal feedback cycles initially; do not silently iterate to an unproved fixed
 point. A calculation sees settled predecessors or remains pending. Read evidence and

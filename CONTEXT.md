@@ -56,7 +56,11 @@ fences, password checks and provider protocols remain server responsibilities.
    One model can use an index alone or several can contribute to it.
 4. A correction can move a charge between invoices and change a past balance.
    Consider both old and new positions. Recompute direct field dependencies
-   and subscribers whose declared range covers a change. Reject cycles,
+   and subscribers whose declared range covers a change. Group all changed
+   points in a partition before searching the reverse interval tree. Check
+   the actual value of each selected summary. Process dirty calculations in
+   dependency order, staging their changed outputs in bulk at each level.
+   Stop a branch when its consumed values stay equal. Reject cycles,
    duplicate claims, dangling references and invalid final balances. Apply
    all source changes, derived values and index edits together or none.
 5. Reuse a complete single-dimension index for reverse lookups and deletion

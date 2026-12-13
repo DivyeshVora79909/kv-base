@@ -283,3 +283,21 @@ test('joint parent batches index staged edges once per reference and retain ever
     }
   });
 });
+
+test('unrelated ancestor headers skip both reverse hops while a consumed day moves all tax positions',async()=>{
+  const {store,catalog}=fixture(), records=initial();
+  await mutate(store,catalog,'tenant',records.map(put));
+  const issue=records[2];
+  issue.owner='changed';
+  const result=await mutate(store,catalog,'tenant',[put(issue)]);
+  assert.equal(result.referenceWork.reverseVisits,0);
+  assert.equal(result.referenceWork.scannedKeys,0);
+  assert.equal(result.changedMemberships,0);
+  assert.equal(result.settlement.evaluated,0);
+  issue.data.day='11';
+  const move=await mutate(store,catalog,'tenant',[put(issue)]);
+  assert.ok(move.referenceWork.reverseVisits>0);
+  assert.equal(move.changedMemberships,4);
+  assert.equal(move.settlement.evaluated,0);
+  await verify(store,catalog);
+});

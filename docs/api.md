@@ -590,15 +590,68 @@ d.contributions.total; // 50n
 mutation.settlement; // resolved, evaluated, routeVisits, potentialVisits, edges, pending
 ```
 
-One transaction stages authored and generated rows, producer state, retained identity
-reservations, reverse routes and potential-output AVL indexes. The writer follows
-changed routes and potential predecessors without scanning all tenant sources or
-producers. It resolves authored-only topology, closes the affected final graph and
-rejects cycles before evaluating. It withdraws all pending producers' old actual
-outputs before evaluation, preventing moved stale points from entering range reads.
-References, uniqueness and final validators—including live potential scopes with no
-actual output—validate jointly before publication. Failure rolls back private and
-public changes together. The existing `beforeCommit` hook remains available.
+Use one `mutate` call for one or many commands. The engine stages all
+authored records first. It sorts changed index positions together within
+each partition, finds the affected readers and processes ready calculations
+at the same dependency level in one batch. Direct field reads of the same
+source and identical range folds share work within a level. Each consumer
+sees the final values of its predecessors. Unchanged generated rows receive
+no writes. The final source, generated, aggregate, reference, reservation,
+uniqueness and authorization checks share the same transaction. A failing
+check or `beforeCommit` hook aborts the attempt.
+
+**Local field selection.** A resolver can ask for the anchor ID and use the
+same tracked `readField` function it uses for other records. For example,
+this calculation takes a multiplier from its own record and a price from
+a referenced record. The output schema in this example requires `amount`.
+
+```js
+const lineAmount = {
+  version: '1',
+  async resolve({anchorId, readField}) {
+    const own = selector => readField(anchorId, selector);
+    const quantity = await own({field: 'quantity'});
+    const product = await own({field: 'productId'});
+    return {
+      parameters: {quantity: BigInt(quantity.value)},
+      reads: [{kind: 'field', slot: 'price', sourceId: product.value,
+        selector: {field: 'price'}}],
+      outputs: [{role: 'value', model: 'LineAmount',
+        owner: (await own({header: 'owner'})).value,
+        createdAt: (await own({header: 'createdAt'})).value,
+        data: {amount: '0'}, computed: ['amount']}],
+    };
+  },
+  evaluate({parameters, values}) {
+    const price = values.price;
+    return {outputs: {value: price.present
+      ? {amount: String(parameters.quantity * BigInt(price.value))}
+      : null}};
+  },
+};
+```
+
+Changing a description leaves this resolver and evaluator idle. An
+optional field becoming present or missing is a change. Reading `record`
+instead gives the resolver access to every field, so any change to that
+record can require resolving again. An unchanged declaration alone does
+not cause evaluation. Dynamic changes to parent or range subscriptions
+take effect even when their values are equal. New inputs with the same
+slot order, parameters, output templates and values can reuse the result.
+
+A changed member inside a subscribed interval makes its reader a candidate.
+The engine compares the consumed summary before and after all earlier levels
+have settled. Two offsetting corrections can leave a sum unchanged while
+changing the minimum running balance. Only the reader of the changed summary
+needs evaluation. A moved or retired output can require an early removal
+batch to hide obsolete positions. Cycle checks include possible outputs
+even when a calculation currently returns `null`.
+
+**Storage contract.** Calculation catalogs now include producer format 2
+in their manifest. Each producer row holds its dependency level, predecessor
+count and local field selections. Start these catalogs in a fresh namespace.
+An older calculation manifest fails the revision check. There is no automatic
+conversion. Catalogs without calculations keep their existing identity.
 
 Runtime resolver `readField` is asynchronous; await its result. Outstanding reads are
 drained and failures latched even if a callback ignores their promises. The batch
@@ -606,13 +659,26 @@ reference facade remains synchronous and await-compatible. Both enforce authored
 resolver topology and exact synchronous evaluation patches. Reservations retain first
 potential model/time; caller commands cannot write managed models or reserved IDs.
 
-Options `maxProducers`, `maxEdges`, `maxRouteVisits`, `maxPotentialVisits` default to
-`Infinity`. They bound logical counters, not all callback CPU, bytes or physical scans;
-callbacks remain trusted ordinary JavaScript. Route reporting can be O(R); memory
-prefix scans still enumerate the Map. `pending` counts the affected cohort processed, not remaining unsettled jobs.
-Counts of changed sources include authored and
-generated rows. No authentication/owner-policy, durability or production-capacity claim
-follows from this local serialized volatile adapter.
+Options `maxProducers`, `maxEdges`, `maxRouteVisits` and `maxPotentialVisits`
+default to `Infinity`. They cap logical work. The returned `settlement`
+counters have the following meanings.
+
+| Counter | Meaning |
+| --- | --- |
+| `pending` | Distinct producers brought into this attempt, including deleted anchors and graph repair work |
+| `edges` | Sum of incoming potential predecessor counts for the active producers considered |
+| `routeVisits` | Direct entries and interval nodes visited across all routing calls |
+| `potentialVisits` | Checked stored output owners plus potential-tree nodes and owner probes during graph repair |
+| `resolved`, `evaluated` | Actual resolver and evaluator calls |
+| `reordered` | Producers included in the dependency level calculation |
+| `frontiers` | Levels at which at least one calculation ran |
+| `outputBatches` | Nonempty generated change batches including any early withdrawals |
+| `unchangedInputs` | Candidate calculations skipped after an exact comparison of input values |
+
+The counters do not bound callback cost, bytes, adapter scans or retries.
+A broad topology change can still involve many readers and edges. The
+memory adapter enumerates its Map for prefix scans. Changed source counts
+include authored and generated rows.
 
 `checkStore` runs the independent full reference in the same snapshot as public-tree
 checking and verifies active managed records, producers, routes, potential forests and
@@ -678,6 +744,14 @@ when the writer reservation is held. Reads, absent points and empty ranges stay
 protected across awaits. UTF-8 BLOB keys support embedded NUL and exact binary bounds;
 scans use SQLite bounds and merge the touched overlay. Values use a versioned V8
 codec preserving BigInts, cycles, bytes and view backing identities.
+Both durable adapters keep one staged value per key. On demand they order
+new key names into sorted runs in memory. Each range scan seeks into those
+runs and merges only relevant edits. Matching removals can require fetching
+extra committed rows to fill a page. `scannedKeys` counts committed candidates
+read and eligible staged entries inspected. It excludes sorting and binary
+search comparisons. The complete requested range remains protected even
+for an empty or limited result.
+
 Both durable adapters require tagged values and receipts. Untagged bytes
 fail with `CORRUPT_STATE`, including during FoundationDB checkpoint validation. `readOnly: true` supplies coherent inspection
 snapshots with `serialized: false` and cannot back the engine facade.

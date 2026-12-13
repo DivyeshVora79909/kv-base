@@ -192,6 +192,15 @@ export async function affectedPathContributors(tx, catalog, tenant, changes, sta
     const models = [modelId, ...selector.path.map(hop => hop.target)];
     for (const change of changes) for (let depth = 1; depth < models.length; depth++) {
       if (![change.old?.model, change.next?.model].includes(models[depth])) continue;
+      // An intermediate record contributes only its next hop. At the
+      // terminal record only the selected field or header is observable.
+      if (change.old && change.next) {
+        const selected = depth === selector.path.length ? selector : {
+          field: catalog.models[models[depth]].references.find(r => r.slot === selector.path[depth].reference).field,
+        };
+        const before = selectValue(change.old, selected), after = selectValue(change.next, selected);
+        if (before.present === after.present && (!before.present || canonical(before.value) === canonical(after.value))) continue;
+      }
       for (const final of [false, true]) {
         let ids = [change.id];
         for (let level = depth - 1; level >= 0; level--) {

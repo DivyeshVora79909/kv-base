@@ -130,3 +130,34 @@ test('finite direct visit budgets bound returned scan entries and detect overflo
     assert.deepEqual(limits,[3]);
   });
 });
+
+test('a sorted point batch visits each interval node at most once across gaps, ties and duplicates',async()=>{
+  const store=createMemoryStore(),items=[];
+  await store.transact(async tx=>{
+    for(let i=0;i<127;i++){
+      const lower={value:BigInt(i),sourceId:i%3?'a':'z',slot:'m',inclusive:i%5!==0};
+      const upper={value:BigInt(i+i%9),inclusive:i%7!==0};
+      const subscriber='s'+i,r=range('window',lower,upper);
+      await replaceRoutes(tx,catalog,'t',subscriber,[r]);
+      items.push({subscriber,r});
+    }
+  });
+  const points=[3,33,45,65,66,100,104,121].flatMap(i=>[point(i,'a'),point(i,'z'),point(i,'a')]).reverse();
+  const expected=items.filter(({r})=>points.some(p=>flatMatch(r,p))).map(x=>x.subscriber).sort();
+  await store.read(async tx=>{
+    const keys=new Set();
+    const traced={...tx,getMany(batch) {
+      for(const key of batch)if(key.startsWith('node/')) {
+        assert.ok(!keys.has(key),'duplicate node '+key);
+        keys.add(key);
+      }
+      return tx.getMany(batch);
+    }};
+    const got=await affectedSubscribers(traced,catalog,'t',{points});
+    assert.deepEqual(got.subscribers,expected);
+    assert.equal(got.metrics.intervalNodes,keys.size);
+    assert.ok(keys.size<items.length,'branches inside the gaps should be pruned');
+    await assert.rejects(affectedSubscribers(tx,catalog,'t',{points},{maxVisits:keys.size-1}),{code:'ROUTE_BUDGET'});
+    assert.deepEqual(await affectedSubscribers(tx,catalog,'t',{points:points.toReversed()},{maxVisits:keys.size}),got);
+  });
+});

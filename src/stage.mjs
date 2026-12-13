@@ -122,7 +122,7 @@ function membershipTransitions(oldRows, nextRows) {
 }
 
 /** Attempt-local internal workspace. Caller must propagate errors to abort its transaction. */
-export async function createMutation(tx, catalog, tenant) {
+export async function createMutation(tx, catalog, tenant, beforeTrees) {
   decodeDomain('id', tenant);
   const identityKey = catalogKey(tenant), identity = await tx.get(identityKey);
   if (identity === undefined) {
@@ -140,7 +140,19 @@ export async function createMutation(tx, catalog, tenant) {
   function assertOpen() {
     if (state !== 'open') fail('MUTATION_CLOSED', `Mutation workspace is ${state}`);
   }
-  async function stage(changes) {
+  // Capture first observations only in reactive transactions. AVL edits
+  // replace links, contributions and summaries, so a shallow snapshot is
+  // sufficient. Unvisited subtrees are still available through the adapter.
+  function remember(key, value) {
+    if (!beforeTrees.has(key)) beforeTrees.set(key, value && { ...value });
+    return value;
+  }
+  const treeTx = beforeTrees ? {
+    get: async key => remember(key, await tx.get(key)),
+    getMany: async keys => (await tx.getMany(keys)).map((value, i) => remember(keys[i], value)),
+    set: tx.set, delete: tx.delete,
+  } : tx;
+  async function stage(changes, { onlyChanges = false } = {}) {
     assertOpen();
     state = 'staging';
     try {
@@ -162,10 +174,14 @@ export async function createMutation(tx, catalog, tenant) {
         if (next) relations(catalog, next);
         if (current === undefined ? next !== undefined : next === undefined || !equal(current, next)) changed.push(command);
       }
-      const affected = await affectedPathContributors(tx, catalog, tenant, changed,
-        new Map([...entries].map(([id, entry]) => [id, entry.next])), referenceWork);
+      // Managed records cannot be path targets. Avoid rebuilding the
+      // transaction-local reverse lookup on every generated frontier.
+      const canAffectPaths = catalog.hasReferencePaths &&
+        changed.some(c => !catalog.models[(c.next ?? c.old).model].managed);
+      const affected = canAffectPaths ? await affectedPathContributors(tx, catalog, tenant, changed,
+        new Map([...entries].map(([id, entry]) => [id, entry.next])), referenceWork) : new Set();
       // Ordinary no-op commands still protect/check their old memberships.
-      for (const command of commands) affected.add(command.id);
+      for (const command of onlyChanges ? changed : commands) affected.add(command.id);
       const originals = new Map(), byId = new Map(commands.map(command => [command.id, command]));
       const otherKeys = [...affected].filter(id => !byId.has(id)).map(id => sourceKey(tenant,id));
       const others = await readBatches(tx, otherKeys);
@@ -183,6 +199,7 @@ export async function createMutation(tx, catalog, tenant) {
       // All authored source writes precede path projection of the final graph.
       for (const command of changed) {
         const key = sourceKey(tenant, command.id);
+        if (beforeTrees && !beforeTrees.has(key)) beforeTrees.set(key, command.old);
         if (command.next) await tx.set(key, command.next); else await tx.delete(key);
       }
       const finals = new Map();
@@ -197,9 +214,9 @@ export async function createMutation(tx, catalog, tenant) {
         entry.next = record; entry.header ??= record; entry.nextOccurrences = rows;
         projections.push({ sourceId: id, old: before.get(id), next: rows });
       }
-      await edits.apply(tx);
+      await edits.apply(treeTx);
       state = 'open';
-      return { sources: commands.map(command => ({ old: command.old, next: command.next })), projections, oldContext, finalContext };
+      return { sources: commands.map(command => ({ id: command.id, old: command.old, next: command.next })), projections, oldContext, finalContext };
     } catch (error) { state = 'failed'; throw error; }
   }
   async function finish({ scopes: extraScopes = [] } = {}) {
@@ -255,7 +272,9 @@ export async function createMutation(tx, catalog, tenant) {
         scopes.set(canonical(scope), scope);
       }
       for (const scope of scopes.values()) {
-        const contract = catalog.views[scope.view].contract, root = await readRoot(tx, catalog, scope);
+        const contract = catalog.views[scope.view].contract;
+        if (!contract.validators.length) continue;
+        const root = await readRoot(tx, catalog, scope);
         const aggregates = root?.aggregates ?? Object.fromEntries(Object.entries(contract.aggregates).map(([name, spec]) => [name, spec.implementation.identity()]));
         for (const rule of contract.validators) {
           const result = rule.implementation.validate(structuredClone(aggregates), { scope: structuredClone(scope) });

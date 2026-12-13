@@ -189,7 +189,7 @@ export function prepareCatalog(definition, { monoids = standardMonoids, validato
       if (!registered || typeof registered.resolve !== 'function' || typeof registered.evaluate !== 'function' || Object.getPrototypeOf(registered.evaluate) === asyncFunctionPrototype) fail(`Unknown or invalid calculation ${rule.use}`);
       name(registered.version, 'Calculation version');
       const implementation = { version: registered.version, resolve: registered.resolve, evaluate: registered.evaluate };
-      usedCalculations[rule.use] = { version: implementation.version };
+      usedCalculations[rule.use] = { version: implementation.version, producerFormat: 2 };
       return { ...rule, implementation };
     });
     const validate = modelValidators.get(spec);
