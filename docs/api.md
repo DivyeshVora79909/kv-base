@@ -63,10 +63,62 @@ tuple group; adding both `sourceId` and `slot` cuts at one complete occurrence.
 Range calculations, reverse subscription intervals, potential inventories, rank/
 select, raw pages and owner merges preserve this order. Identical projections and
 payload-only edits perform no occurrence writes. Prepared catalogs expose
-`representationVersion: 4`, included in identity. Start with a fresh namespace.
+`representationVersion: 5`, included in identity. Start with a fresh namespace.
 Declare indexes on their models. Top-level `contracts` and `views` are rejected.
 `catalog.definition` is a detached structural declaration you can prepare again.
 The compiler and independent inspectors use generated contracts internally.
+
+### Adding a model or operation
+
+Keep the catalog name and version fixed when extending the same application.
+Start a new store on format 5. The first write installs the catalog. For an
+existing format 5 tenant, prepare the complete next declaration, then run
+`install` on the new engine before serving requests.
+
+```js
+const definition = reportCatalog.definition;
+const catalog = prepareCatalog({
+  ...definition,
+  models: {
+    ...definition.models,
+    Payment: {
+      schema: {
+        type: 'object', additionalProperties: false, required: ['amount'],
+        properties: { amount: { type: 'string', pattern: '^[0-9]+$' } },
+      },
+    },
+  },
+});
+const next = createEngine({store, tenant, catalog});
+const {changed} = await next.install();
+```
+
+`install({beforeCommit?,existingOnly?})` is a trusted deployment operation.
+It returns `{changed:false}` for the current revision. With `existingOnly:true`
+it also skips an uninitialized store. An installation compares definition
+hashes and publishes metadata in one transaction. It preserves sources,
+existing index keys, active generation and enrolled users. Stop writers
+using the old revision. They will encounter a transaction conflict or
+`CATALOG_MISMATCH`. Keep custody keys and the restore fence intact.
+
+| Change | Behavior |
+| --- | --- |
+| New model with its own indexes, constraints and handlers | Install without scanning business records |
+| New operation schema in `effectModels({...messagingOperations, 'payment.capture': schema})` | Existing variants keep their validation rules |
+| Change or drop an existing model, binding, variant, constraint, ordering or used implementation version | Reject |
+| Add an index to an existing model or a new contributor to an existing tree | Reject pending a separate backfill or validation procedure |
+
+A tagged model can declare `variants:{field,payload,cases}`. The required
+tag field has schema `{type:'string'}` and the payload property must be
+declared. The compiler adds the tag enum and one conditional JSON Schema
+per case. The base schema determines when the payload is required. This
+lets the effect model keep an encrypted envelope after request validation.
+
+The [durable tests](../test/helpers/durable-engine.mjs) demonstrate additive
+installation, incompatible changes, rollback and multiple metadata pages.
+Changing code behind a trusted version requires bumping that version.
+Rebuild only reconstructs the current definition. Format upgrades and
+changes to installed data semantics require a separate release procedure.
 
 ### Grouped orderings and bulk writes
 
@@ -643,7 +695,7 @@ Explicit null or undefined ranges reject.
 `limit` is a finite nonnegative safe integer. There is no filtered rank parameter.
 Private models or missing Read grants reject with `FORBIDDEN`.
 
-For automatic selection pass `{model, where?, orderBy, range?, limit}`.
+For automatic selection pass `{model, where?, orderBy, bounds?, range?, limit}`.
 For example, the query below can use the owner and resource index above.
 
 ```js
@@ -656,8 +708,33 @@ Use direct field equalities with string or boolean values. Each eligible
 index has one required contribution from this model, the trusted owner role,
 other partition fields bound by `where` and an exact match for the requested
 order fields or headers. Ambiguous comparison domains and missing plans reject.
-Use tuple bounds for automatic selection. A cut naming a particular source
-and slot or a continued page requires an explicit index.
+Use `range` for a contiguous interval of whole tuples. A user-supplied
+cut naming a source and slot requires an explicit index. Both automatic
+and explicit queries support opaque continuations.
+
+To combine independent intervals on ordered data fields, use `bounds`.
+
+```js
+const request = {
+  model: 'Entry', where: {ledgerId: 'ledger'}, orderBy: ['at', 'sequence'],
+  bounds: {
+    at: {lower: {value: '10'}, upper: {value: '20'}},
+    sequence: {lower: {value: '50', inclusive: false}},
+  },
+  limit: 50,
+};
+const page = await engine.authorizedPage(context, request, {getAuthority});
+```
+
+This returns entries at times 10 through 20 with sequence above 50.
+A field may appear in either `where` or `bounds`. Each component
+bound uses a scalar value, with inclusive endpoints by default. Only
+unambiguous direct order fields can take bounds. Inside a subtree with
+one known time, the sequence can exclude a whole branch. Across different
+times it can restart from zero. Omitting the time filter is legal and
+can still require visiting the entire index. The reader skips source
+hydration for excluded keys. Exact equalities on ordered fields also
+participate in pruning.
 
 For multiple candidates the engine reads the owner root sizes in batches,
 chooses the smallest total and breaks ties by the number of bound dimensions.
@@ -842,8 +919,7 @@ indexes require an explicit publication. Choose one proof per index.
   across owners, so publish only values safe for every such reader.
 
 Independent owner streams start in waves of up to `batchSize` within one
-snapshot. Their hydrated heads are merged in exact order. The cursor witness
-described below still reconstructs from sources.
+snapshot. Their hydrated heads are merged in exact order.
 
 ## Continuations, generations and developer tools (R5)
 
@@ -863,16 +939,26 @@ lifecycle-managed namespace. Authorized contexts for another tenant reject befor
 Raw adapter writes bypass this lifecycle boundary and remain privileged.
 
 `engine.window({index,partition,range?,limit},{cursor?,limits?})` returns a raw
-window, an opaque cursor or `null`, selected limits and privileged source-witness
-metrics. `engine.authorizedPage(context,{model,index,partition,range?,limit},
-{getAuthority,cursor?,onMetrics?,...readBudgets})` returns only `{records,cursor}`.
-Its partition omits the local owner role as in R4. Each request loads authority and
-source facts inside its active snapshot. Query identity includes both structural
-arrays, normalized bounds and page size. Continuations fence the complete tuple/
-source/slot position, catalog/generation, relevant source bodies and resolved
-current authority. Payload edits, owner transfers, revocation and query changes reject;
-unrelated partitions and hidden payload edits can allow authorized progress.
-No global source revision counter is used.
+window, an opaque cursor or `null`, selected limits and privileged metrics
+including `scans` and `scannedKeys`. It finds the next complete occurrence
+using subtree sizes, then reads the page and checks for one more match.
+A page of p entries in one healthy partition of n occurrences visits
+O(log n + p) tree nodes. A page can take multiple sequential read batches.
+
+`engine.authorizedPage(context,query,{getAuthority,cursor?,onMetrics?,...readBudgets})`
+accepts either form of the ordered query above and returns only `{records,cursor}`.
+Each request resolves current authority and validates disclosed candidates
+in the active snapshot. The owner merge keeps the full tuple, source and
+slot for the next seek. Costs include authority discovery, opening streams,
+residual filters, hidden contributors and looking for another eligible result.
+
+Each populated business root holds a random revision, size and aggregates.
+Changes to member records update the affected headers, including payload-only
+edits. Resume checks the generation, query, selected index, participating
+partition revisions and current authority. A change elsewhere in a participating
+partition can invalidate the cursor even outside the requested range.
+Changes to other partitions usually preserve it. No global revision is written.
+Full source reconstruction runs during audits and rebuilds.
 
 Cursors are bounded random process-local handles whose positions and authority
 state remain private. Resume reserves a handle synchronously; overlapping resumes
@@ -882,10 +968,9 @@ consumes the old handle; failed reads do not consume it.
 is reserved by an active resume. Restart,
 another engine instance, tampering or reuse rejects. Old-generation handles reject
 after activation. This is volatile continuation, with no persistent/session-restore
-promise. A continuation independently enumerates source facts; its row, logical-byte
-and physical scanned-key budgets are separate from the tree and authority budgets.
-Initial and reader authority traversal share the total discovery limit. Those
-witness metrics are returned only by raw reads or privileged host callbacks.
+promise. Page reads have their own tree and authority limits. The lifecycle
+source budgets apply to inspection and reconstruction. Full checks can detect
+corruption in branches that page reads never visit.
 
 `engine.rebuild({beforeCommit?,mutation?})` pauses writers through the serialized
 transaction boundary. It reconstructs a scratch candidate from authored facts and
@@ -911,8 +996,8 @@ KV gets/batches/writes, scans, logical bytes, optional window visits and latency
 key, including validation rollback; `publicationDeltaBytes` encodes the final
 adapter change list and `committedChangeBytes` is zero for rejection. These are
 different measurements. Mutation latency excludes subsequent verification and
-window work. Source-witness enumeration, stream setup and AVL visits remain separate;
-encoded byte caps do not bound eager adapter cloning or heap allocation.
+window work. `pageScans` and `pageScannedKeys` measure actual page scans.
+Stream setup and AVL visits remain separate costs. Encoded byte caps do not bound eager adapter cloning or heap allocation.
 
 `examples/workload.mjs` exports `runWorkloadExample()` without work on import.
 It uses the activity schemas, skewed partitions, equal tuple groups, exact values,
@@ -1176,13 +1261,20 @@ On shutdown await `host.close()` and then close the caller-owned store.
   `providers` and `worker` for effects, `webhooks`, `http` service options
   and `queues({engine,identity,clock,checkFence})` returning subscriptions.
   Keep provider keys and object namespaces distinct across tenants.
-- `start` reconciles before listening. New enrollments announce their own
-  subscriptions after commit. Periodic discovery repairs lost announcements.
-  `reconcileMs:0` on `host.start` selects manual scheduling through
-  `host.scheduler`. A tenant configuration failure is reported and retried
-  on a later pass. A restore requires reopening the host. The host caches
-  opened tenant runtimes and registered partitions, including empty ones.
-  Only populated roots enter the in-memory scheduling trees.
+- `start` reconciles before listening. The shared host reads the durable
+  directory, then scans each tenant's active root prefix for indexes with an
+  integer minimum. This can include business indexes with a minimum. Rows
+  arrive in batches of 128 inside one snapshot per tenant. The host matches
+  populated keys to subscriptions and uses the summaries already read.
+  An idle tenant on the current revision needs no configured runtime at
+  restart. A request, an occupied candidate prefix or a catalog install
+  can open one. Opened runtimes and their subscription routes stay cached.
+- Enrollment announces populated roots after commit. A local edit can wake
+  an empty queue. A missed signal or remote write is repaired on the next
+  pass. `reconcileMs:0` selects manual scheduling through `host.scheduler`.
+  A configuration failure is reported and retried on a later pass. Reopen
+  after a restore. Tenant installation is atomic per tenant. Hosts running
+  different catalog revisions should avoid overlapping service.
 
 ### Scheduling from durable roots
 
@@ -1228,11 +1320,22 @@ handlers run independently. Manual dispatch awaits its own handlers.
 Automatic dispatch reserves a share of the budget per worker, leaving slots
 for later arrivals. `stop()` drains admitted handlers. A synchronous
 optional `capacity({groups,count,nextDue,wake,now,resource,maxJobs,readyGroups,
-queuedInReadyGroups,activeWorkers,reserved,aggregates})` can lower the budget to zero.
-With `jobsPerWorker` the scheduler divides the backlog in ready groups by that
-positive target, rounding up and accounting for active workers in that scope.
-These counts include
-future tasks inside a ready group. Empty work delays a group by `retryMs`
+queuedInReadyGroups,activeWorkers,reserved,aggregates,sampledGroups,dueInSample,
+estimatedDemand})` can lower the budget to zero.
+
+`queuedInReadyGroups` includes future tasks. With `capacity` or `jobsPerWorker`,
+the scheduler samples at most one dispatch window of ready groups. For indexes
+where every binding orders first by the same integer as the minimum due
+aggregate, a subtree count finds the number due at the current clock in
+O(log n) node reads per sampled group. It includes ties. Singletons use the
+summary. `sampledGroups` and `dueInSample` describe this sample.
+`estimatedDemand` replaces those groups' totals with their due counts and
+retains total counts for unsampled groups. It can overestimate launchable work.
+Leases, quotas and provider availability still apply. With `jobsPerWorker`,
+divide this estimate by the positive target, round up and account for active
+workers. Each sampled group receives at most its due count.
+
+Empty work delays a group by `retryMs`
 (default 1000). Repeated errors double the delay up to 64 times that base.
 `onError` receives a code. The host bounds callback I/O.
 
@@ -1523,7 +1626,10 @@ cannot take over the namespace. Bootstrap includes source and file checks.
 Credentials and provider secrets never persist as plaintext.
 
 `runtime.start({host?,port?,workerIntervalMs?,maxJobs?,audit?,scheduler?})`
-checks readiness and the restore fence. The scheduler reads queue roots.
+checks readiness and the restore fence. For an already bootstrapped tenant
+it installs compatible additions. The operator must update the deployment
+descriptor to the exact prepared catalog identity. The scheduler reads
+queue root headers.
 Pass `audit:true` for complete authority, source and file checks before opening
 the listener. Defaults are loopback, ephemeral port, a 60-second repair
 interval and one job per dispatch. Local commits wake the dispatcher
@@ -1619,6 +1725,6 @@ certify arbitrary native build identity or remote deployment.
 
 Workload functions also retain `nativeAdapter` counters per outcome and aggregate
 native read/attempted/committed write bytes separately from logical staged/change
-bytes and source witness scans. These native counters include namespace/V8 encoding,
+bytes and page scan counts. These native counters include namespace/V8 encoding,
 but exclude network framing, disk amplification and replication. RSS/CPU and latency
 are measured local observations, not a general capacity or heap guarantee.

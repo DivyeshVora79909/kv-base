@@ -1,17 +1,161 @@
-import { createKeyring,createTenantHost } from '../../src/index.mjs';
+import { createKeyring,createTenantHost, effectModels, messagingOperations } from '../../src/index.mjs';
 import { reportCatalog,reportQueues,enrollment } from '../../examples/reports.mjs';
 import { catalog as bulkCatalog, entry, tenant as bulkTenant, index as bulkIndex } from './bulk-entries.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { prepareCatalog, createEngine, settlementOracle, treeAggregate } from '../../src/index.mjs';
 import { mutateInTransaction } from '../../src/mutate.mjs';
-import { sourcePrefix, sourceKey } from '../../src/keys.mjs';
+import { sourcePrefix, sourceKey, catalogKey, definitionsKey, activeGenerationKey } from '../../src/keys.mjs';
 import { referencePathDefinition, referencePathRecords, invoiceIndex } from '../../examples/reference-path.mjs';
 import { causalDefinition, causalCalculations, causalDiamond, causalOutput } from '../../examples/causal.mjs';
 
 
 export function registerDurableEngineConformance(name, database) {
 const put = record => ({ type: 'put', record });
+
+test(
+  name + ': additive model, index and operation install preserves live generations and fences old writers',
+  async t => {
+    const open = await database(t),
+      store = await open(),
+      tenant = bulkTenant;
+    t.after(() => store.close());
+    const operations = {
+      ...messagingOperations,
+      'payment.capture': {
+        type: 'object',
+        properties: { amount: { type: 'integer' } },
+        required: ['amount'],
+        additionalProperties: false,
+      },
+    };
+    const initial = prepareCatalog({
+      ...bulkCatalog.definition,
+      models: { ...bulkCatalog.definition.models, ...effectModels() },
+    });
+    const catalog = prepareCatalog({
+      ...bulkCatalog.definition,
+      models: {
+        ...bulkCatalog.definition.models,
+        ...effectModels(operations),
+        ...reportCatalog.definition.models,
+      },
+    });
+    const create = catalog => createEngine({ store, catalog, tenant });
+    const a = create(initial),
+      b = create(catalog);
+    assert.notEqual(initial.identity, catalog.identity);
+    for (const [view, index] of Object.entries(initial.indexes))
+      assert.equal(index.identity, catalog.indexes[view].identity);
+    await a.mutate([put(entry(1)), put(entry(2))]);
+    await a.rebuild();
+    const snapshot = () => store.read(tx => tx.scan()),
+      before = await snapshot();
+    await assert.rejects(
+      b.install({
+        beforeCommit: () => {
+          throw Error('fenced');
+        },
+      }),
+      /fenced/,
+    );
+    assert.deepEqual(await snapshot(), before);
+    if (store.capabilities.adapter === 'foundationdb') {
+      const paused = Promise.withResolvers(),
+        resume = Promise.withResolvers();
+      const writer = a.mutate([put(entry(99))], {
+        beforeCommit: async () => {
+          paused.resolve();
+          await resume.promise;
+        },
+      });
+      await Promise.race([paused.promise, writer]);
+      try {
+        assert.deepEqual(await b.install(), { changed: true });
+      } finally {
+        resume.resolve();
+      }
+      await assert.rejects(writer, { code: 'STORAGE_CONFLICT' });
+    } else assert.deepEqual(await b.install(), { changed: true });
+    const metadata = new Set([
+      catalogKey(tenant),
+      definitionsKey(tenant),
+      activeGenerationKey(catalog, tenant),
+    ]);
+    const business = rows => rows.filter(row => !metadata.has(row.key));
+    assert.deepEqual(business(await snapshot()), business(before));
+    assert.deepEqual(await b.install(), { changed: false });
+    assert.equal((await b.inspect()).generation, 1);
+    await assert.rejects(a.mutate([put(entry(3))]), { code: 'CATALOG_MISMATCH' });
+    await assert.rejects(a.install(), { code: 'CATALOG_MISMATCH' });
+    const report = {
+      tenant,
+      id: 'job',
+      owner: 'team',
+      model: 'Report',
+      createdAt: '1',
+      data: { format: 'summary', state: 'queued', dueAt: '0', values: [2] },
+    };
+    await b.mutate([put(entry(3)), put(report)]);
+    assert.equal((await b.check()).sources, 4);
+    assert.equal((await b.rebuild()).sources, 4);
+    for (const change of [
+      models => {
+        models.Entry.schema.properties.group.minLength = 1;
+      },
+      models => {
+        models.Entry.indexes[0].version = '2';
+      },
+      models => {
+        models.Effect.variants.cases['payment.capture'].required = [];
+      },
+      models => {
+        models.Another = {
+          schema: models.Entry.schema,
+          memberships: structuredClone(models.Entry.memberships),
+        };
+      },
+    ]) {
+      const definition = structuredClone(catalog.definition);
+      change(definition.models);
+      await assert.rejects(create(prepareCatalog(definition)).install(), { code: 'CATALOG_MISMATCH' });
+    }
+    assert.equal((await b.check()).sources, 4);
+  },
+);
+
+test(
+  name + ': a large catalog can grow past one native value and missing definition pages block upgrades',
+  async t => {
+    const open = await database(t),
+      store = await open(),
+      tenant = 'large';
+    const models = Object.fromEntries(
+      Array.from({ length: 800 }, (_, i) => [
+        'Item' + i,
+        {
+          schema: { type: 'object', additionalProperties: false, properties: {} },
+        },
+      ]),
+    );
+    const build = () =>
+      createEngine({ store, tenant, catalog: prepareCatalog({ name: 'app', version: '1', models }) });
+    const first = build();
+    await first.install();
+    assert.equal((await store.read(tx => tx.get(definitionsKey(tenant)))).count, 2);
+    models.Payment = { schema: { type: 'object', additionalProperties: false, properties: {} } };
+    const next = build(),
+      key = definitionsKey(tenant) + '/1';
+    const page = await store.read(tx => tx.get(key));
+    await store.transact(tx => tx.delete(key));
+    await assert.rejects(first.check(), { code: 'INTEGRITY' });
+    await assert.rejects(next.install(), { code: 'CATALOG_MISMATCH' });
+    await store.transact(tx => tx.set(key, page));
+    assert.deepEqual(await next.install(), { changed: true });
+    await next.mutate([put({ id: 'p', tenant, owner: 'u', createdAt: '0', model: 'Payment', data: {} })]);
+    assert.equal((await next.check()).sources, 1);
+  },
+);
 
 test(name + ': atomic tenant enrollment, isolated HTTP and recovery from the durable tenant index', async t => {
   const open=await database(t), password='correct horse battery staple', key=Buffer.alloc(32,12);

@@ -158,8 +158,9 @@ test('second-component-only source and potential-output moves settle both interv
   assert.equal(noop.changedMemberships,0);assert.equal(noop.metrics.metrics.stagedWrites,0);
   records[0].data.label='payload-only edit';
   const payload=await mutate(store,catalog,'t',[put(records[0])],{beforeCommit:event=>{
-    assert.equal(event.changes.length,1);
-    assert.equal(event.changes[0].key,sourceKey('t',records[0].id));
+    assert.equal(event.changes.length,2);
+    assert.ok(event.changes.some(change=>change.key===sourceKey('t',records[0].id)));
+    assert.ok(event.changes.some(change=>change.key.startsWith('root/')));
   }});
   assert.equal(payload.changedSources,1);assert.equal(payload.changedMemberships,0);
   // Now move only a producer template's second component, with the underlying
@@ -189,7 +190,7 @@ test('potential composite matches and ties agree with independently declared out
 
 test('representation identities reject incompatible state atomically',async()=>{
   const {catalog}=fixture(),store=createMemoryStore();
-  assert.equal(catalog.representationVersion,4);
+  assert.equal(catalog.representationVersion,5);
   await store.transact(tx=>tx.set(catalogKey('t'),'pre-tuple-v1'));
   const before=await store.read(tx=>tx.scan());
   await assert.rejects(mutate(store,catalog,'t',[put(fact('x','g',1,1))]),{code:'CATALOG_MISMATCH'});

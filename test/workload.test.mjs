@@ -59,8 +59,8 @@ test('seeded skew and tied-key workload independently checks accepted changes, v
   assert.equal(report.rejected,trace.filter(t=>t.rejection||t.rollback).length);
   assert.ok(report.outcomes.some(o=>o.error?.code==='VALIDATION_FAILED'));assert.ok(report.outcomes.some(o=>o.error?.code==='PUBLICATION_FAULT'));
   assert.ok(report.work.gets>0);assert.ok(report.work.stagedWrites>0);assert.equal(report.work.scans,0);assert.equal(report.work.scannedKeys,0);
-  assert.ok(report.work.readNodeVisits>0);assert.ok(report.work.readBytes>0);assert.ok(report.work.sourceWitnessBytes>0);
-  assert.ok(report.work.sourceWitnessScannedKeys>0);
+  assert.ok(report.work.readNodeVisits>0);assert.ok(report.work.readBytes>0);assert.equal(report.work.pageScans,0);
+  assert.equal(report.work.pageScannedKeys,0);
   assert.ok(report.work.attemptedChangeBytes>report.work.committedChangeBytes);
   assert.ok(report.outcomes.filter(o=>!o.accepted).some(o=>o.work.metrics.stagedWrites>0));
   assert.ok(report.latencyMs.max>=report.latencyMs.p95);assert.ok(report.latencyMs.p95>=report.latencyMs.p50);assert.ok(report.latencyMs.total>0);

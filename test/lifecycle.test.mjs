@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { prepareCatalog, createMemoryStore, indexId, prepareAuthority, treeAggregate, canonical } from '../src/index.mjs';
 import { createEngine } from '../src/lifecycle.mjs';
-import { sourcePrefix, sourceKey, allNodesPrefix, reservationPrefix } from '../src/keys.mjs';
+import { rootKey, sourcePrefix, sourceKey, allNodesPrefix, reservationPrefix } from '../src/keys.mjs';
 import { causalDefinition,causalCalculations,causalDiamond,causalOutput } from '../examples/causal.mjs';
 const integer={type:'string',pattern:'^(0|-?[1-9][0-9]*)$'},str={type:'string'},field=name=>({field:name});
 const schema=properties=>({type:'object',additionalProperties:false,properties,required:Object.keys(properties)});
@@ -30,6 +30,23 @@ test('raw continuation preserves complete equal-tuple positions and progresses a
   records.at(-1).data.label='unrelated payload';await engine.mutate([{type:'put',record:records.at(-1)}]);
   while(page.cursor){page=await engine.window(query,{cursor:page.cursor});ids.push(...page.occurrences.map(row=>row.sourceId));}
   assert.deepEqual(ids,['a','b','c','d']);await engine.check();
+});
+
+test('emptying and recreating a partition cannot revive a cursor and audit checks the stored summary',async()=>{
+  const {engine,store,catalog,records}=await setup();
+  const page=await engine.window(query);
+  const hot=records.filter(row=>row.data.group==='hot');
+  await engine.mutate(hot.map(({id})=>({type:'delete',id})));
+  await engine.mutate(hot.map(record=>({type:'put',record})));
+  await assert.rejects(engine.window(query,{cursor:page.cursor}),{code:'STALE_CURSOR'});
+  const key=rootKey(catalog,{tenant:'t',index:business,partition:['hot']});
+  await store.transact(async tx=>{
+    const header=await tx.get(key);
+    await tx.set(key,{...header,aggregates:{total:900n}});
+  });
+  await assert.rejects(engine.check(),{code:'INTEGRITY'});
+  await engine.rebuild();
+  await engine.check();
 });
 
 test('raw cursors reject relevant payload, owner, membership, query and token changes',async()=>{
@@ -125,10 +142,10 @@ test('generation remapping preserves host policy, shared sources and unrelated c
   assert.deepEqual(await store.read(tx=>tx.get(unrelated)),{head:'outside'});await engine.check();
 });
 
-test('authorized continuation rejects visible payload edits, tolerates hidden payload edits and reports witness work privately',async()=>{
+test('authorized continuation rejects visible payload edits, tolerates hidden payload edits and does no inventory scan',async()=>{
   const {engine,records,options}=await setup();let measured;
   const page=await engine.authorizedPage({tenant:'t',actor:'u'},authorizedQuery,{...options,onMetrics:metrics=>{measured=metrics;}});
-  assert.ok(measured.continuationWitness.scannedKeys>0);assert.ok(measured.continuationWitness.sourceBytes>0);
+  assert.equal(measured.scans,0);assert.ok(measured.nodes>0);
   assert.deepEqual(Object.keys(page).sort(),['cursor','records']);
   records.find(r=>r.id==='hidden').data.label='hidden payload edit';await engine.mutate([{type:'put',record:records.find(r=>r.id==='hidden')}]);
   const resumed=await engine.authorizedPage({tenant:'t',actor:'u'},authorizedQuery,{...options,cursor:page.cursor});assert.deepEqual(resumed.records.map(r=>r.id),['b']);
@@ -151,7 +168,7 @@ test('mapped ancestor prefixes and logical key ranges preserve ordering and limi
     const compare=(a,b)=>Buffer.compare(Buffer.from(a),Buffer.from(b)),low=roots[1].key,high=roots.at(-1).key;
     assert.deepEqual(await tx.scan({prefix:'root/',gte:low,lt:high,limit:2}),roots.filter(row=>compare(row.key,low)>=0&&compare(row.key,high)<0).slice(0,2));
     assert.deepEqual(await tx.scan({gt:low,lte:high,limit:1}),all.filter(row=>compare(row.key,low)>0&&compare(row.key,high)<=0).slice(0,1));
-    const ownedPrefix=`root/${canonical('t')}/${catalog.identity}/`;
+    const ownedPrefix=`root/${canonical('t')}/${catalog.storageId}/`;
     assert.deepEqual(await tx.scan({prefix:ownedPrefix,gte:'a',limit:2}),roots.slice(0,2));
   });
 });
@@ -210,7 +227,7 @@ test('authorized continuation excludes string-domain owner bindings from its ind
   const second=await engine.authorizedPage({tenant:'t',actor:'u'},query,{...options,cursor:first.cursor});assert.deepEqual(second.records.map(r=>r.id),['b']);assert.equal(second.cursor,null);
 });
 
-test('initial authorized pages enforce Read before structural diagnostics or source witness budgets',async()=>{
+test('initial authorized pages enforce Read before structural diagnostics without inventory work',async()=>{
   const {store,catalog,options}=await setup();await store.transact(async tx=>{const policy=await tx.get('fixture-policy/t');policy.principals.find(p=>p.id==='g').grants.resources.Entry=[];await tx.set('fixture-policy/t',policy);});
   let scans=0;const engine=createEngine({catalog,tenant:'t',limits:{maxSources:0},store:{...store,read:callback=>store.read(tx=>callback({...tx,scan:options=>{scans++;return tx.scan(options);}}))}});
   await assert.rejects(engine.authorizedPage({tenant:'t',actor:'u'},{...authorizedQuery,index:['Unknown',['secret'],['at']]},options),{code:'FORBIDDEN'});assert.equal(scans,0);
@@ -219,7 +236,7 @@ test('initial authorized pages enforce Read before structural diagnostics or sou
   await assert.rejects(privateEngine.authorizedPage({tenant:'t',actor:'u'},{...authorizedQuery,index:['Unknown',['secret'],['at']]},{getAuthority:async()=>prepareAuthority(privateCatalog,graph())}),{code:'FORBIDDEN'});
 });
 
-test('revoked cursor authority fences before an over-budget source witness and null ranges reject',async()=>{
+test('revoked cursor authority fences an otherwise valid resume and null ranges reject',async()=>{
   const {store,catalog,options}=await setup(),engine=createEngine({store,catalog,tenant:'t',limits:{maxSources:6}}),page=await engine.authorizedPage({tenant:'t',actor:'u'},authorizedQuery,options);
   await engine.transact(async tx=>{const policy=await tx.get('fixture-policy/t');policy.principals.find(p=>p.id==='g').grants.resources.Entry=[];await tx.set('fixture-policy/t',policy);});
   await engine.mutate([{type:'put',record:row('extra','u',0,'elsewhere')}]);
@@ -228,11 +245,11 @@ test('revoked cursor authority fences before an over-budget source witness and n
   await assert.rejects(fresh.engine.authorizedPage({tenant:'t',actor:'u'},{...authorizedQuery,range:null},fresh.options),{code:'INVALID_RANGE'});
 });
 
-test('authority preflight and owner-stream reader share one total discovery budget',async()=>{
+test('authorized pages resolve authority once and share the discovery budget across owner streams',async()=>{
   const {engine,options}=await setup();let measured;
-  await assert.rejects(engine.authorizedPage({tenant:'t',actor:'u'},authorizedQuery,{...options,maxDiscovery:5}),{code:'WORK_LIMIT'});
-  const page=await engine.authorizedPage({tenant:'t',actor:'u'},authorizedQuery,{...options,maxDiscovery:6,onMetrics:metrics=>{measured=metrics;}});
-  assert.deepEqual(page.records.map(r=>r.id),['a']);assert.equal(measured.discovery,6);assert.equal(measured.continuationWitness.authorityDiscovery,2);
+  await assert.rejects(engine.authorizedPage({tenant:'t',actor:'u'},authorizedQuery,{...options,maxDiscovery:3}),{code:'WORK_LIMIT'});
+  const page=await engine.authorizedPage({tenant:'t',actor:'u'},authorizedQuery,{...options,maxDiscovery:4,onMetrics:metrics=>{measured=metrics;}});
+  assert.deepEqual(page.records.map(r=>r.id),['a']);assert.equal(measured.discovery,4);assert.equal(measured.streams,2);
 });
 
 test('retirement failure reports pending cleanup after successful activation and permits an explicit retry',async()=>{
@@ -259,4 +276,94 @@ test('missing generation metadata cannot silently reopen an initialized catalog 
   await assert.rejects(engine.mutate([{type:'put',record:row('new','u',1)}]),{code:'CORRUPT_STATE'});
   await assert.rejects(engine.rebuild(),{code:'CORRUPT_STATE'});
   assert.deepEqual(await snapshot(store),before);
+});
+
+test('automatic component ranges prune only proven prefixes, preserve ties and page without inventory scans', async () => {
+  const catalog = prepareCatalog(definition()),
+    store = createMemoryStore();
+  const engine = createEngine({
+    catalog,
+    tenant: 't',
+    limits: { maxSources: 0 },
+    store: {
+      ...store,
+      read: fn => store.read(tx => fn({ ...tx, scan: () => assert.fail('no inventory scans on a page') })),
+    },
+  });
+  const policy = prepareAuthority(catalog, graph()),
+    stats = [];
+  const options = { getAuthority: async () => policy, onMetrics: m => stats.push(m) };
+  const matrix = [];
+  for (let a = 0; a < 16; a++)
+    for (let b = 0; b < 64; b++) {
+      const entry = row('r' + String(64 * a + b).padStart(5, '0'), b % 2 ? 'u' : 'g', b);
+      entry.data.major = String(a);
+      matrix.push(entry);
+    }
+  const tied = structuredClone(matrix.at(-1));
+  tied.id = 'tied';
+  matrix.push(tied);
+  const hidden = structuredClone(tied);
+  hidden.owner = 'x';
+  hidden.id = 'hidden';
+  await engine.mutate([...matrix, hidden].map(record => ({ type: 'put', record })));
+  const ctx = { tenant: 't', actor: 'u' };
+  const base = { model: 'Entry', orderBy: ['major', 'minor'], where: { group: 'hot' }, limit: 2000 };
+  const last = { lower: { value: '60', inclusive: false } };
+  for (const [bounds, filter] of [
+    [
+      { major: { lower: { value: '4' }, upper: { value: '10', inclusive: false } }, minor: last },
+      (a, b) => a >= 4 && a < 10 && b > 60,
+    ],
+    [{ minor: last }, (_, b) => b > 60],
+    [{ minor: { upper: { value: '2' } } }, (_, b) => b <= 2],
+    [
+      { major: { upper: { value: '0' } }, minor: { lower: { value: '5' }, upper: { value: '5' } } },
+      (a, b) => a === 0 && b === 5,
+    ],
+    [{ minor: { upper: { value: '-1' } } }, () => false],
+  ]) {
+    const { records } = await engine.readAuthorized(ctx, { ...base, bounds }, options);
+    const expected = matrix.filter(r => filter(Number(r.data.major), Number(r.data.minor)));
+    assert.deepEqual(
+      records.map(r => r.id),
+      expected.map(r => r.id),
+    );
+    assert.equal(stats.at(-1).candidates, expected.length);
+    assert.ok(stats.at(-1).nodes < matrix.length / 2, JSON.stringify(stats.at(-1)));
+  }
+  const q = { ...base, bounds: { minor: last }, limit: 7 };
+  const ids = [];
+  let cursor;
+  do {
+    const result = await engine.authorizedPage(ctx, q, { ...options, ...(cursor ? { cursor } : {}) });
+    ids.push(...result.records.map(r => r.id));
+    cursor = result.cursor;
+  } while (cursor);
+  assert.deepEqual(
+    ids,
+    matrix.filter(r => Number(r.data.minor) > 60).map(r => r.id),
+  );
+  for (const bounds of [
+    { unknown: last },
+    { redacted: last },
+    { minor: {} },
+    { major: { lower: { value: '4', sourceId: 'id', slot: 'slot' } } },
+  ])
+    await assert.rejects(engine.authorizedPage(ctx, { ...q, bounds }, options), { code: 'INVALID_READ' });
+  const exact = { ...base, where: { ...base.where, major: '15', minor: '63' } };
+  assert.deepEqual(
+    (await engine.readAuthorized(ctx, exact, options)).records.map(r => r.id),
+    ['r01023', 'tied'],
+  );
+  const nearEnd = { index: business, partition: ['hot'], range: { lower: { value: ['15', '63'] } }, limit: 2 };
+  const first = await engine.window(nearEnd);
+  assert.equal(first.metrics.scans, 0);
+  assert.ok(first.metrics.nodes < 50);
+  const second = await engine.window(nearEnd, { cursor: first.cursor });
+  assert.equal(second.cursor, null);
+  assert.deepEqual(
+    [...first.occurrences, ...second.occurrences].map(r => r.sourceId),
+    ['hidden', 'r01023', 'tied'],
+  );
 });

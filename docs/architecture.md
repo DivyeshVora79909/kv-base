@@ -83,8 +83,10 @@ reference. A store with an incompatible key format requires explicit rejection o
 rebuild. Candidate generation keys must be disjoint from the active generation.
 
 Each occurrence owns left/right links, height or balance metadata, structural size
-and summaries. Root headers locate roots; parent/previous/next links are optional
-optimizations requiring evidence, not prerequisites. Keep source bodies separate
+and summaries. A business root header stores the head token, partition, size,
+aggregates and a 128-bit random revision. One point read supplies the planner
+and scheduler. Deleting the final member drops the header. Internal runtime
+and routing trees only need the head token. Keep source bodies separate
 from engine-owned membership entries so unrelated index-node changes do not all
 rewrite the source body. All entries still share one atomic transaction. Logical
 segment objects need not be serialized as one giant source record.
@@ -289,7 +291,12 @@ For ordered queries with equalities, the planner compares compatible, complete
 one-slot projections. It batches and reuses root reads and selects the smallest
 sum of owner partition sizes. Extra predicates run before the output limit.
 Range selectivity, correlations and hidden contributors can affect the real cost.
-Complete occurrence cuts and resumable pages use an explicit signature.
+Automatic and explicit plans can both resume. A user-provided cut containing
+a stable occurrence slot is meaningful only for a specified index. Within
+an ordered stream, independent field bounds reject a subtree only if its
+enclosing keys prove exclusion. Once earlier components can differ, a later
+axis can restart and further pruning needs a narrower subtree. Worst-case
+work for an unconstrained leading field can be linear.
 
 The shipped reader opens one partition per accessible owner and merges streams in
 order with bounded initialization and candidate work. The catalog compiles
@@ -351,12 +358,20 @@ commit together under one store transaction. A registration hint follows
 commit. A crash before that hint delays scheduling until reconciliation.
 There is no tenant registry in the client and no durable cross-tenant queue.
 
-Discovery reads the directory in pages of 128 and opens runtimes with
-bounded concurrency. It enumerates configured partitions and reads their
-roots. Its cost grows with tenants and subscribed partitions, including empty
-ones. A truncated directory read retains the last complete registrations.
-An individual configuration failure leaves that tenant out until recovery.
-A dedicated runtime can still use an external scheduler and its own store.
+Discovery reads the directory in pages of 128. With bounded concurrency it
+scans each tenant's active prefix of populated roots that have an integer
+minimum. These keys already hold the root headers. The host matches those
+keys against its subscription routes. There is one prefix probe per tenant
+when the catalog has such indexes, plus pages of matching headers. Other
+business minima can add rows. This avoids probing an empty partition for
+every configured resource and state. A cold tenant with an empty prefix
+and current catalog needs no provider setup.
+
+The host retains opened runtimes and their configured routes. One listener
+per index coalesces local hints, including the first write to an empty queue.
+A drained partition leaves the scheduler. A truncated directory read keeps
+the previous registrations. A configuration failure omits that tenant until
+a later successful pass. A dedicated runtime can also use an external scheduler.
 
 Two built-in volatile trees order roots globally and per resource. A separate
 host projection can map each nonempty root into additional declared indexes
@@ -364,7 +379,11 @@ with independent dimensions, orderings and summaries. Changes to custom
 aggregates refresh these projections even when count and due time stay fixed.
 The primary order uses the earliest eligible time, a configurable tuple of
 integer ranks and a rotating tie breaker. This keeps a complete ready prefix
-for the demand calculation and preserves wakeups for future jobs.
+for the demand calculation and preserves wakeups for future jobs. Cold
+construction batches large changes in a private forest and publishes only
+the finished forest. Adaptive dispatch counts tasks through the current
+time on a bounded set of roots whose minimum matches the first order key.
+Group totals still estimate the remaining backlog.
 
 An authored record may participate only while its state matches a condition.
 The local worker rechecks the row and changes job and domain records in one
@@ -382,19 +401,18 @@ cannot recover the actual order of those commits or past state transitions.
 
 Commit signals mark affected roots. A serialized refresh consumes a snapshot
 of those marks before reading. Signals arriving during refresh stay pending.
-A full pass reads every registered root, including empty ones, and repairs
-lost signals. Each pass applies changes in batches using the same AVL joins
-as ordinary writes. The first build sorts and builds the trees bottom-up.
-An optional worker target uses the job count under ready roots. Some jobs
-there may still be due in the future. Hosts can cap admission by current load
+A full pass repairs lost signals. Explicit registrations probe each partition,
+including empty ones. The shared host discovers occupied roots instead.
+Each pass applies changes in batches using the same AVL joins as ordinary
+writes. The first batch builds trees bottom-up. An optional worker target
+uses the demand estimate described above. Hosts can cap admission by current load
 or fold a custom projected range in the same scheduling decision. Workers
 already running count towards the target for the requested resource.
 Repeated failures delay that root exponentially up to a configured base times 64.
 Handlers run outside the serialized refresh. Admission accounts for active
 handlers and their reserved job budgets. A slow provider occupies its own
 slot. A single-slot configuration processes one queue at a time.
-Reading both the header and head of a nonempty
-durable root supplies both volatile memberships. Per-resource and global
+Reading one durable root header supplies both volatile memberships. Per-resource and global
 summaries combine counts by addition and due times by minimum. Only the worker
 decides eligibility. A webhook uses the same pattern in the opposite direction.
 It authenticates and persists a typed private event, then commits its local
@@ -446,6 +464,17 @@ login while rejecting old sessions/results. Authorized cursors include the priva
 session binding in their authority fence. Enrollment and individual principal
 changes are privileged operator functions.
 
+Format 5 separates storage identity from the installed catalog revision.
+The format, catalog name and application version determine the storage
+namespace. Hashes cover models, tagged variants, structural indexes,
+contributors and used implementation versions. Pages of up to 512 entries
+bound each metadata value. An extension must preserve every installed
+digest. A new contributor could change an existing summary, so it requires
+explicit validation. The deployment transaction updates the manifest,
+revision and generation marker together. Existing writers protect the
+revision with a serializable read. A tenant can advance independently
+of other tenants. Old revisions cannot write after the change.
+
 Accepted R5 uses a fixed-tenant engine facade and the same prepared catalog. Sources
 and host policy stay shared; only derived namespaces rotate. A serializable rebuild
 checks source-derived scratch state, preserves source records exactly, stages and
@@ -455,7 +484,13 @@ publication aborts. Writers are paused for the operational rebuild procedure.
 Old reads drain and
 retirement follows. Cleanup errors report pending retirement after successful
 activation. Process-local opaque cursors fence query, complete position, generation,
-relevant source bodies and current scope, with explicitly metered source inventories.
+participating root revisions and current authority. A payload-only edit
+updates each affected root, which may increase contention even when no AVL
+node needs rewriting. Reverted changes within one mutation workspace restore
+the revision. Raw seek uses subtree sizes to locate the next rank. The
+authorized merge seeks after the last complete occurrence in each permitted
+owner stream. Neither path reconstructs a tenant inventory. The independent
+checker still reprojects and sorts source facts and checks root summaries.
 Definition migration and changed source outputs are not accepted by this rebuild.
 The lifecycle obligations below continue to constrain future migration/durable work.
 

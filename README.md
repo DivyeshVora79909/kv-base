@@ -23,7 +23,11 @@ queue summaries to choose work across resources. Its global views live in
 memory and are rebuilt from durable roots. [Signed webhook events](docs/api.md#authenticated-webhook-inbox)
 use the same queue machinery.
 
-Start with a fresh namespace. Models are private unless they opt in with
+Start with a fresh format 5 namespace. You can [install another model or
+operation](docs/api.md#adding-a-model-or-operation) without rebuilding
+existing indexes. Ordinary pages seek the last key and check only the
+participating partitions. Full inventory checks remain available through
+`engine.check()`. Models are private unless they opt in with
 `access: true`. Declare `http: 'read'` or `http: 'write'` for the generic
 routes. Authorized reads can select a compatible index by observed
 partition sizes. A group can grant actions

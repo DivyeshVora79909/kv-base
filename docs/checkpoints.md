@@ -1,5 +1,69 @@
 # Checkpoints and acceptance gates
 
+## Additive installation, bounded pagination and sparse queue discovery
+
+**Verified locally on 2026-12-13.** All 680 tests passed on Node 24.22.1
+with zero skips, failures or cancellations. The run includes a checked
+installed package, SQLite and an isolated FoundationDB 7.3.81 server.
+See the [measurements, commands and source hashes](evidence/2026-12-13-sparse-indexes.json).
+
+### What changed for an application developer
+
+- Start with a fresh format 5 store. [Install independent models and
+  operations](api.md#adding-a-model-or-operation) without reindexing existing
+  records. A two-page, 800-model catalog grew on both durable stores.
+  Installation rejected a missing page, changed schemas and a new contributor
+  to an existing tree. An old native writer paused before commit lost its
+  transaction to a concurrent installation. Prior generation keys, sessions,
+  permissions and queued work survived a compatible extension.
+- Use an explicit signature or ask for an order and filters. A repeated
+  two-axis fixture verifies ranges, ties, hidden owners and later-axis
+  filters against plain source facts. A full scan of the selected tree is
+  still possible if ordered prefixes do not exclude any branches.
+- Each page checks participating root revisions. The reader can skip
+  unrelated tenants and partitions. A payload change within a partition
+  can force a restart even if the changed row lies outside the requested
+  range. Recreating an emptied partition cannot revive an old token.
+  Full audits still check stored header totals against source facts.
+- The shared host visited 130 directory rows, scanned a root prefix for
+  each tenant, read one populated header and configured one tenant.
+  A second writer's missed enrollment was discovered on the next pass.
+  This still costs at least one visit per tenant. Opened runtimes remain
+  cached. Indexes with unrelated integer minima can add candidate rows.
+- The scheduler counted four due tasks out of 256 in two ordered queues
+  without hydrating tasks. It samples at most one dispatch window.
+  Unsampled groups contribute estimates. Providers, capacity policy and
+  live service acceptance remain application responsibilities.
+- Graph propagation now lives in [one module](../src/reachability.mjs).
+  Direct principal edits use the record engine. A separate full graph
+  reconstruction checks the resulting support counts.
+
+### Comparison with `7649997`
+
+The [page benchmark](../test/benchmarks/pages.mjs) checks both positions
+against independently calculated ranks, source IDs, slots and order tuples.
+Each page returns 99 entries near the end of 200,000 occurrences from
+100,000 records. The memory adapter's scan enumerates every key.
+
+| Measurement | Previous | Format 5 |
+| --- | ---: | ---: |
+| Keys enumerated by scans on the continuation | 400,003 | 0 |
+| Tree nodes read for the continuation | 132 | 133 |
+| Tree read batches for the continuation | 21 | 28 |
+| Staged writes for 512 inserts into one populated partition | 1,930 | 1,931 |
+| Staged writes for 128 changes across three partitions | 512 | 515 |
+| Synthetic root reads across startup, signal and repair at 100,000 groups | 400,002 | 200,001 |
+| Peak process RSS including synthetic groups | 1,099 MiB | 961 MiB |
+
+Extra root writes keep revisions and summaries current. In 20 forced
+overlaps per case on FoundationDB, both versions observed zero conflicts
+on independent partitions and 20 on a shared partition. Shared-root
+attempted write bytes rose from 284,402 to 313,920. These are local
+observations. They do not establish production latency, memory per
+tenant, provider reliability or multi-host recovery. Physical AVL nodes
+remain separate from source records. This comparison did not benchmark
+an intrusive alternative.
+
 ## Shared model rules, tenant hosting and adapter boundaries
 
 **Verified locally on 2026-12-13.** All 672 tests passed with no skips,

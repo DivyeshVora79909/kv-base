@@ -20,6 +20,12 @@ const bytes = value => Buffer.byteLength(canonical(value));
  * they do not bound heap allocation or network transfer. Hard limits return no page.
  */
 export function treeReadWindow(tx, catalog, scope, options) {
+  return readWindow(tx, catalog, scope, options);
+}
+
+// The private page control collects the partition revision and a one-row
+// lookahead. Neither the lookahead nor its bytes count as disclosed output.
+export function readWindow(tx, catalog, scope, options, page) {
   scope = normalizeScope(catalog, scope);
   fields(options, ['ranks', 'range', 'limits']);
   fields(options.limits, ['maxNodes', 'maxBatches', 'maxBytes', 'maxOutput', 'batchKeys']);
@@ -89,6 +95,27 @@ export function treeReadWindow(tx, catalog, scope, options) {
     if (!header || typeof header.head !== 'string') corrupt();
     await load([header.head]);
     const total = cache.get(header.head).size;
+    if (page) {
+      if (typeof header.revision !== 'string' || header.size !== total) corrupt();
+      page.revision = header.revision;
+      // Seek the first possible rank by skipping complete left subtrees.
+      // The breadth walk below reuses the same cache and budgets.
+      if (range.lower) {
+        let token = header.head;
+        const seen = new Set();
+        while (token !== null) {
+          if (seen.has(token)) corrupt();
+          seen.add(token);
+          const node = cache.get(token);
+          await load([node.left, node.right]);
+          if (belowRange(domain, node, range)) {
+            start += (cache.get(node.left)?.size ?? 0) + 1;
+            token = node.right;
+          } else token = node.left;
+        }
+      }
+      end = page.limit ? start + page.limit + 1 : start;
+    }
     const stop = Math.min(end ?? total, total);
     if (start >= stop) return { total, occurrences: [], metrics };
     owners.set(header.head, null);
@@ -121,10 +148,14 @@ export function treeReadWindow(tx, catalog, scope, options) {
         const rank = item.offset + (l?.size ?? 0);
         if (!natural(rank) || rank >= total) corrupt();
         if (rank >= start && rank < stop && !belowRange(domain, n, range) && !aboveRange(domain, n, range)) {
-          if (selected.size >= limits.maxOutput) limited();
-          const occurrence = { rank, sourceId: n.sourceId, slot: n.slot, order: n.order };
-          metrics.outputBytes += bytes(occurrence); charge();
-          selected.set(rank, occurrence); minimum = Math.min(minimum, rank); maximum = Math.max(maximum, rank);
+          if (page && rank===start+page.limit) {
+            page.more=true;
+          } else {
+            if (selected.size >= limits.maxOutput) limited();
+            const occurrence = { rank, sourceId: n.sourceId, slot: n.slot, order: n.order };
+            metrics.outputBytes += bytes(occurrence); charge();
+            selected.set(rank, occurrence); minimum = Math.min(minimum, rank); maximum = Math.max(maximum, rank);
+          }
         }
         if (l && item.offset < stop && rank > start && !belowRange(domain, n, range)) {
           next.push({ token: n.left, offset: item.offset, lower: item.lower, upper: n });

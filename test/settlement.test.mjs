@@ -147,7 +147,7 @@ test('seeded authored mutations agree with independent recomputation after each 
 test('checker rejects independent corruption of producer routes potential owner node and reservation',async()=>{
   for(const kind of ['producer','route','owner','potential-node','reservation']){
     const {store,catalog}=setup();await mutate(store,catalog,'t',causalDiamond().map(put));
-    const prefix=kind==='producer'?producerPrefix(catalog,'t'):kind==='owner'?potentialOwnerPrefix(catalog,'t'):kind==='reservation'?reservationPrefix(catalog,'t'):kind==='route'?`routes/v1/`:allNodesPrefix({identity:fingerprint(['internal-potential-avl-v1',catalog.identity])},'t');
+    const prefix=kind==='producer'?producerPrefix(catalog,'t'):kind==='owner'?potentialOwnerPrefix(catalog,'t'):kind==='reservation'?reservationPrefix(catalog,'t'):kind==='route'?`routes/v1/`:allNodesPrefix({identity:fingerprint(['internal-potential-avl-v1',catalog.storageId])},'t');
     await store.transact(async tx=>{const rows=await tx.scan({prefix});assert.ok(rows.length,kind);const row=rows[0];if(kind==='producer'){row.value.parameters={factor:999n,enabled:true};await tx.set(row.key,row.value);}else if(kind==='reservation'){row.value.createdAt='999';await tx.set(row.key,row.value);}else await tx.delete(row.key);});
     await assert.rejects(checkStore(store,catalog,'t'),{code:kind==='reservation'?'INVALID_CALCULATION':'INTEGRITY'},kind);
   }

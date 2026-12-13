@@ -34,7 +34,7 @@ function registration(catalog,r) {
   for(const k of ['lower','upper']) if(own(r,k))range[k]=r[k];
   return {slot,kind:r.kind,...s,...normalizeRange(catalog.views[s.view].contract.order,range)};
 }
-const base=(c,t)=>`routes/v1/${canonical(t)}/${c.identity}/`;
+const base=(c,t)=>`routes/v1/${canonical(t)}/${c.storageId ?? c.identity}/`;
 const listKey=(c,t,s)=>`${base(c,t)}list/${canonical(s)}`;
 const rowKey=(c,t,s,slot)=>`${base(c,t)}row/${canonical([s,slot])}`;
 const directPrefix=(c,t,r)=>`${base(c,t)}direct/${canonical([r.sourceId,r.selector])}/`;
@@ -48,7 +48,7 @@ function forest(catalog) {
     const combine=(a,b)=>a===null?b:b===null?a:a.unbounded?a:b.unbounded?b:compareDomain(domain,a.order,b.order)>=0?a:b;
     views[canonical([name,bounded])]={contract:{order:domain,partition:[...v.contract.partition,'string'],aggregates:{upper:{implementation:{identity:()=>null,combine}}}}};
   }
-  return {identity:fingerprint(['internal-route-interval-avl-v1',catalog.identity]),views};
+  return {identity:fingerprint(['internal-route-interval-avl-v1',catalog.storageId ?? catalog.identity]),views};
 }
 function occurrence(catalog,tenant,subscriber,r) {
   const domain=catalog.views[r.view].contract.order;

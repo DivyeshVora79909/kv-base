@@ -167,8 +167,8 @@ test('bulk load builds each empty AVL partition once from unsorted ties and reta
   const records=[record('invoice','reader'),...children];
   const result=await engine.mutate(records.map(put));
   assert.equal(result.changedMemberships,4*count);
-  // Generation and catalog keys, one source and owner entry each, a header per tree and one write per node.
-  assert.equal(result.metrics.metrics.stagedWrites,2+2*records.length+4*(count+1));
+  // Generation, catalog and manifest keys, one source and owner entry each, a header per tree and one write per node.
+  assert.equal(result.metrics.metrics.stagedWrites,3+2*records.length+4*(count+1));
   const expected=children.toSorted((a,b)=>Number(a.data.posted)-Number(b.data.posted)||Buffer.compare(Buffer.from(a.id),Buffer.from(b.id)));
   let total=0n,minPrefix=0n;
   for (const row of expected) {total+=BigInt(row.data.cents);if(total<minPrefix)minPrefix=total;}

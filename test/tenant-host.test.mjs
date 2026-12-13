@@ -3,7 +3,13 @@ import test from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createEngine, createKeyring, createTenantHost, openSqliteStore } from '../src/index.mjs';
+import {
+  prepareCatalog,
+  createEngine,
+  createKeyring,
+  createTenantHost,
+  openSqliteStore,
+} from '../src/index.mjs';
 import { reportCatalog, reportQueues, enrollment } from '../examples/reports.mjs';
 
 async function fixture(t) {
@@ -15,17 +21,23 @@ async function fixture(t) {
   });
   const keyring = createKeyring({ keys: { first: Buffer.alloc(32, 2) }, activeKey: 'first' });
   let fence = 'one';
-  const configure = () => ({
-    keyring,
-    logins: { owner: 'operator' },
-    getRestoreFence: () => fence,
-    passwordPolicy: { N: 1024 },
-    queues: reportQueues,
-  });
-  const host = (storage = store) => createTenantHost({ catalog: reportCatalog, store: storage, configure });
+  const configured = [];
+  const configure = ({ tenant }) => {
+    configured.push(tenant);
+    return {
+      keyring,
+      logins: { owner: 'operator' },
+      getRestoreFence: () => fence,
+      passwordPolicy: { N: 1024 },
+      queues: reportQueues,
+    };
+  };
+  const host = (storage = store, catalog = reportCatalog) =>
+    createTenantHost({ catalog, store: storage, configure });
   return {
     store,
     host,
+    configured,
     restore: () => {
       fence = 'two';
     },
@@ -42,7 +54,7 @@ const report = tenant => ({
 });
 
 test('reconciliation pages the durable directory, reads roots and finds an unannounced tenant', async t => {
-  const { host, store } = await fixture(t);
+  const { host, store, configured } = await fixture(t);
   const writer = host(),
     scans = [];
   const reader = host({
@@ -63,10 +75,18 @@ test('reconciliation pages the durable directory, reads roots and finds an unann
   const ids = Array.from({ length: 130 }, (_, i) => 'team-' + String(i).padStart(3, '0'));
   for (const tenant of ids)
     await writer.create({ ...enroll(tenant), sources: tenant === ids.at(-1) ? [report(tenant)] : [] });
-  assert.deepEqual(await reader.scheduler.reconcile(), { roots: 130, failed: 0 });
-  assert.ok(scans.every(s => s.prefix.startsWith('directory/source/') && s.limit === 128));
+  configured.length = 0;
+  assert.deepEqual(await reader.scheduler.reconcile(), { roots: 1, failed: 0 });
+  assert.deepEqual(configured, [ids.at(-1)]);
+  const roots = scans.filter(s => s.prefix.includes('/timed/'));
+  assert.equal(roots.length, 130);
+  assert.equal(
+    roots.reduce((n, s) => n + s.size, 0),
+    1,
+  );
+  assert.ok(scans.every(s => s.limit === 128));
   assert.deepEqual(
-    scans.map(s => s.size),
+    scans.filter(s => s.prefix.startsWith('directory/source/')).map(s => s.size),
     [128, 2],
   );
   assert.equal((await reader.scheduler.summary()).groups, 1);
@@ -75,7 +95,7 @@ test('reconciliation pages the durable directory, reads roots and finds an unann
   const tenant = '000/early';
   await writer.create({ ...enroll(tenant), sources: [report(tenant)] });
   assert.equal((await reader.scheduler.flush()).roots, 0);
-  assert.deepEqual(await reader.scheduler.reconcile(), { roots: 131, failed: 0 });
+  assert.deepEqual(await reader.scheduler.reconcile(), { roots: 2, failed: 0 });
   assert.equal((await reader.scheduler.summary()).groups, 2);
   assert.equal((await reader.open(tenant)).tenant, tenant);
 });
@@ -120,4 +140,39 @@ test('duplicate subscriptions fail before a tenant is visible and restored hosts
   const [outcome] = await instance.scheduler.dispatch({ maxJobs: 1 });
   assert.equal(outcome.error, 'RESTORE_FENCED');
   assert.equal((await instance.scheduler.summary()).count, 1n);
+});
+
+test('an additive deployment preserves login, jobs and authority and revives previously drained roots', async t => {
+  const { host, store } = await fixture(t);
+  const tenant = 'live',
+    old = host();
+  t.after(old.close);
+  await old.create({ ...enroll(tenant), sources: [report(tenant)] });
+  const runtime = await old.open(tenant);
+  const login = await runtime.identity.login({
+    actor: 'operator',
+    password: 'test tenant passphrase',
+    operationId: 'before',
+  });
+  await runtime.engine.rebuild();
+  const catalog = prepareCatalog({
+    ...reportCatalog.definition,
+    models: {
+      ...reportCatalog.definition.models,
+      Invoice: { schema: { type: 'object', properties: {}, additionalProperties: false } },
+    },
+  });
+  const current = host(store, catalog);
+  t.after(current.close);
+  assert.deepEqual(await current.scheduler.reconcile(), { roots: 1, failed: 0 });
+  const { identity, engine } = await current.open(tenant);
+  await identity.checkAuthority();
+  assert.equal(await identity.read(login.token, (_tx, context) => context.actor), 'operator');
+  await assert.rejects(runtime.engine.check(), { code: 'CATALOG_MISMATCH' });
+  await current.scheduler.dispatch({ maxJobs: 1 });
+  assert.equal((await current.scheduler.summary()).groups, 0);
+  await engine.mutate([{ type: 'put', record: { ...report(tenant), id: 'second' } }]);
+  assert.equal((await current.scheduler.flush()).roots, 1);
+  assert.equal((await current.scheduler.summary()).count, 1n);
+  assert.equal((await engine.check()).sources, 2);
 });

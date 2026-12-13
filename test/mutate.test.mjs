@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { prepareCatalog, projectRecord } from '../src/catalog.mjs';
 import { createMemoryStore } from '../src/memory.mjs';
 import { mutate } from '../src/mutate.mjs';
-import { sourceKey, incomingPrefix, claimKey, catalogKey, nodeKey, occurrenceToken, activeGenerationKey } from '../src/keys.mjs';
+import { definitionsKey, sourceKey, incomingPrefix, claimKey, catalogKey, nodeKey, occurrenceToken, activeGenerationKey } from '../src/keys.mjs';
 import { readRoot } from '../src/tree.mjs';
 import { activityDefinition, activityRecords } from '../examples/activity.mjs';
 const put = record => ({ type: 'put', record });
@@ -56,6 +56,7 @@ test('delete restriction and joint deletes use final outgoing references', async
   await mutate(store, catalog, 'tenant', records.map(r => del(r.id)));
   assert.deepEqual(await snapshot(store), [
     { key: catalogKey('tenant'), value: catalog.identity },
+    { key: definitionsKey('tenant'), value: {storageId:catalog.storageId,count:1,entries:catalog.manifest.pages[0]} },
     { key: activeGenerationKey(catalog,'tenant'), value:{catalog:catalog.identity,generation:0,retired:[]} },
   ]);
 });

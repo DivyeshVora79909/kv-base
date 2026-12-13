@@ -66,7 +66,7 @@ export function effectModels(requestSchemas=messagingOperations){
   const rate=schema({limit:{type:'integer',minimum:1},windowMs:{type:'integer',minimum:1},
     ownerLimit:{type:'integer',minimum:1}},['limit','windowMs']);
   const effect=schema({
-    provider:string,protocolVersion:string,operation:{enum:[...operations]},credentialId:string,
+    provider:string,protocolVersion:string,operation:{type:'string'},credentialId:string,
     credentialRevision:integer,revisionId:string,request:{type:'object'},requestEnvelope:envelope,
     requestDigest:string,providerOperationId:string,grant:schema({body:grantBody,proof:string}),
     state:{enum:[...activeStates,'rejected','applied','isolated','cancelled']},cancelRequested:{type:'boolean'},
@@ -77,10 +77,6 @@ export function effectModels(requestSchemas=messagingOperations){
     'providerOperationId','grant','state','dueAt','epoch','rate','priority']);
   // Validate plaintext before sealing. Persist exactly one encrypted request.
   effect.oneOf=[{properties:{request:{}},required:['request']},{properties:{requestEnvelope:{}},required:['requestEnvelope']}];
-  effect.allOf=operations.map(operation=>({
-    if:{properties:{operation:{const:operation}},required:['operation']},
-    then:{properties:{request:cloneData(requestSchemas[operation])}},
-  }));
   return {
     Credential:{access:true,schema:schema({provider:string,activeRevision:integer,status:{enum:['active','revoked']}})},
     CredentialRevision:{
@@ -90,7 +86,7 @@ export function effectModels(requestSchemas=messagingOperations){
       indexes:[...shared.declaration.indexes, ...personal.declaration.indexes],
     },
     Effect:{
-      schema:effect,
+      schema:effect,variants:{field:'operation',payload:'request',cases:cloneData(requestSchemas)},
       references:[reference('credential','credentialId','Credential'),reference('revision','revisionId','CredentialRevision'),
         reference('attempt','attemptId','EffectAttempt'),reference('fact','lastFactId','EffectFact')],
       ...queue.declaration,

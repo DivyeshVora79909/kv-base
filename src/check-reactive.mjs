@@ -114,9 +114,9 @@ export async function checkReactive(tx,catalog,tenant,actualRecords) {
     potentials.push(...potentialOccurrences(catalog,output.record,new Map(actualRecords.map(record=>[record.id,record]))));
   }
   inventory(privateRows,expectedPrivate,'Reactive private');
-  const potentialCatalog = {identity:fingerprint(['internal-potential-avl-v1',catalog.identity]),views:Object.fromEntries(Object.entries(catalog.views).map(([name,v]) => [name,{contract:{partition:v.contract.partition,order:v.contract.order,aggregates:{}}}]))};
+  const potentialCatalog = {identity:fingerprint(['internal-potential-avl-v1',catalog.storageId]),views:Object.fromEntries(Object.entries(catalog.views).map(([name,v]) => [name,{contract:{partition:v.contract.partition,order:v.contract.order,aggregates:{}}}]))};
   const potential = await checkForest(tx,potentialCatalog,tenant,potentials,'Potential');
-  const routeBase = `routes/v1/${canonical(tenant)}/${catalog.identity}/`, expectedRoutes = new Map(), intervals = [];
+  const routeBase = `routes/v1/${canonical(tenant)}/${catalog.storageId}/`, expectedRoutes = new Map(), intervals = [];
   const intervalViews = Object.create(null);
   for (const [name,v] of Object.entries(catalog.views)) for (const bounded of [false,true]) {
     const domain = v.contract.order;
@@ -133,6 +133,6 @@ export async function checkReactive(tx,catalog,tenant,actualRecords) {
     }
   }
   inventory(await load(tx,routeBase),expectedRoutes,'Routes');
-  const interval = await checkForest(tx,{identity:fingerprint(['internal-route-interval-avl-v1',catalog.identity]),views:intervalViews},tenant,intervals,'Route intervals');
+  const interval = await checkForest(tx,{identity:fingerprint(['internal-route-interval-avl-v1',catalog.storageId]),views:intervalViews},tenant,intervals,'Route intervals');
   return {producers:expected.producers.length,reservations:ledger.length,managed:managed.length,potential,interval};
 }

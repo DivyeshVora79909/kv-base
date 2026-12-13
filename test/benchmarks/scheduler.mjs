@@ -24,7 +24,7 @@ for(const size of [1000,10000,100000]) {
         subscribeIndex(_,fn){listeners++;notify=fn;return ()=>{listeners--;notify=undefined;};},
         read:callback=>callback({get:key=>{
           gets++;
-          if (key.startsWith('root/')) return {head};
+          if (key.startsWith('root/')) return {head,partition,size:root.size,aggregates:{...root.aggregates}};
           assert.ok(key.startsWith('node/') && key.endsWith(head));
           return structuredClone(root);
         }})},
@@ -35,7 +35,7 @@ for(const size of [1000,10000,100000]) {
     const start=performance.now();
     assert.deepEqual(await scheduler.reconcile(),{roots:size,failed:0});
     const coldMs=elapsed(start);
-    assert.equal(gets,size*2);
+    assert.equal(gets,size);
     assert.equal((await scheduler.summary()).count,BigInt(size));
     assert.equal((await scheduler.summary('op9')).groups,size/10);
     assert.equal((await scheduler.summary()).nextDue,1n);
@@ -43,7 +43,7 @@ for(const size of [1000,10000,100000]) {
     const t=performance.now();
     assert.deepEqual(await scheduler.flush(),{roots:1,failed:0});
     const signalMs=elapsed(t);
-    assert.equal(gets,size*2+2);
+    assert.equal(gets,size+1);
     assert.equal((await scheduler.peek({limit:1}))[0].tenant,'t'+(size-1));
     directory.at(-1).change(999999n,false);
     assert.equal((await scheduler.flush()).roots,0);
@@ -51,7 +51,7 @@ for(const size of [1000,10000,100000]) {
     const repair=performance.now();
     assert.deepEqual(await scheduler.reconcile(),{roots:size,failed:0});
     const repairMs=elapsed(repair);
-    assert.equal(gets,size*4+2);
+    assert.equal(gets,size*2+1);
     assert.equal((await scheduler.summary()).nextDue,1n);
     console.log(JSON.stringify({size,coldMs,signalMs,repairMs,gets,signals,peakKiB:process.resourceUsage().maxRSS}));
   } finally { await scheduler.stop(); }

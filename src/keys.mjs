@@ -1,12 +1,13 @@
 import { canonical, decodeDomain, fail } from './values.mjs';
 import { normalizeScope } from './index-declaration.mjs';
 
+export const definitionsKey = tenant => `definitions/${canonical(tenant)}`;
 export const catalogKey = tenant => `catalog/${canonical(tenant)}`;
-export const activeGenerationKey = (catalog, tenant) => `engine/v1/${canonical(tenant)}/${catalog.identity}/active`;
+export const activeGenerationKey = (catalog, tenant) => `engine/v1/${canonical(tenant)}/${catalog.storageId}/active`;
 export const initialGeneration = catalog => ({catalog: catalog.identity, generation: 0, retired: []});
 export const sourcePrefix = tenant => `source/${canonical(tenant)}/`;
 export const sourceKey = (tenant, id) => `${sourcePrefix(tenant)}${canonical(id)}`;
-const space = (kind, catalog, tenant) => `${kind}/${canonical(tenant)}/${catalog.identity}/`;
+const space = (kind, catalog, tenant) => `${kind}/${canonical(tenant)}/${catalog.storageId ?? catalog.identity}/`;
 export const allRootsPrefix = (catalog, tenant) => space('root', catalog, tenant);
 export const allNodesPrefix = (catalog, tenant) => space('node', catalog, tenant);
 export const allIncomingPrefix = (catalog, tenant) => space('incoming', catalog, tenant);
@@ -22,14 +23,21 @@ function scopeParts(catalog, scope) {
   decodeDomain('id', scope.tenant);
   return [scope.view, scope.partition.map((value, index) => decodeDomain(view.contract.partition[index], value))];
 }
-export const rootKey = (catalog, scope) => `${allRootsPrefix(catalog, scope.tenant)}${canonical(scopeParts(catalog, scope))}`;
+// Group roots eligible for scheduling without writing a second directory.
+export const timedRootsPrefix = (catalog,tenant) => allRootsPrefix(catalog,tenant)+'timed/';
+export const indexRootsPrefix = (catalog,tenant,view) =>
+  (catalog.indexes?.[view]?.timed ? timedRootsPrefix : allRootsPrefix)(catalog,tenant)+canonical(view)+'/';
+export function rootKey(catalog, scope) {
+  const [view,partition]=scopeParts(catalog,scope);
+  return indexRootsPrefix(catalog,scope.tenant,view)+canonical(partition);
+}
 export const occurrenceToken = occurrence => canonical([occurrence.sourceId, occurrence.slot]);
 export const nodeKey = (catalog, scope, token) => `${allNodesPrefix(catalog, scope.tenant)}${canonical(scopeParts(catalog, scope))}/${token}`;
 export const incomingPrefix = (catalog, tenant, targetId) => `${allIncomingPrefix(catalog, tenant)}${canonical(targetId)}/`;
 export const incomingKey = (catalog, tenant, targetId, occurrence) => `${incomingPrefix(catalog, tenant, targetId)}${canonical([occurrence.sourceId, occurrence.slot, occurrence.position])}`;
 export const claimKey = (catalog, tenant, model, slot, values) => `${allClaimsPrefix(catalog, tenant)}${canonical([model, slot, values])}`;
 
-export const reactivePrefix = (catalog, tenant) => `reactive/v1/${canonical(tenant)}/${catalog.identity}/`;
+export const reactivePrefix = (catalog, tenant) => `reactive/v1/${canonical(tenant)}/${catalog.storageId ?? catalog.identity}/`;
 export const producerPrefix = (catalog, tenant) => `${reactivePrefix(catalog, tenant)}producer/`;
 export const producerKey = (catalog, tenant, id) => `${producerPrefix(catalog, tenant)}${canonical(id)}`;
 export const reservationPrefix = (catalog, tenant) => `${reactivePrefix(catalog, tenant)}reservation/`;

@@ -1,0 +1,378 @@
+{
+  "checkpoint": "Additive installation, bounded pagination and sparse queue discovery",
+  "date": "2026-12-13",
+  "baseRevision": "764999763359770fe0a298afd9819755ba9f9af9",
+  "runtime": {
+    "node": "v24.22.1",
+    "npm": "11.9.0",
+    "platform": "linux",
+    "arch": "x64"
+  },
+  "sourceIdentity": {
+    "revision": "764999763359770fe0a298afd9819755ba9f9af9+verified-worktree",
+    "sourceHash": "5a72848e260e09545d708e47a18ed53e360862652474b2494b0c07cf80976f08",
+    "lockHash": "d12b9b2e3c0f04faf380c321a41c8e10a189f1f1fe8411d4c7bb92899cce4599",
+    "catalogIdentity": "514a7b9136246e1df9c9ba1f50703d1a98a1a48fc0eef2f09e280fafae8c22c3"
+  },
+  "gitTrees": {
+    "src": "1a47e05804f8257a02e6461cbe17131e842370cb",
+    "examples": "0405edea7da0bd9a207755d85ec918af7524f029",
+    "test": "4347adbc05ea12c75f3405ad0da572e8fc8e1b8a"
+  },
+  "native": {
+    "server": "FoundationDB 7.3 (v7.3.81)\nsource version d40f65d20e4ac102c788e9bdec4160c1c1306dd3\nprotocol fdb00b073000000",
+    "cli": "FoundationDB CLI 7.3 (v7.3.81)\nsource version d40f65d20e4ac102c788e9bdec4160c1c1306dd3\nprotocol fdb00b073000000"
+  },
+  "tests": {
+    "total": 680,
+    "passed": 680,
+    "failed": 0,
+    "skipped": 0,
+    "cancelled": 0
+  },
+  "commands": [
+    "node test/helpers/verified-environment.mjs",
+    "npm test -- --test-reporter=spec (run by the helper with an isolated FoundationDB server and the checked installed package)",
+    "git diff --cached --check",
+    "baseline=$(mktemp -d)",
+    "git archive 7649997 src examples test | tar -x -C \"$baseline\"",
+    "ln -s \"$PWD/node_modules\" \"$baseline/node_modules\"",
+    "KV_BASE_BENCH_MODULE=\"$baseline/src/index.mjs\" node test/benchmarks/updates.mjs",
+    "KV_BASE_BENCH_MODULE=\"$baseline/src/index.mjs\" node --max-old-space-size=7000 test/benchmarks/pages.mjs",
+    "node \"$baseline/test/benchmarks/contention.mjs\"",
+    "node --max-old-space-size=10000 \"$baseline/test/benchmarks/scheduler.mjs\"",
+    "node test/benchmarks/updates.mjs",
+    "node test/benchmarks/contention.mjs",
+    "node --max-old-space-size=10000 test/benchmarks/scheduler.mjs",
+    "node --max-old-space-size=7000 test/benchmarks/pages.mjs"
+  ],
+  "measurements": {
+    "updates": {
+      "before": [
+        {
+          "catalog": "4e81fa6f09d9c6319614860a45dc99d440dddbfa28b843a587704f30a55fb4e6",
+          "seed": {
+            "gets": 5,
+            "getMany": 9,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 1539,
+            "touchedEntries": 1539,
+            "batchedKeys": 1026
+          },
+          "incremental": {
+            "gets": 5,
+            "getMany": 18,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 1930,
+            "touchedEntries": 1930,
+            "batchedKeys": 1532
+          },
+          "check": {
+            "sources": 1024,
+            "trees": 1,
+            "occurrences": 1024,
+            "references": 0,
+            "claims": 0
+          },
+          "height": 11,
+          "sum": "-26",
+          "minPrefix": "-129"
+        },
+        {
+          "catalog": "d0f57b6576333a497293147eea0c0270154a193086da4dd1a0cc3b30677cec4e",
+          "sharedParent": {
+            "gets": 13,
+            "getMany": 26,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 512,
+            "touchedEntries": 512,
+            "batchedKeys": 768
+          },
+          "check": {
+            "sources": 129,
+            "trees": 3,
+            "occurrences": 384,
+            "references": 128,
+            "claims": 128
+          },
+          "total": "1408"
+        }
+      ],
+      "after": [
+        {
+          "catalog": "5f97a4ec77f112c1badc1827e7d297eecf850555def5a951195c389680cd813e",
+          "seed": {
+            "gets": 5,
+            "getMany": 9,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 1540,
+            "touchedEntries": 1540,
+            "batchedKeys": 1026
+          },
+          "incremental": {
+            "gets": 5,
+            "getMany": 18,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 1931,
+            "touchedEntries": 1931,
+            "batchedKeys": 1532
+          },
+          "check": {
+            "sources": 1024,
+            "trees": 1,
+            "occurrences": 1024,
+            "references": 0,
+            "claims": 0
+          },
+          "height": 11,
+          "sum": "-26",
+          "minPrefix": "-129"
+        },
+        {
+          "catalog": "5b9448d423f6fa26a9f3d06ac7d279b6ad8e42e0ce9d0a2dff159ea8b9ed27a5",
+          "sharedParent": {
+            "gets": 13,
+            "getMany": 26,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 515,
+            "touchedEntries": 515,
+            "batchedKeys": 768
+          },
+          "check": {
+            "sources": 129,
+            "trees": 3,
+            "occurrences": 384,
+            "references": 128,
+            "claims": 128
+          },
+          "total": "1408"
+        }
+      ]
+    },
+    "pages": {
+      "before": [
+        {
+          "rows": 10000,
+          "occurrences": 20000,
+          "page": 0,
+          "returned": 99,
+          "nodes": 122,
+          "batches": 17,
+          "scans": 1,
+          "scannedKeys": 40003,
+          "ms": 437.49
+        },
+        {
+          "rows": 10000,
+          "occurrences": 20000,
+          "page": 1,
+          "returned": 99,
+          "nodes": 124,
+          "batches": 17,
+          "scans": 1,
+          "scannedKeys": 40003,
+          "ms": 431.46
+        },
+        {
+          "rows": 100000,
+          "occurrences": 200000,
+          "page": 0,
+          "returned": 99,
+          "nodes": 130,
+          "batches": 21,
+          "scans": 1,
+          "scannedKeys": 400003,
+          "ms": 4203.57
+        },
+        {
+          "rows": 100000,
+          "occurrences": 200000,
+          "page": 1,
+          "returned": 99,
+          "nodes": 132,
+          "batches": 21,
+          "scans": 1,
+          "scannedKeys": 400003,
+          "ms": 4106.63
+        }
+      ],
+      "after": [
+        {
+          "rows": 10000,
+          "occurrences": 20000,
+          "page": 0,
+          "returned": 99,
+          "nodes": 122,
+          "batches": 23,
+          "scans": 0,
+          "scannedKeys": 0,
+          "ms": 7.1
+        },
+        {
+          "rows": 10000,
+          "occurrences": 20000,
+          "page": 1,
+          "returned": 99,
+          "nodes": 125,
+          "batches": 24,
+          "scans": 0,
+          "scannedKeys": 0,
+          "ms": 5.09
+        },
+        {
+          "rows": 100000,
+          "occurrences": 200000,
+          "page": 0,
+          "returned": 99,
+          "nodes": 130,
+          "batches": 27,
+          "scans": 0,
+          "scannedKeys": 0,
+          "ms": 5.12
+        },
+        {
+          "rows": 100000,
+          "occurrences": 200000,
+          "page": 1,
+          "returned": 99,
+          "nodes": 133,
+          "batches": 28,
+          "scans": 0,
+          "scannedKeys": 0,
+          "ms": 4.76
+        }
+      ]
+    },
+    "contention": {
+      "before": [
+        {
+          "shared": false,
+          "rounds": 20,
+          "conflicts": 0,
+          "ms": 209.43,
+          "commitsPerSecond": 191,
+          "attempts": 40,
+          "peakKiB": 82608,
+          "nativeReads": 576,
+          "nativeReadBytes": 267196,
+          "nativeWrites": 314,
+          "nativeWriteBytes": 168958
+        },
+        {
+          "shared": true,
+          "rounds": 20,
+          "conflicts": 20,
+          "ms": 389.03,
+          "commitsPerSecond": 103,
+          "attempts": 60,
+          "peakKiB": 87216,
+          "nativeReads": 1012,
+          "nativeReadBytes": 501813,
+          "nativeWrites": 509,
+          "nativeWriteBytes": 284402
+        }
+      ],
+      "after": [
+        {
+          "shared": false,
+          "rounds": 20,
+          "conflicts": 0,
+          "ms": 97.89,
+          "commitsPerSecond": 409,
+          "attempts": 40,
+          "peakKiB": 82040,
+          "nativeReads": 576,
+          "nativeReadBytes": 271836,
+          "nativeWrites": 348,
+          "nativeWriteBytes": 187046
+        },
+        {
+          "shared": true,
+          "rounds": 20,
+          "conflicts": 20,
+          "ms": 187.36,
+          "commitsPerSecond": 213,
+          "attempts": 60,
+          "peakKiB": 85752,
+          "nativeReads": 1012,
+          "nativeReadBytes": 508788,
+          "nativeWrites": 566,
+          "nativeWriteBytes": 313920
+        }
+      ]
+    },
+    "scheduler": {
+      "before": [
+        {
+          "size": 1000,
+          "coldMs": 96.29,
+          "signalMs": 3.38,
+          "repairMs": 23.02,
+          "gets": 4002,
+          "signals": 1,
+          "peakKiB": 93152
+        },
+        {
+          "size": 10000,
+          "coldMs": 980.45,
+          "signalMs": 3.52,
+          "repairMs": 205.76,
+          "gets": 40002,
+          "signals": 1,
+          "peakKiB": 269260
+        },
+        {
+          "size": 100000,
+          "coldMs": 7047.14,
+          "signalMs": 3.05,
+          "repairMs": 1851.99,
+          "gets": 400002,
+          "signals": 1,
+          "peakKiB": 1125444
+        }
+      ],
+      "after": [
+        {
+          "size": 1000,
+          "coldMs": 73.87,
+          "signalMs": 2.53,
+          "repairMs": 18.33,
+          "gets": 2001,
+          "signals": 1,
+          "peakKiB": 90948
+        },
+        {
+          "size": 10000,
+          "coldMs": 818.73,
+          "signalMs": 2.74,
+          "repairMs": 125.6,
+          "gets": 20001,
+          "signals": 1,
+          "peakKiB": 257044
+        },
+        {
+          "size": 100000,
+          "coldMs": 6092.83,
+          "signalMs": 2.86,
+          "repairMs": 1107.85,
+          "gets": 200001,
+          "signals": 1,
+          "peakKiB": 984228
+        }
+      ]
+    }
+  },
+  "limits": [
+    "Source revision identifies the verified worktree on the recorded parent. Compare source, lock, pipeline catalog and Git tree hashes. Timing runs preceded the final whitespace formatting.",
+    "Page runs compare the same two positions in the memory adapter. Each source has two ordered entries. The old scan enumerates the entire Map, including non-source keys. Elapsed time includes local JavaScript overhead. These are single observations.",
+    "The scheduler benchmark supplies synthetic populated groups. Its peak RSS includes Node, subscriptions, closures and synthetic data. It covers cold registration, one signalled change and one repair. Directory tests separately exercise the real tenant host.",
+    "The native contention benchmark forces pairs of writes to overlap on one local FoundationDB server. Byte counts include attempted writes and known conflicts. CPU load varied during timing runs. No throughput projection or replicated deployment claim.",
+    "Fresh format 5 only. Incompatible edits, backfills, online migrations, automatic provisioning and live external provider certification are outside this verification."
+  ]
+}

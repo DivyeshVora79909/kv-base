@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { readBatches } from './kv-data.mjs';
 import { canonical, decodeDomain, fail } from './values.mjs';
 import { compareKey, normalizeRange, belowRange, aboveRange } from './range.mjs';
@@ -87,20 +88,23 @@ async function setHead(tx,catalog,scope,before,after) {
   else await tx.set(rootKey(catalog,scope),{head:after});
 }
 // Group projected occurrences without losing repeated membership slots.
-export function partitionEdits(catalog) {
+export function partitionEdits(catalog, originalRevisions) {
   const partitions=new Map();
-  function collect(rows,side) {
+  function collect(rows,side,changed) {
     for (const row of rows) {
       const {tenant,view,partition}=row;
       const key=canonical([tenant,view,partition]);
       if (!partitions.has(key)) partitions.set(key,{scope:{tenant,view,partition},before:[],after:[]});
-      partitions.get(key)[side].push(row);
+      const group=partitions.get(key);
+      group[side].push(row);
+      if (changed) group.changed=true;
     }
   }
   return {
-    add(before,after) { collect(before,'before'); collect(after,'after'); },
+    add(before,after,changed=false) { collect(before,'before',changed); collect(after,'after',changed); },
     async apply(tx) {
-      for(const {scope,before,after} of partitions.values()) await editPartition(tx,catalog,scope,before,after);
+      for(const {scope,before,after,changed} of partitions.values())
+        await editPartition(tx,catalog,scope,before,after,originalRevisions, changed);
     },
   };
 }
@@ -110,7 +114,7 @@ export function partitionEdits(catalog) {
  * their head. Process a frontier together, then join from the leaves upwards.
  * A move removes its old key before the stable token gets its new position.
  */
-export async function editPartition(tx,catalog,scope,before,after) {
+export async function editPartition(tx,catalog,scope,before,after,originalRevisions,sourceChanged) {
   const header=await tx.get(rootKey(catalog,scope));
   if (header!==undefined && (!header || typeof header.head!=='string')) fail('CORRUPT_STATE','Invalid root header');
   const writes=new Map(), c=context(tx,catalog,scope,writes);
@@ -234,7 +238,17 @@ export async function editPartition(tx,catalog,scope,before,after) {
     if (node) await tx.set(c.key(id),node);
     else await tx.delete(c.key(id));
   }
-  await setHead(tx,catalog,scope,header?.head ?? null,token(root));
+  // Persistent source indexes publish one compact summary per nonempty
+  // partition. Payload edits also fence continuations. Internal scratch
+  // trees and volatile indexes need only a head pointer.
+  if (originalRevisions && (sourceChanged || writes.size)) {
+    const key=canonical(scope);
+    if (!originalRevisions.has(key)) originalRevisions.set(key,{scope,revision:header?.revision});
+  }
+  if (originalRevisions && root && (sourceChanged || writes.size)) {
+    await tx.set(rootKey(catalog,scope),{head:token(root),revision:randomBytes(16).toString('hex'),
+      partition:scope.partition,size:root.size,aggregates:root.aggregates});
+  } else await setHead(tx,catalog,scope,header?.head ?? null,token(root));
 }
 export async function treeGet(tx,catalog,scope,key) {
   const c=context(tx,catalog,scope);
@@ -243,6 +257,24 @@ export async function treeGet(tx,catalog,scope,key) {
   const seen=new Set();
   while(n) { enter(seen,occurrenceToken(n)); const comparison=c.compare(key,n); if(!comparison)return n; n=await c.get(n[comparison<0?'left':'right']); }
 }
+// Count an inclusive prefix of the leading integer axis. Subtracting the
+// right size avoids reading the left sibling when the whole left side fits.
+export async function countThrough(tx, catalog, scope, upper) {
+  const c = context(tx, catalog, scope),
+    seen = new Set();
+  let node = await readRoot(tx, catalog, scope),
+    count = 0;
+  while (node) {
+    enter(seen, occurrenceToken(node));
+    const included = decodeDomain('integer', node.order[0]) <= upper;
+    const child = await c.get(included ? node.right : node.left);
+    if (child && child.size >= node.size) fail('CORRUPT_STATE', 'Invalid subtree size');
+    if (included) count += node.size - (child?.size ?? 0);
+    node = child;
+  }
+  return count;
+}
+
 export async function treeSelect(tx,catalog,scope,rank) {
   if(!Number.isSafeInteger(rank)||rank<0) fail('INVALID_RANK','Rank must be a nonnegative safe integer');
   const c=context(tx,catalog,scope); let n=await readRoot(tx,catalog,scope);

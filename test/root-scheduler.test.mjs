@@ -44,8 +44,8 @@ test('one durable root read serves both views without loading tasks, scanning or
   const scheduler=schedulerFor({...f,engine});t.after(scheduler.stop);
   assert.deepEqual(await scheduler.reconcile(),{roots:10,failed:0});
   assert.equal(keys.filter(k=>k.startsWith('root/')).length,10);
-  assert.equal(keys.filter(k=>k.startsWith('node/')).length,2);
-  assert.equal(keys.length,12);
+  assert.equal(keys.filter(k=>k.startsWith('node/')).length,0);
+  assert.equal(keys.length,10);
   assert.deepEqual(await scheduler.summary(),{groups:2,count:3n,nextDue:102n,wake:102n});
   assert.deepEqual(await scheduler.summary('sms.send'),{groups:1,count:1n,nextDue:140n,wake:140n});
   assert.deepEqual((await scheduler.peek()).map(r=>r.resource),['email.send','sms.send']);
@@ -472,4 +472,76 @@ test('the primary order uses declared root ranks, refreshes changed counts and n
   assert.deepEqual(seen,['b','a']);
   assert.equal((await scheduler.summary()).count,6n);
   assert.throws(()=>createRootScheduler({dispatchOrder:{fields:['wake'],project:()=>[1]}}),{code:'INVALID_SCHEDULE'});
+});
+
+test('adaptive sizing counts only the due prefix of sampled queues without reading any tasks', async t => {
+  const { reportCatalog } = await import('../examples/reports.mjs');
+  const index = ['Report', ['format', 'state'], ['dueAt']],
+    partition = ['summary', 'queued'];
+  const now = { time: 5 },
+    budgets = [],
+    jobs = [],
+    subscriptions = [];
+  let nodeReads = 0;
+  for (const tenant of ['a', 'b']) {
+    const engine = createEngine({ tenant, store: createMemoryStore(), catalog: reportCatalog });
+    await engine.mutate(
+      Array.from({ length: 128 }, (_, i) => ({
+        type: 'put',
+        record: {
+          tenant,
+          id: String(i),
+          model: 'Report',
+          owner: String(i),
+          createdAt: '0',
+          data: { format: 'summary', state: 'queued', dueAt: i < 2 ? '5' : '9', values: [] },
+        },
+      })),
+    );
+    const tracked = {
+      ...engine,
+      read: fn =>
+        engine.read(tx =>
+          fn({
+            get: key => {
+              assert.ok(!key.startsWith('source/'));
+              if (key.startsWith('node/')) nodeReads++;
+              return tx.get(key);
+            },
+          }),
+        ),
+    };
+    subscriptions.push({
+      engine: tracked,
+      index,
+      partition,
+      resource: 'report',
+      run: async ({ maxJobs }) => {
+        jobs.push(maxJobs);
+        return { outcomes: [1] };
+      },
+    });
+  }
+  const scheduler = createRootScheduler({
+    subscriptions,
+    clock: () => now.time,
+    concurrency: 2,
+    jobsPerWorker: 4,
+    capacity: info => {
+      budgets.push(info);
+      return info.maxJobs;
+    },
+  });
+  t.after(scheduler.stop);
+  await scheduler.dispatch({ maxJobs: 20 });
+  assert.deepEqual(jobs, [2]);
+  assert.equal(budgets[0].queuedInReadyGroups, 256n);
+  assert.equal(budgets[0].sampledGroups, 2);
+  assert.equal(budgets[0].dueInSample, 4n);
+  assert.equal(budgets[0].estimatedDemand, 4n);
+  assert.ok(nodeReads > 0 && nodeReads <= 18);
+  now.time = 9;
+  await scheduler.dispatch({ maxJobs: 20 });
+  assert.equal(budgets[1].dueInSample, 256n);
+  assert.deepEqual(jobs, [2, 10, 10]);
 });

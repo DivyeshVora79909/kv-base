@@ -1,8 +1,9 @@
+import { writeCatalog } from './catalog-storage.mjs';
 import { rebuilding, checkTransition, checkWindows } from './constraints.mjs';
 import { readBatches } from './kv-data.mjs';
 import { validateRecord, projectRecord } from './catalog.mjs';
 import { canonical, decodeDomain, selectValue } from './values.mjs';
-import { ownerKey, sourceKey, catalogKey, incomingPrefix, incomingKey, claimKey, activeGenerationKey, initialGeneration } from './keys.mjs';
+import { rootKey, ownerKey, sourceKey, catalogKey, incomingPrefix, incomingKey, claimKey, activeGenerationKey, definitionsKey } from './keys.mjs';
 import { partitionEdits, readRoot } from './tree.mjs';
 import { affectedPathContributors, loadPathSources } from './reference-path.mjs';
 
@@ -128,12 +129,12 @@ export async function createMutation(tx, catalog, tenant) {
     // A first write can also come through a raw adapter transaction with a
     // receipt. Publish the same generation marker as the engine in that commit.
     const key = activeGenerationKey(catalog, tenant);
-    const active = await tx.get(key);
-    if (active === undefined) await tx.set(key, initialGeneration(catalog));
-    else if (!equal(active, initialGeneration(catalog))) fail('CORRUPT_STATE', 'Missing catalog for active generation');
-    await tx.set(identityKey, catalog.identity);
+    const [active, manifest] = await tx.getMany([key,definitionsKey(tenant)]);
+    if (active !== undefined || manifest !== undefined) fail('CORRUPT_STATE', 'Missing catalog for active generation');
+    await writeCatalog(tx,catalog,tenant);
   } else if (identity !== catalog.identity) fail('CATALOG_MISMATCH', 'Store catalog identity differs');
-  const entries = new Map();
+  const entries = new Map(), originalRevisions = new Map();
+  let stages = 0;
   const referenceWork = { pathReads: 0, reverseVisits: 0, scannedKeys: 0 };
   let state = 'open';
   function assertOpen() {
@@ -187,10 +188,11 @@ export async function createMutation(tx, catalog, tenant) {
       const finals = new Map();
       for (const id of affected) finals.set(id, byId.has(id) ? byId.get(id).next : originals.get(id));
       const finalContext = await loadPathSources(tx, catalog, tenant, [...finals.values()], referenceWork);
-      const projections = [], edits = partitionEdits(catalog);
+      stages++;
+      const projections = [], edits = partitionEdits(catalog,originalRevisions), changedIds = new Set(changed.map(command=>command.id));
       for (const [id, record] of finals) {
         const rows = record ? projectRecord(catalog, record, finalContext) : [];
-        edits.add(before.get(id),rows);
+        edits.add(before.get(id),rows,changedIds.has(id));
         const entry = entries.get(id);
         entry.next = record; entry.header ??= record; entry.nextOccurrences = rows;
         projections.push({ sourceId: id, old: before.get(id), next: rows });
@@ -235,6 +237,16 @@ export async function createMutation(tx, catalog, tenant) {
           if (!occurrence) continue;
           const scope = scopeOf(occurrence);
           scopes.set(canonical(scope), scope);
+        }
+      }
+      // A reverted intermediate write must not invalidate a continuation.
+      if (stages>1 && originalRevisions.size) {
+        for (const {changed,oldOccurrences,nextOccurrences} of touched) if (changed)
+          for (const occurrence of [...oldOccurrences,...nextOccurrences])
+            originalRevisions.delete(canonical(scopeOf(occurrence)));
+        for (const [key,{scope,revision}] of originalRevisions) if (!scopes.has(key) && revision) {
+          const id=rootKey(catalog,scope), header=await tx.get(id);
+          if (header && header.revision!==revision) await tx.set(id,{...header,revision});
         }
       }
       if (!Array.isArray(extraScopes)) fail('INVALID_SCOPE', 'Expected final scope list');

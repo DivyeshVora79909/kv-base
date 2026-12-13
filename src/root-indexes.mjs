@@ -146,8 +146,7 @@ export function rootIndexes(projection, dispatchOrder) {
     }
     return { group, row, same };
   }
-  async function publish(changes) {
-    if (!changes.length) return;
+  async function apply(target, changes) {
     const schedules = new Map(),
       custom = project && partitionEdits(catalog);
     for (const { group, row, same } of changes) {
@@ -160,11 +159,23 @@ export function rootIndexes(projection, dispatchOrder) {
         }
       custom?.add(group.row?.extra ?? [], row?.extra ?? []);
     }
-    await memory.transact(async tx => {
+    await target.transact(async tx => {
       for (const [resource, { before, after }] of schedules)
         await editPartition(tx, runtime, scope(resource), before, after);
       await custom?.apply(tx);
     });
+  }
+  async function publish(changes) {
+    if (!changes.length) return;
+    // A cold forest is private until all batches have committed. Bound the
+    // transient transaction overlay while preserving all-or-nothing publication.
+    const batchSize = 4096;
+    if (!bySource.size && changes.length > batchSize) {
+      const candidate = createMemoryStore();
+      for (let i = 0; i < changes.length; i += batchSize)
+        await apply(candidate, changes.slice(i, i + batchSize));
+      memory = candidate;
+    } else await apply(memory, changes);
     for (const { group, row } of changes) {
       group.row = row;
       group.ran = false;

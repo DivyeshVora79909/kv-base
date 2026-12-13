@@ -1,7 +1,7 @@
 import { resolveRequestAuthority, permits, permitsRecord } from './authority.mjs';
 import { discloseSource } from './disclosure.mjs';
 import { createOwnerStream } from './owner-stream.mjs';
-import { catalogKey, rootKey, nodeKey, incomingPrefix, incomingKey, sourceKey } from './keys.mjs';
+import { catalogKey, rootKey, incomingPrefix, incomingKey, sourceKey } from './keys.mjs';
 import { loadPathSources } from './reference-path.mjs';
 import { validateRecord, projectRecord } from './catalog.mjs';
 import { resolveIndex } from './index-declaration.mjs';
@@ -14,6 +14,7 @@ const forbidden = () => fail('FORBIDDEN', 'Operation is not permitted');
 const corrupt = () => fail('CORRUPT_STATE', 'Invalid discovery metadata');
 const own = (value, key) => Object.hasOwn(value, key);
 const natural = value => Number.isSafeInteger(value) && value >= 0;
+export const ownerQueryFields = Object.freeze(['model','index','partition','where','orderBy','bounds','range','limit']);
 const defaults = {
   maxDiscovery: 10000, maxStreams: 256, maxCandidates: 10000, maxRefills: 10000,
   maxNodeVisits: 100000, maxBatchCalls: 10000, maxReadBytes: 16 * 1024 * 1024,
@@ -151,85 +152,147 @@ export async function readAnchorSummaryAuthorizedInTransaction(tx, catalog, requ
 // Restrict automatic selection to equivalent one-row-per-record projections.
 // Every partition field besides the trusted owner must be bound. Remaining
 // equalities are checked on the disclosed source before applying the limit.
-async function chooseIndex(catalog,scope,model,query,meter) {
-  const {where={},orderBy}=query;
+async function chooseIndex(catalog, scope, model, query, meter) {
+  const { where = {}, orderBy, bounds = {} } = query;
   // A complete occurrence cut names a slot owned by one particular index.
-  if (query.range?.lower?.sourceId!==undefined || query.range?.upper?.sourceId!==undefined) invalid();
-  if (own(query,'partition') || !Array.isArray(orderBy) || !orderBy.length
-    || !where || Array.isArray(where) || typeof where!=='object') invalid();
-  for (const [field,value] of Object.entries(where)) {
-    if (field==='redacted' || !own(model.schema.properties,field) || !['boolean','string'].includes(typeof value)) invalid();
+  if (query.range?.lower?.sourceId !== undefined || query.range?.upper?.sourceId !== undefined) invalid();
+  if (
+    own(query, 'partition') ||
+    !Array.isArray(orderBy) ||
+    !orderBy.length ||
+    !where ||
+    Array.isArray(where) ||
+    typeof where !== 'object'
+  )
+    invalid();
+  for (const [field, value] of Object.entries(where)) {
+    if (
+      field === 'redacted' ||
+      !own(model.schema.properties, field) ||
+      !['boolean', 'string'].includes(typeof value)
+    )
+      invalid();
   }
-  const choices=[];
-  let ordering;
+  fields(bounds, orderBy);
+  for (const field of Object.keys(bounds)) {
+    if (field === 'redacted' || own(where, field) || orderBy.indexOf(field) !== orderBy.lastIndexOf(field))
+      invalid();
+  }
+  const choices = [];
+  let ordering, components;
   for (const binding of model.memberships) {
-    const {view}=binding, plan=model.ownerPlans[view];
-    if (!plan || binding.when || binding.onMissing!=='reject' || Object.keys(plan.slots).length!==1 || !own(plan.slots,binding.slot)) continue;
-    const {contract,signature}=catalog.indexes[view];
-    if (binding.order.length!==orderBy.length || !binding.order.every((sel,i)=>
-      !sel.path && (sel.field??sel.header)===orderBy[i])) continue;
-    if (binding.partition.some((sel,i)=>i!==plan.ownerPartition && (sel.path || !sel.field || !own(where,sel.field)))) continue;
+    const { view } = binding,
+      plan = model.ownerPlans[view];
+    if (
+      !plan ||
+      binding.when ||
+      binding.onMissing !== 'reject' ||
+      Object.keys(plan.slots).length !== 1 ||
+      !own(plan.slots, binding.slot)
+    )
+      continue;
+    const { contract, signature } = catalog.indexes[view];
+    if (
+      binding.order.length !== orderBy.length ||
+      !binding.order.every((sel, i) => !sel.path && (sel.field ?? sel.header) === orderBy[i])
+    )
+      continue;
+    if (
+      binding.partition.some(
+        (sel, i) => i !== plan.ownerPartition && (sel.path || !sel.field || !own(where, sel.field)),
+      )
+    )
+      continue;
     // A wire string can represent either text or an exact integer. The
     // chosen access path must never change how two records compare.
-    const semantics=canonical([binding.order,contract.order]);
-    if (ordering && semantics!==ordering) invalid();
-    ordering=semantics;
-    meter.charge('discovery',scope.accessible.length);
-    const values=binding.partition.map((sel,i)=>i===plan.ownerPartition?null:decodeDomain(contract.partition[i],where[sel.field]));
-    const targets=scope.accessible.map(owner=>{
-      const partition=[...values]; partition[plan.ownerPartition]=owner;
-      return {tenant:scope.tenant,view,partition};
+    const semantics = canonical([binding.order, contract.order]);
+    if (ordering && semantics !== ordering) invalid();
+    if (!ordering) {
+      const cuts = binding.order.map(({ field }, i) => {
+        const name = orderBy[i];
+        let range;
+        if (own(bounds, name)) {
+          if (!field) invalid();
+          range = normalizeRange(contract.order[i], bounds[name]);
+          if (
+            (!range.lower && !range.upper) ||
+            range.lower?.sourceId !== undefined ||
+            range.upper?.sourceId !== undefined
+          )
+            invalid();
+        } else if (field && own(where, field)) {
+          const cut = { value: decodeDomain(contract.order[i], where[field]) };
+          range = { lower: cut, upper: cut };
+        }
+        return range;
+      });
+      if (cuts.some(Boolean)) components = cuts;
+      ordering = semantics;
+    }
+    meter.charge('discovery', scope.accessible.length);
+    const values = binding.partition.map((sel, i) =>
+      i === plan.ownerPartition ? null : decodeDomain(contract.partition[i], where[sel.field]),
+    );
+    const targets = scope.accessible.map(owner => {
+      const partition = [...values];
+      partition[plan.ownerPartition] = owner;
+      return { tenant: scope.tenant, view, partition };
     });
-    choices.push({signature,targets,values,plan});
+    choices.push({ signature, targets, values, plan });
   }
   if (!choices.length) invalid();
   // A single compatible path needs no estimates or extra reads.
-  if (choices.length===1) {
-    const {signature,values,plan}=choices[0];
-    meter.metrics.index=signature;
-    return {index:signature,partition:values.filter((_,i)=>i!==plan.ownerPartition)};
+  if (choices.length === 1) {
+    const { signature, values, plan } = choices[0];
+    meter.metrics.index = signature;
+    return { index: signature, components, partition: values.filter((_, i) => i !== plan.ownerPartition) };
   }
-  const keys=[],targets=choices.flatMap(choice=>choice.targets);
-  for (const target of targets) keys.push(rootKey(catalog,target));
-  const headers=await meter.fetch(keys), heads=[], cached=new Map();
-  headers.forEach((header,i)=>{
-    cached.set(keys[i],header);
-    if (header===undefined) return;
-    if (typeof header?.head!=='string') corrupt();
-    heads.push(nodeKey(catalog,targets[i],header.head));
-  });
-  const nodes=await meter.fetch(heads,true);
-  nodes.forEach((row,i)=>{
-    if (!Number.isSafeInteger(row?.size) || row.size<1) corrupt();
-    cached.set(heads[i],row);
+  const keys = [],
+    targets = choices.flatMap(choice => choice.targets);
+  for (const target of targets) keys.push(rootKey(catalog, target));
+  const headers = await meter.fetch(keys),
+    cached = new Map();
+  headers.forEach((header, i) => {
+    cached.set(keys[i], header);
+    if (
+      header !== undefined &&
+      (typeof header?.head !== 'string' || !Number.isSafeInteger(header.size) || header.size < 1)
+    )
+      corrupt();
   });
   for (const choice of choices) {
-    choice.size=0n;
+    choice.size = 0n;
     for (const target of choice.targets) {
-      const header=cached.get(rootKey(catalog,target));
-      if (header) choice.size+=BigInt(cached.get(nodeKey(catalog,target,header.head)).size);
+      const header = cached.get(rootKey(catalog, target));
+      if (header) choice.size += BigInt(header.size);
     }
   }
-  choices.sort((a,b)=>a.size<b.size?-1:a.size>b.size?1:b.values.length-a.values.length);
-  const {signature,values,plan}=choices[0];
-  meter.metrics.index=signature;
-  const fetch=(keys,nodes)=>keys.every(key=>cached.has(key))?keys.map(key=>cached.get(key)):meter.fetch(keys,nodes);
-  return {index:signature,partition:values.filter((_,i)=>i!==plan.ownerPartition),fetch};
+  choices.sort((a, b) => (a.size < b.size ? -1 : a.size > b.size ? 1 : b.values.length - a.values.length));
+  const { signature, values, plan } = choices[0];
+  meter.metrics.index = signature;
+  const fetch = (keys, nodes) =>
+    keys.every(key => cached.has(key)) ? keys.map(key => cached.get(key)) : meter.fetch(keys, nodes);
+  return { index: signature, components, partition: values.filter((_, i) => i !== plan.ownerPartition), fetch };
 }
 
 /** Same-snapshot owner merge. Heads and iterator paths survive each heap pop;
  * no cross-request continuation or visible rank is implied. */
 export async function readAuthorized(store, catalog, context, query, options = {}) {
-  const fixed = prepare(context, query, options, ['model', 'index', 'partition', 'where', 'orderBy', 'range', 'limit']);
+  const fixed = prepare(context, query, options, ownerQueryFields);
   return store.read(tx => readAuthorizedInTransaction(tx, catalog, fixed.context, fixed.query, fixed.limits));
 }
 
-export async function readAuthorizedInTransaction(tx, catalog, requestContext, requestQuery, options = {}) {
-  const fixed = prepare(requestContext, requestQuery, options, ['model', 'index', 'partition', 'where', 'orderBy', 'range', 'limit']);
+export async function readAuthorizedInTransaction(tx, catalog, context, query, options = {}) {
+  return mergeAuthorized(tx,catalog,context,query,options);
+}
+
+export async function mergeAuthorized(tx, catalog, requestContext, requestQuery, options, page) {
+  const fixed = prepare(requestContext, requestQuery, options, ownerQueryFields);
   const { context, query, limits } = fixed, meter = work(tx, limits);
   const scope = await authority(tx, catalog, context, limits, meter, limits.maxDiscovery);
+  const last = page && await page.start(scope);
   const model = resource(catalog, scope, query.model);
-  if (own(query,'index') && (own(query,'where') || own(query,'orderBy'))) invalid();
+  if (own(query,'index') && (own(query,'where') || own(query,'orderBy') || own(query,'bounds'))) invalid();
   const chosen=own(query,'index')?query:await chooseIndex(catalog,scope,model,query,meter);
   const { view, contract } = resolveIndex(catalog, chosen.index);
   const plan = model.ownerPlans[view];
@@ -239,7 +302,9 @@ export async function readAuthorizedInTransaction(tx, catalog, requestContext, r
   contract.partition.forEach((domain, index) => { partition.push(index === plan.ownerPartition ? null : decodeDomain(domain, chosen.partition[position++])); });
   if (own(query, 'range') && query.range === undefined) invalid();
   const range = own(query, 'range') ? normalizeRange(contract.order, query.range) : {};
+  if (last) range.lower={value:last.order,sourceId:last.sourceId,slot:last.slot,inclusive:false};
   const records = [], heap = [];
+  if (page) {page.view=view;page.revisions=[];}
   const compare = (a, b) => compareKey(contract.order, a.head, b.head);
   function push(item) {
     let index = heap.length; heap.push(item);
@@ -296,9 +361,10 @@ export async function readAuthorizedInTransaction(tx, catalog, requestContext, r
     for (let start = 0; start < scope.accessible.length; start += limits.batchSize) {
       const owners = scope.accessible.slice(start, start + limits.batchSize);
       meter.charge('discovery', owners.length); meter.charge('streams', owners.length);
-      const heads = await Promise.allSettled(owners.map(async owner => {
+      const heads = await Promise.allSettled(owners.map(async (owner,i) => {
         const streamPartition = [...partition]; streamPartition[plan.ownerPartition] = owner;
-        const stream = await createOwnerStream(catalog, { tenant: scope.tenant, view: plan.view, partition: streamPartition }, range, chosen.fetch??meter.fetch);
+        const stream = await createOwnerStream(catalog, { tenant: scope.tenant, view: plan.view, partition: streamPartition }, range, chosen.fetch??meter.fetch, chosen.components);
+        if (page) page.revisions[start+i]=stream.revision;
         await advance({ stream, partition: streamPartition }, false);
       }));
       const failure = heads.find(head => head.status === 'rejected');
@@ -307,6 +373,10 @@ export async function readAuthorizedInTransaction(tx, catalog, requestContext, r
     while (heap.length && records.length < query.limit) {
       const item = pop(); meter.output(item.record); records.push(item.record);
       if (records.length < query.limit) await advance(item, true);
+      else if (page) {
+        if (!heap.length) await advance(item,true);
+        if (heap.length) page.position={order:item.head.order,sourceId:item.head.sourceId,slot:item.head.slot};
+      }
     }
   }
   return result(records, meter, limits);

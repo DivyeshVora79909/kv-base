@@ -19,10 +19,17 @@ membership for a queue or charge. Let the engine update it with the source.
 Use a direct function for local work and a fenced effect for an external
 call. Clients never operate the queue or supply a grant.
 
+[Install independent additions](docs/api.md#adding-a-model-or-operation)
+without rewriting prior data. Existing projections must keep their meaning.
+Keep a full source reconstruction available for audits and rebuilds.
+Ordinary pages should seek by the last complete key and check the affected
+partition revisions. A later component of a composite order can exclude
+whole branches when earlier components are fixed.
+
 The [shared host](src/tenant-host.mjs) discovers tenants through the ordered
 keys of private Tenant records. The [authority store](src/authority-store.mjs)
 puts principals and parent references through the same record engine.
-Transitive support counts still need graph-specific maintenance. Independent
+A separate [graph algorithm](src/reachability.mjs) maintains transitive support counts. Independent
 spaces keep the directory and identity data out of business queries. Restore
 fences, password checks and provider protocols remain server responsibilities.
 
@@ -86,7 +93,8 @@ fences, password checks and provider protocols remain server responsibilities.
   groups first, then a bounded page of tasks inside them. Adapt capacity to
   the near-term workload and host limits. Keep retries fair and bounded.
 - A lost signal delays work. Startup and periodic reconciliation rebuild
-  the hints from durable roots. A worker must claim a lease and recheck the
+  the hints from populated time-index roots. Use an ordered prefix count
+  to separate currently due work from future work in sampled queues. A worker must claim a lease and recheck the
   task in a transaction. Record provider outcomes idempotently and handle
   uncertain delivery explicitly. A database commit cannot roll back a
   remote call.

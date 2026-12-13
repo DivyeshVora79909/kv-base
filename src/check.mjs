@@ -1,7 +1,8 @@
+import { readManifest } from './catalog-storage.mjs';
 import { sourceOracle } from './oracle.mjs';
 import { checkReactive } from './check-reactive.mjs';
 import { canonical, decodeDomain, fail } from './values.mjs';
-import { ownerKey, ownersPrefix, catalogKey, sourcePrefix, sourceKey, rootKey, nodeKey, occurrenceToken, allRootsPrefix, allNodesPrefix, allIncomingPrefix, allClaimsPrefix, incomingKey, claimKey } from './keys.mjs';
+import { definitionsKey, ownerKey, ownersPrefix, catalogKey, sourcePrefix, sourceKey, rootKey, nodeKey, occurrenceToken, allRootsPrefix, allNodesPrefix, allIncomingPrefix, allClaimsPrefix, incomingKey, claimKey } from './keys.mjs';
 
 const ensure = (condition, message) => { if (!condition) fail('INTEGRITY', message); };
 const same = (a, b) => canonical(a) === canonical(b);
@@ -54,6 +55,9 @@ export async function checkStore(store, catalog, tenant) {
     const sources = await tx.scan({ prefix: sourcePrefix(tenant) });
     ensure(identity === catalog.identity || (identity === undefined && sources.length === 0), 'Catalog identity');
     for (const { key, value } of sources) ensure(value.tenant === tenant && key === sourceKey(tenant, value.id), 'Source storage identity');
+    const first = await tx.get(definitionsKey(tenant));
+    const manifest = await readManifest(tx,tenant,first,catalog.manifest.pages.length);
+    ensure(identity === undefined ? first === undefined : manifest && same(manifest,catalog.manifest),'Catalog definitions');
     const expected = sourceOracle(catalog, sources.map(row => row.value));
     const load = async prefix => new Map((await tx.scan({ prefix })).map(row => [row.key, row.value]));
     inventory(await load(ownersPrefix(catalog, tenant)),
@@ -76,7 +80,10 @@ export async function checkStore(store, catalog, tenant) {
     for (const tree of expected.trees) {
       if (budgets.has(tree.view)) checkCharges(tree.members, records, budgets.get(tree.view));
       const header = roots.get(rootKey(catalog, tree));
-      ensure(header && typeof header.head === 'string' && Object.keys(header).length === 1, 'Root header');
+      ensure(header && typeof header.head === 'string' && Object.keys(header).length === 5 &&
+        typeof header.revision === 'string' && /^[a-f0-9]{32}$/.test(header.revision) &&
+        same(header.partition,tree.partition) && header.size===tree.count && same(header.aggregates,tree.aggregates),
+        'Root summary');
       const contract = catalog.views[tree.view].contract;
       const byToken = new Map(tree.members.map(member => [occurrenceToken(member), member]));
       const ordered = [];

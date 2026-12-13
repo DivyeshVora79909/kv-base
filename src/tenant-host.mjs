@@ -6,11 +6,11 @@ import { openObjectStore } from './objects.mjs';
 import { createWebhookInbox } from './webhooks.mjs';
 import { httpListener, serviceHandler } from './service.mjs';
 import { checkStore } from './check.mjs';
-import { createRootScheduler, validateSubscriptions } from './root-scheduler.mjs';
+import { createRootScheduler, scannedRoot, validateSubscriptions } from './root-scheduler.mjs';
 import { mutateInTransaction } from './mutate.mjs';
 import { namespace } from './namespace.mjs';
-import { sourceKey, sourcePrefix } from './keys.mjs';
-import { assertJson, cloneData, decodeDomain, fail } from './values.mjs';
+import { rootKey, sourceKey, sourcePrefix, timedRootsPrefix } from './keys.mjs';
+import { assertJson, canonical, cloneData, decodeDomain, fail } from './values.mjs';
 
 // The ordered primary keys of these private sources form the directory.
 // No permanent root is updated by every tenant queue.
@@ -76,7 +76,7 @@ export function createTenantHost({
       value.model !== 'Tenant' ||
       value.tenant !== system ||
       value.owner !== value.id ||
-      value.data.catalog !== catalog.identity
+      value.data.catalog !== catalog.storageId
     )
       fail('CATALOG_MISMATCH', 'Tenant registration differs');
     return tenantId(value.id);
@@ -163,13 +163,50 @@ export function createTenantHost({
       clock,
       onError: report,
     });
-    return { tenant, engine, identity, custody, effects, inbox, objects, subscriptions, handle };
+    return {
+      tenant,
+      engine,
+      identity,
+      custody,
+      effects,
+      inbox,
+      objects,
+      subscriptions,
+      handle,
+      checkFence: getRestoreFence,
+    };
+  }
+  // One listener per configured index handles transitions from empty to nonempty.
+  // The scheduler only retains active groups. A cold, idle tenant needs no handlers.
+  const unwatch = new Set(),
+    subscriptionsByRoot = new WeakMap();
+  function watch(runtime) {
+    const byRoot = new Map(),
+      watched = new Set();
+    const key = (index, partition) => rootKey(catalog, { tenant: runtime.tenant, index, partition });
+    for (const entry of runtime.subscriptions) {
+      const signature = canonical(entry.index);
+      byRoot.set(key(entry.index, entry.partition), entry);
+      if (watched.has(signature)) continue;
+      watched.add(signature);
+      unwatch.add(
+        runtime.engine.subscribeIndex(entry.index, partition => {
+          const item = byRoot.get(key(entry.index, partition));
+          if (item) scheduler[scannedRoot](item);
+        }),
+      );
+    }
+    subscriptionsByRoot.set(runtime, byRoot);
+    return runtime;
   }
   // Only successful registrations can populate this cache. Concurrent
   // reconciliation and HTTP requests share one engine and its commit hooks.
   function open(tenant) {
     if (!tenants.has(tenant)) {
-      const opening = build(tenant);
+      const opening = build(tenant).then(async runtime => {
+        await runtime.engine.install({ beforeCommit: runtime.checkFence });
+        return watch(runtime);
+      });
       tenants.set(tenant, opening);
       opening.catch(() => {
         if (tenants.get(tenant) === opening) tenants.delete(tenant);
@@ -185,16 +222,47 @@ export function createTenantHost({
     }
     return open(tenant);
   }
+  const timed = Object.values(catalog.indexes).some(index => index.timed);
+  async function populated(id) {
+    if (!timed) return [];
+    const prefix = timedRootsPrefix(catalog, id);
+    const scan = engine =>
+      engine.read(async tx => {
+        const headers = new Map();
+        let gt;
+        for (;;) {
+          const rows = await tx.scan({ prefix, limit: 128, ...(gt ? { gt } : {}) });
+          for (const row of rows) headers.set(row.key, row.value);
+          if (rows.length < 128) return headers;
+          gt = rows.at(-1).key;
+        }
+      });
+    let headers;
+    try {
+      headers = await scan(
+        tenants.has(id) ? (await open(id)).engine : createEngine({ store, catalog, tenant: id }),
+      );
+    } catch (error) {
+      if (error.code !== 'CATALOG_MISMATCH') throw error;
+      // A new release may need to install additive declarations first.
+      headers = await scan((await open(id)).engine);
+    }
+    if (!headers.size) return [];
+    const byRoot = subscriptionsByRoot.get(await open(id)),
+      entries = [];
+    for (const [key, header] of headers) {
+      const entry = byRoot.get(key);
+      if (entry) entries.push({ ...entry, [scannedRoot]: header });
+    }
+    return entries;
+  }
   async function* discover() {
     const width = scheduling.concurrency ?? 4;
     const load = id =>
-      open(id).then(
-        runtime => runtime.subscriptions,
-        error => {
-          report(error);
-          return [];
-        },
-      );
+      populated(id).catch(error => {
+        report(error);
+        return [];
+      });
     let batch = [];
     for await (const id of list()) {
       batch.push(id);
@@ -231,7 +299,7 @@ export function createTenantHost({
         tenant: system,
         model: 'Tenant',
         createdAt: String(clock()),
-        data: { catalog: catalog.identity },
+        data: { catalog: catalog.storageId },
       };
       await mutateInTransaction(dir, directory, system, [{ type: 'put', record }]);
       if (sources.length)
@@ -243,11 +311,11 @@ export function createTenantHost({
         );
       if (seed) await seed(tx, runtime);
     });
-    if (!tenants.has(tenant)) tenants.set(tenant, Promise.resolve(runtime));
-    const live = await open(tenant);
+    if (!seed && !sources.length) return { tenant };
+    if (!tenants.has(tenant)) tenants.set(tenant, Promise.resolve(watch(runtime)));
     // A missed hint cannot invalidate the durable enrollment.
     try {
-      await scheduler.announce(live.subscriptions);
+      await scheduler.announce(await populated(tenant));
     } catch (error) {
       report(error);
     }
@@ -303,6 +371,8 @@ export function createTenantHost({
       await Promise.allSettled([...pending]);
       await listener.close();
       await scheduler.stop();
+      for (const unsubscribe of unwatch) unsubscribe();
+      unwatch.clear();
       tenants.clear();
     })());
   }

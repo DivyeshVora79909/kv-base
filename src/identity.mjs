@@ -1,3 +1,4 @@
+import { ownerQueryFields } from './authorized-read.mjs';
 import { authorityStore } from './authority-store.mjs';
 import { randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
@@ -265,7 +266,7 @@ export function createIdentity(configuration) {
     return engine.read(async tx => { const authenticated = await authenticateInTransaction(tx, token), result = await callback(tx, authenticated.context, authenticated.getAuthority); await inspectSession(tx, token); return result; });
   }
   async function authorizedPage(token, query, options = {}) {
-    fields(query, ['model', 'index', 'partition', 'range', 'limit'], ['model', 'index', 'partition', 'limit']); canonical(query);
+    fields(query, ownerQueryFields, ['model', 'limit']); canonical(query);
     fields(options, ['cursor', 'onMetrics', 'maxDiscovery', 'maxStreams', 'maxCandidates', 'maxRefills', 'maxNodeVisits', 'maxBatchCalls', 'maxReadBytes', 'maxOutputBytes', 'maxScannedKeys', 'batchSize'], []);
     const fixedQuery = cloneData(query), fixedOptions = { ...options };
     const initial = await engine.read(tx => authenticateInTransaction(tx, token));

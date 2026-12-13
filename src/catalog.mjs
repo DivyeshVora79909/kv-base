@@ -1,3 +1,4 @@
+import { catalogManifest, representationVersion } from './catalog-storage.mjs';
 import { validatePath, selectPath } from './reference-path.mjs';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { canonical, cloneData, freezeDeep, fingerprint, decodeDomain, assertJson, selectValue } from './values.mjs';
@@ -46,6 +47,8 @@ export function prepareCatalog(definition, { monoids = standardMonoids, validato
   keysOnly(declaration, ['name','version','contracts','views','models','calculations','dependencies'], 'Catalog'); name(declaration.name, 'Catalog name'); name(declaration.version, 'Catalog version');
   for (const key of ['calculations', 'dependencies']) if (!emptyDeferred(declaration[key])) fail(`${key} are unsupported in JS-P1`);
   const contracts = Object.create(null), views = Object.create(null), models = Object.create(null), usedMonoids = Object.create(null), usedValidators = Object.create(null), usedCalculations = Object.create(null);
+  const declared = {...declaration, models:Object.fromEntries(Object.entries(object(declaration.models,'Models'))
+    .map(([id, spec]) => [id,{...spec}]))};
   const ajv = new Ajv2020({ strict: true, allErrors: true, ownProperties: true, coerceTypes: false, useDefaults: false, removeAdditional: false, validateSchema: true });
   const modelValidators = new Map(), modelBases = new Map(), schemaBases = new WeakMap();
   const resolve = (base, ref) => ajv.opts.uriResolver.resolve(base, ref);
@@ -80,6 +83,35 @@ export function prepareCatalog(definition, { monoids = standardMonoids, validato
     object(spec.schema, 'Model schema');
     if (spec.schema.type !== 'object' || spec.schema.additionalProperties !== false) fail('Model schema requires object root and additionalProperties:false');
     object(spec.schema.properties, 'Schema properties');
+    // Append-only tagged request types compile to ordinary JSON Schema.
+    if (spec.variants !== undefined) {
+      keysOnly(spec.variants, ['field', 'payload', 'cases'], 'Variants');
+      const { field, payload, cases } = spec.variants;
+      const tags = Object.keys(object(cases, 'Variant schemas')).sort();
+      if (
+        !tags.length ||
+        tags.includes('') ||
+        field === payload ||
+        typeof field !== 'string' ||
+        typeof payload !== 'string' ||
+        !spec.schema.required?.includes(field) ||
+        !own(spec.schema.properties, field) ||
+        !own(spec.schema.properties, payload) ||
+        canonical(spec.schema.properties[field]) !== canonical({ type: 'string' })
+      )
+        fail('Invalid tagged request declaration');
+      spec.schema = {
+        ...spec.schema,
+        properties: { ...spec.schema.properties, [field]: { enum: tags } },
+        allOf: [
+          ...(spec.schema.allOf ?? []),
+          ...tags.map(tag => ({
+            if: { properties: { [field]: { const: tag } }, required: [field] },
+            then: { properties: { [payload]: cases[tag] } },
+          })),
+        ],
+      };
+    }
     const rejectAsync = value => { if (!value || typeof value !== 'object') return; if (value.$async !== undefined) fail('$async schemas are unsupported'); for (const child of Object.values(value)) rejectAsync(child); };
     rejectAsync(spec.schema);
     const key = `https://kv-base.invalid/catalog/models/${encodeURIComponent(id)}`;
@@ -126,7 +158,7 @@ export function prepareCatalog(definition, { monoids = standardMonoids, validato
     views[id] = { ...spec, contract: contracts[spec.contract], contractId: spec.contract };
   }
   for (const [id, spec] of Object.entries(object(declaration.models, 'Models'))) {
-    keysOnly(spec, ['schema','references','uniqueness','memberships','managed','calculations','dependencies','access','indexes','transitions','http'], 'Model');
+    keysOnly(spec, ['schema','references','uniqueness','memberships','managed','calculations','dependencies','access','indexes','transitions','http','variants'], 'Model');
     if (!emptyDeferred(spec.dependencies)) fail('dependencies are unsupported in JS-P3b.1');
     if (spec.managed !== undefined && typeof spec.managed !== 'boolean') fail('Model managed must be a boolean');
     if (own(spec, 'access') && spec.access !== true) fail('Use access: true to enable authorized operations');
@@ -234,10 +266,12 @@ export function prepareCatalog(definition, { monoids = standardMonoids, validato
     models[id] = { ...spec, windows:memberships.filter(m => m.window), ownerPlans, paths:[...pathSelectors.values()], access: spec.access ?? null, managed, calculations: compiledCalculations, references, uniqueness, memberships, validate };
   }
   const viewBindings = new Map();
-  for (const model of Object.values(models)) for (const {view} of model.memberships)
-    viewBindings.set(view, (viewBindings.get(view) ?? 0) + 1);
+  for (const model of Object.values(models)) for (const binding of model.memberships) {
+    if (!viewBindings.has(binding.view)) viewBindings.set(binding.view, []);
+    viewBindings.get(binding.view).push(binding);
+  }
   for (const model of Object.values(models)) for (const binding of model.windows)
-    if (viewBindings.get(binding.view)!==1) fail('Admission windows require a dedicated charge index');
+    if (viewBindings.get(binding.view)?.length!==1) fail('Admission windows require a dedicated charge index');
   // Only a complete, dedicated scalar dimension proves exactly the incoming
   // relation. Shared/opening rows, path aliases and skipped projections cannot.
   const reverseViews = Object.create(null), incomingModels = new Set();
@@ -249,7 +283,7 @@ export function prepareCatalog(definition, { monoids = standardMonoids, validato
     const binding = model.memberships.find(m => m.slot === ref.reverseSlot);
     if (ref.many || !binding || binding.when || binding.onMissing !== 'reject' || !indexes[binding.view]
       || binding.partition.length !== 1 || binding.partition[0].field !== ref.field || binding.partition[0].path
-      || views[binding.view].contract.partition[0] !== 'id' || viewBindings.get(binding.view) !== 1)
+      || views[binding.view].contract.partition[0] !== 'id' || viewBindings.get(binding.view)?.length !== 1)
       fail('Reverse slot requires a dedicated, complete scalar reference partition');
     for (const target of ref.targets) (reverseViews[target] ??= []).push(binding.view);
   }
@@ -262,12 +296,22 @@ export function prepareCatalog(definition, { monoids = standardMonoids, validato
       index.publication={tenantResource:true,aggregates:Object.keys(index.aggregates)};
     }
   }
-  const representationVersion = 4;
   const hasReferencePaths = Object.values(models).some(model => model.paths.length);
-  const identity = fingerprint({ representationVersion, declaration, monoids: usedMonoids, validators: usedValidators, ...(Object.keys(usedCalculations).length ? { calculations: usedCalculations } : {}) });
-  for (const [id, view] of Object.entries(views)) view.identity = fingerprint({ catalog: identity, view: id });
-  for (const index of Object.values(indexes)) index.contract = views[index.view].contract;
-  return freezeDeep({ identity, representationVersion, definition: cloneData(definition), compiled: declaration, contracts, views, models, indexes, hasReferencePaths, reverseViews, incomingModels:[...incomingModels] });
+  const manifest = catalogManifest(declared,indexes,{monoids:usedMonoids,validators:usedValidators,calculations:usedCalculations});
+  const identity = fingerprint(manifest);
+  for (const [id,view] of Object.entries(views)) view.identity = indexes[id].identity;
+  for (const index of Object.values(indexes)) {
+    index.contract = views[index.view].contract;
+    const minima = Object.entries(index.contract.aggregates).filter(
+      ([,agg]) => agg.monoid === 'min' && index.contract.inputs[agg.input] === 'integer');
+    index.timed = minima.length > 0;
+    // A prefix count is valid only if every contributor supplies the same
+    // exact integer for the minimum and the first ordering component.
+    index.orderedMinima = minima.filter(([,agg]) => index.contract.order[0] === 'integer' &&
+      viewBindings.get(index.view)?.every(b=>canonical(b.order[0])===canonical(b.inputs[agg.input])))
+      .map(([name])=>name);
+  }
+  return freezeDeep({ identity, manifest, storageId:manifest.storageId, representationVersion, definition: cloneData(definition), compiled: declaration, contracts, views, models, indexes, hasReferencePaths, reverseViews, incomingModels:[...incomingModels] });
 }
 
 export function validateRecord(prepared, record) {

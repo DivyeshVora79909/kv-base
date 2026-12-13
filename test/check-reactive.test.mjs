@@ -57,7 +57,7 @@ test('independent interval forest verifies bounded/unbounded routes and max-uppe
   const f = await fixture(true);
   assert.equal((await f.check()).interval.occurrences,3);
   const { fingerprint } = await import('../src/values.mjs');
-  const internal = {identity:fingerprint(['internal-route-interval-avl-v1',f.catalog.identity])};
+  const internal = {identity:fingerprint(['internal-route-interval-avl-v1',f.catalog.storageId])};
   await f.store.transact(async tx => {
     const [row] = await tx.scan({prefix:allNodesPrefix(internal,'t')});
     await tx.set(row.key,{...row.value,aggregates:{upper:{order:-100n}}});

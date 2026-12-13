@@ -6,6 +6,7 @@ import {
   resolveRequestAuthority,
 } from './authority.mjs';
 import { assertJson, canonical, cloneData, decodeDomain, fail } from './values.mjs';
+import { reachability } from './reachability.mjs';
 import { readBatches } from './kv-data.mjs';
 import { incomingPrefix, ownerPrefix, sourceKey, sourcePrefix } from './keys.mjs';
 import { namespace } from './namespace.mjs';
@@ -60,7 +61,11 @@ export function authorityStore(catalog, tenant, prefix, credentialKey) {
     type: 'put',
     record: { tenant, id, owner: id, model: 'Principal', createdAt: '0', data },
   });
-  const pairs = id => base + 'dominates/' + canonical(id) + '/';
+  const pairs = base + 'dominates/';
+  const { has, descendants, propagate } = reachability(pairs, {
+    corrupt,
+    cycle: () => invalid('Principal cycle'),
+  });
   const admins = base + 'administrator/';
   function principal(id, value) {
     if (
@@ -77,31 +82,13 @@ export function authorityStore(catalog, tenant, prefix, credentialKey) {
       corrupt();
     }
   }
-  function support(row, id) {
-    if (row === undefined) return 0;
-    if (row?.id !== id || !Number.isSafeInteger(row.support) || row.support < 1) corrupt();
-    return row.support;
-  }
-  async function descendants(tx, actor, limit) {
-    const prefix = pairs(actor);
-    const rows = await tx.scan({
-      prefix,
-      ...(Number.isSafeInteger(limit) && limit < Number.MAX_SAFE_INTEGER ? { limit: limit + 1 } : {}),
-    });
-    if (rows.length > limit) fail('WORK_LIMIT', 'Authorized discovery budget exceeded');
-    return rows.map(({ key, value }) => {
-      if (!value || key !== prefix + canonical(value.id) || !support(value, value.id) || value.id === actor)
-        corrupt();
-      return value.id;
-    });
-  }
   async function authority(tx) {
     const state = await tx.get(stateKey);
     if (state === undefined) fail('IDENTITY_UNINITIALIZED', 'Identity has not been initialized');
     if (
       state?.version !== 'identity-3' ||
       state.tenant !== tenant ||
-      state.catalog !== catalog.identity ||
+      state.catalog !== catalog.storageId ||
       typeof state.enrollment !== 'string'
     )
       corrupt();
@@ -126,10 +113,7 @@ export function authorityStore(catalog, tenant, prefix, credentialKey) {
       function lookup(id) {
         if (!hits.has(id)) {
           charge(1);
-          hits.set(
-            id,
-            tx.get(pairs(actor) + canonical(id)).then(row => support(row, id) > 0),
-          );
+          hits.set(id, has(tx, actor, id));
         }
         return hits.get(id);
       }
@@ -161,7 +145,7 @@ export function authorityStore(catalog, tenant, prefix, credentialKey) {
       }
       reach.set(id, counts);
       for (const [target, support] of counts)
-        expected.set(pairs(id) + canonical(target), { id: target, support });
+        expected.set(pairs + canonical(id) + '/' + canonical(target), { id: target, support });
       if (
         node.kind === 'user' &&
         node.active &&
@@ -187,7 +171,7 @@ export function authorityStore(catalog, tenant, prefix, credentialKey) {
     await tx.set(stateKey, {
       version: 'identity-3',
       tenant,
-      catalog: catalog.identity,
+      catalog: catalog.storageId,
       enrollment: prepared.identity,
     });
   }
@@ -205,30 +189,6 @@ export function authorityStore(catalog, tenant, prefix, credentialKey) {
     return { ...prepared.metrics, entries: stored.length };
   }
 
-  // A branch contributes at most one vote per descendant. Only a crossing
-  // between zero and one propagates further up the DAG.
-  async function propagate(tx, parent, child, delta, parentsOf) {
-    const targets = [child, ...(await descendants(tx, child, Infinity))];
-    if (targets.includes(parent)) invalid('Principal cycle');
-    const work = [{ parent, targets }];
-    while (work.length) {
-      const { parent, targets } = work.pop(),
-        prefix = pairs(parent),
-        changed = [];
-      const keys = targets.map(id => prefix + canonical(id)),
-        old = await readBatches(tx, keys);
-      for (const [i, id] of targets.entries()) {
-        const count = support(old[i], id),
-          next = count + delta;
-        if (next < 0 || !Number.isSafeInteger(next)) corrupt();
-        if (next === 0) await tx.delete(keys[i]);
-        else await tx.set(keys[i], { id, support: next });
-        if (!count || !next) changed.push(id);
-      }
-      if (!changed.length) continue;
-      for (const p of await parentsOf(parent)) work.push({ parent: p, targets: changed });
-    }
-  }
   async function change(tx, input, enrolled) {
     assertJson(input);
     if (!input || typeof input !== 'object' || Array.isArray(input)) invalid('Expected principal edits');
@@ -289,7 +249,13 @@ export function authorityStore(catalog, tenant, prefix, credentialKey) {
         for (const { value } of await space(tx).scan({ prefix })) review.add(value.sourceId);
       }
     }
-    const parentsOf = async id => working.get(id) ?? principal(id, await tx.get(key(id))).parents;
+    // A shared ancestor can be visited from many branches of one edit.
+    const unchanged = new Map();
+    const parentsOf = async id => {
+      if (working.has(id)) return working.get(id);
+      if (!unchanged.has(id)) unchanged.set(id, principal(id, await tx.get(key(id))).parents);
+      return unchanged.get(id);
+    };
     for (const [parent, child] of deletions) {
       working.get(child).delete(parent);
       await propagate(tx, parent, child, -1, parentsOf);

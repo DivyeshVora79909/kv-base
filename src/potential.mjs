@@ -9,7 +9,7 @@ import { loadPathSources } from './reference-path.mjs';
 const check = (ok) => { if (!ok) fail('CORRUPT_STATE', 'Missing or mismatched potential entry'); };
 const equal = (a,b) => a === undefined || b === undefined ? a === b : canonical(a) === canonical(b);
 export function potentialCatalog(catalog) {
-  return {identity:fingerprint(['internal-potential-avl-v1',catalog.identity]),views:Object.fromEntries(Object.entries(catalog.views).map(([name,v])=>[name,{contract:{partition:v.contract.partition,order:v.contract.order,aggregates:{}}}]))};
+  return {identity:fingerprint(['internal-potential-avl-v1',catalog.storageId ?? catalog.identity]),views:Object.fromEntries(Object.entries(catalog.views).map(([name,v])=>[name,{contract:{partition:v.contract.partition,order:v.contract.order,aggregates:{}}}]))};
 }
 function owner(value) {
   check(value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === 1 && Object.hasOwn(value,'producer') && typeof value.producer === 'string');

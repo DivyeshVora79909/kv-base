@@ -119,7 +119,9 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
     if (!Array.isArray(request.sources) || !Array.isArray(request.providerCredentials)) fail('INVALID_DEPLOYMENT', 'Explicit source/provider enrollment arrays required');
     const preparedPolicy = prepareAuthority(catalog, request.policy), binding = { tenant: descriptor.tenant, purpose: 'deployment-bootstrap', subject: request.operationId, revision: '1' }, old = await engine.read(tx => tx.get(claimKey)), keyId = old?.keyId ?? keyring.activeKey, digest = keyring.digest({ ...request, catalogIdentity: catalog.identity }, binding, keyId);
     const original = await engine.getReceipt(operationKey(request.operationId)); if (original) { if (original.digest !== digest) fail('BOOTSTRAP_MISMATCH', 'Bootstrap identity has another request'); return original.result; }
-    await engine.transact(async tx => {
+    // Claim a physically empty namespace before the first engine transaction
+    // installs the catalog. Competing bootstraps share this protected scan.
+    await storage.transact(async tx => {
       const claim = await tx.get(claimKey); if (claim) { if (claim.operationId !== request.operationId || claim.digest !== digest) fail('BOOTSTRAP_MISMATCH', 'Bootstrap target belongs to another original request'); return; }
       if ((await tx.scan({ limit: 1 })).length) fail('BOOTSTRAP_TARGET_NOT_EMPTY', 'Bootstrap requires an empty selected namespace');
       await tx.set(claimKey, { version: '1', operationId: request.operationId, keyId, digest, phase: 'claimed' });
@@ -175,7 +177,10 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
     starting = true;
     startPromise = admit(async () => {
       try {
-        await getRestoreFence(); if ((await health()).status !== 'ready') fail('IDENTITY_UNINITIALIZED', 'Bootstrap must complete before service start');
+        await getRestoreFence();
+        if ((await storage.read(tx=>tx.get(claimKey)))?.phase==='complete')
+          await engine.install({beforeCommit:getRestoreFence,existingOnly:true});
+        if ((await health()).status !== 'ready') fail('IDENTITY_UNINITIALIZED', 'Bootstrap must complete before service start');
         if (audit) { await identity.checkAuthority(); await engine.check(); await objects.checkFiles(objectCheckLimits); }
         if (closing || draining || closed) fail('SERVICE_CLOSED', 'Startup lost admission');
         service = createService({ engine: safeEngine, inbox, identity: safeIdentity, objects: safeObjects, logins, operations, getHealth: admittedHealth, admitRequest: callback => admit(callback), clock, onError, ...serviceLimits });

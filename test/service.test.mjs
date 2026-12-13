@@ -168,6 +168,13 @@ test('primary FoundationDB HTTP: explicit download byte cap returns only a bound
 test('primary FoundationDB HTTP: opaque pages fence replacement sessions password revisions and live incarnation changes', { skip }, async t => {
   const f = await fixture(t); assert.equal((await mutate(f, 'second', [put('second')])).status, 200);
   const query = { kind: 'page', query: { model: 'Entry', index: ownerIndex, partition: ['ledger'], limit: 1 } }, first = await f.call('/v1/query', query, f.token); assert.equal(typeof first.body.cursor, 'string'); assert.deepEqual(first.body.records.map(row => row.id), ['visible-entry']);
+  const bounded = await f.call('/v1/query', {kind: 'page', query: {
+    model:'Entry', where:{ledgerId:'ledger'}, orderBy:['at','sequence'],
+    bounds:{at:{lower:{value:'1',inclusive:false}}},limit:1,
+  }}, f.token);
+  assert.equal(bounded.status,200,bounded.text);
+  assert.deepEqual(bounded.body.records.map(r=>r.id),['second']);
+  assert.equal(bounded.body.cursor,null);
   const next = await f.httpLogin(); await expectError(f.call('/v1/query', { ...query, cursor: first.body.cursor }, next), 409, 'STALE_CURSOR');
   assert.equal((await mutate(f, 'unrelated', [{ type: 'put', record: { id: 'other-ledger', model: 'Ledger', owner: 'visible', data: { name: 'Unrelated' } } }])).status, 200);
   assert.deepEqual((await f.call('/v1/query', { ...query, cursor: first.body.cursor }, f.token)).body.records.map(row => row.id), ['second']);
