@@ -61,6 +61,36 @@ its own snapshot. `metrics.reads` counts headers and nodes against `maxReads`
 the budget rejects the whole result. These raw results can disclose private
 values and are restricted to trusted code.
 
+### Distinct values visible to a caller
+
+Use `engine.distinctAuthorized(context, query, {getAuthority})` or
+`readDistinctAuthorized(store, catalog, context, query, options)` for
+owner-scoped data. The authenticated HTTP form is a POST to `/v1/query`.
+
+```json
+{
+  "kind": "distinct",
+  "query": {
+    "model": "Entry",
+    "index": ["Entry", ["account", "owner", "active"], ["effective"]],
+    "partitions": [["book", true], ["elsewhere", true]],
+    "prefixLength": 1,
+    "limit": 50
+  }
+}
+```
+
+The response contains only `{values}`. This example asks which effective
+times occur in both accounts on readable active entries. The caller omits
+the owner component. The server unions allowed owner streams within each
+partition, then intersects the resulting prefixes. One partition returns
+distinct values. Prefix cuts use the same `range` as the raw query above.
+Integers are exact bigints in Node and decimal strings over HTTP.
+Use one model and one owner-compatible ordering. Partition selectors and
+returned components may not follow parent paths or expose redacted fields.
+Normal authorized read budgets and source checks apply. No totals, private
+owner IDs, scan metrics or privileged query options appear in the response.
+
 ## Structural declarations (R1)
 
 Models declare `indexes: [{ version, partitionFields, orderFields, roles, inputs,
@@ -133,27 +163,67 @@ using the old revision. They will encounter a transaction conflict or
 | Change or drop an existing model, binding, variant, constraint, ordering or used implementation version | Reject |
 | Add an ordering, aggregate, binding or contributor over existing records | Use the explicit rebuild below |
 
-For example, when adding a second ordering to an existing model, pause
-writers and workers. Keep the original prepared catalog. Use the same
-store and tenant for both revisions.
+When adding a second ordering to an existing model, keep the original
+prepared catalog. Use the same store and tenant for both revisions. Check
+the plan and take that tenant out of service before applying the change.
 
 ```js
 const target = createEngine({store, tenant, catalog: prepareCatalog(nextDefinition)});
-const result = await target.rebuild({fromCatalog: previousCatalog});
+const plan = target.planBackfill(previousCatalog);
+console.log(plan.mode, plan.indexes);
+const options = {fromCatalog: previousCatalog};
+if (plan.mode === 'paged') {
+  options.batchSize = 128;
+  options.onProgress = ({sources}) => console.log(sources);
+}
+const result = await target.rebuild(options);
 if (result.retirement.pending) await target.retire();
 ```
 
-Supply the exact installed catalog. The engine checks its stored manifest,
-preserves each existing binding by slot and each ordering by signature,
-and allows added inputs, aggregates and appended validators. New bindings
-can add contributors or rolling windows. The old schemas, access rules,
-selectors, summary definitions and implementation versions must remain
-unchanged. Use `install` separately for new tagged cases. One transaction
-rebuilds **all derived indexes for this tenant**, verifies the original
-source values, checks the candidate and activates it. Failed validation,
-budget exhaustion or a conflicting writer aborts publication. The candidate
-must fit the adapter's transaction limits. Restart with the new catalog
-after success. This is an operator procedure for each affected tenant.
+`planBackfill` compares declarations without I/O. It lists structural
+signatures. Applying the plan also checks the installed manifest.
+
+| Mode | Work |
+| --- | --- |
+| `install` | Publish metadata only when existing definitions are unchanged. For independent additions, prefer `install()` directly. |
+| `paged` | Populate new orderings in bounded transactions, then verify them and publish the catalog. |
+| `atomic` | Replace only affected indexes in one transaction for changed signatures or rolling windows. This allows rollback of live keys and checks historical charges together. |
+| `generation` | Replay the tenant when an existing index changes in a catalog with calculations. Generated records and subscriptions must still agree. |
+
+The first three modes keep the current physical generation. The catalog
+revision fences prior engines. `result.indexes` in those modes counts affected
+indexes. `publicationCheck` for selective builds counts source rows examined
+and trees and occurrences checked within the selection. Run `target.check()`
+for the whole inventory. A plain `rebuild()` remains a full repair.
+
+**Paged maintenance.** The tenant's catalog key holds a temporary fence.
+Both old and new engine requests fail with `CATALOG_MISMATCH` while it is
+held. Other tenants can still commit between transactions. The source
+inventory is keyed by tenant and record ID, so each page may contain
+unrelated models. Only new bindings produce writes. `batchSize` defaults to
+128 and is capped by `maxSources`. Source scan and byte budgets apply per
+page. Adapter and tree read limits still apply. Reduce the batch size for
+wide rows or many bindings. `onProgress` runs outside the transaction after
+a source page commits and receives `{batches,sources,occurrences}`. Keep it
+free of irreversible side effects. `beforeCommit` runs at final publication.
+
+An ordinary build or validation failure removes the new keys and restores
+the old catalog. If the process dies or storage fails during cleanup, use
+the same pair of prepared catalogs. After confirming that the original
+operator has stopped, resume with
+`await target.rebuild({fromCatalog: previousCatalog, recovery: 'resume'})`.
+The new owner continues after the last committed source page and verifies
+the full new index. To discard the candidate, use `recovery: 'cancel'`.
+A cancellation already in progress can only be cancelled again to finish
+cleanup. A takeover fences the previous builder. After an unknown commit,
+check whether `target.read(() => true)` succeeds before acting. Successful
+activation keeps the new data. Never edit maintenance keys by hand.
+
+Use `batchSize`, `onProgress` and `recovery` only for paged builds. All
+single-transaction modes must fit the selected adapter. Existing schemas,
+access rules, slots, selectors, summaries and implementation versions must
+retain their meaning. Add inputs, aggregates and appended validators
+without replacing old ones. Use `install` separately for new tagged cases.
 
 A tagged model can declare `variants:{field,payload,cases}`. The required
 tag field has schema `{type:'string'}` and the payload property must be
@@ -1027,8 +1097,8 @@ promise. Page reads have their own tree and authority limits. The lifecycle
 source budgets apply to inspection and reconstruction. Full checks can detect
 corruption in branches that page reads never visit.
 
-`engine.rebuild({beforeCommit?,mutation?,fromCatalog?})` pauses writers through the serialized
-transaction boundary. It reconstructs a scratch candidate from authored facts and
+`engine.rebuild({beforeCommit?,mutation?})` performs full repair within one
+transaction. It reconstructs a scratch candidate from authored facts and
 the retained reservation ledger, checks it independently, verifies exact shared
 source preservation, stages the new derived namespace and independently checks
 that staged state again. Activation is atomic. Candidate/validator/publication
@@ -1242,28 +1312,37 @@ proof and admission charge before network I/O. The rate interval is
 retain its charge after death before dispatch. Callbacks do not silently retry.
 Existing starts require recovery and never send again directly.
 
-To enforce one provider account limit across credentials or tenants,
-configure the trusted synchronous `sharedQuota` resolver on the tenant
-host, effect worker or self-hosted `workerLimits`. For example, if all
-credentials for one mail provider share the same contract, use
+To combine limits across credentials or tenants, configure a trusted,
+synchronous `sharedQuota` resolver on the tenant host, effect worker or
+self-hosted `workerLimits`. For example, when several mail credentials
+draw on one provider account, use
 
 ```js
 function sharedQuota({provider, tenant, credentialId}) {
-  if (provider === 'mail') return {id: 'mail-account-1', limit: 300, windowMs: 60000};
-  return null;
+  if (provider !== 'mail') return null;
+  return [
+    {scope: 'owner', limit: 20, windowMs: 60000},
+    {scope: 'tenant', limit: 100, windowMs: 60000},
+    {scope: 'account', id: 'mail-account-1', limit: 1000, windowMs: 60000}
+  ];
 }
 ```
 
-Use a stable account ID across credential rotations. The ID alone selects
-the shared partition. Return `null` explicitly for unpooled credentials.
-Limits and durations must be positive safe integers. Every writer sharing
-the account must use the same store, physical prefix, clock basis, mapping
-and policy. A different policy on an existing ID fails with `QUOTA_MISMATCH`.
-Credential and owner limits still apply. An accepted start also writes a
-private charge in the same transaction. Replays reuse the start. After a
-shared rate rejection, automatic retry waits the configured window.
-`await host.checkSharedQuotas()` checks that private inventory. Charges
-remain stored for audit. The engine cannot count activity outside this store.
+Return one rule, an array of distinct rules or `null` for no extra charges.
+The default scope is `account`, which requires a stable account ID. The
+engine derives tenant and owner from the stored effect. In these two scopes
+an optional ID separates independent budgets, such as mail and payments.
+Omitting it combines all credentials to which the rule applies. Account
+mapping stays with the operator because different keys may share a contract.
+
+All limits and durations must be positive safe integers. Writers sharing
+a quota need the same store, physical prefix, clock basis, mapping and policy.
+A different policy on an existing partition fails with `QUOTA_MISMATCH`.
+Every start also checks the credential revision and its optional owner
+limit. All charges commit with the attempt or roll back together. Replaying
+a start adds no charge. A rate rejection defers automatic retry by the
+rejected window. `await host.checkSharedQuotas()` audits the private
+inventory. Charges remain stored. Activity outside the store is invisible.
 
 Provider calls execute outside transactions. Immutable accepted/rejected/unknown/
 fenced-absent facts retain the original operation, attempt and observer epoch.
@@ -1354,9 +1433,12 @@ On shutdown await `host.close()` and then close the caller-owned store.
 - A request, a populated candidate prefix or a catalog installation may
   open a tenant runtime. The host keeps at most `maxIdleTenants` idle
   runtimes (default 128, zero disables caching). `host.cache()` reports
-  `{runtimes,idle,maxIdleTenants}`. Requests, queue memberships, pending
-  signals, workers and active scans pin their runtime. For direct operator
-  work, use `await host.withTenant(id, async runtime => { ... })` to pin it
+  `{runtimes,idle,maxIdleTenants}`. Requests, executing workers and active
+  scans can pin their runtime. A queued group keeps a lightweight route
+  and its summary. A known route can refresh without configuring the
+  service again. Dispatch opens the runtime on demand and checks its
+  restore fence and route. Keep routing stable for the life of the host.
+  For direct operator work, use `await host.withTenant(id, async runtime => { ... })` to pin it
   until the callback settles. After eviction, a new runtime cannot resume old
   page handles. A retained `open` handle may still access the engine but loses
   local wakeups. Reopen after a restore.
@@ -1630,7 +1712,7 @@ raw engine command. Generic mutation sets trusted tenant/creation time/default o
 | `POST /v1/login` | `{username,password,operationId}` → opaque session |
 | `POST /v1/logout`, `/v1/password` | Existing identity inputs; Bearer required |
 | `POST /v1/mutate` | `{operationId,changes}`; puts accept only id/model/owner?/data |
-| `POST /v1/query` | `{kind,query,model?,cursor?}`; kind point/index/page/incoming/summary |
+| `POST /v1/query` | `{kind,query,model?,cursor?}`; kind point/index/page/distinct/incoming/summary |
 | `POST /v1/objects/begin`, `/finalize`, `/remove`, `/transfer` | Dedicated object inputs above |
 | `PUT /v1/objects/upload` | Bearer, `X-Upload-Grant`, octet-stream bytes |
 | `GET /v1/objects/:id`, `/:id/data` | Current-authority metadata or streamed bytes |

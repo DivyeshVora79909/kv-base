@@ -1,0 +1,124 @@
+{
+  "checkpoint": "Selective index backfills and lightweight queue registrations",
+  "date": "2026-12-13",
+  "baseRevision": "b7612c2d4190898f99682d79e843161c6e94b02a",
+  "runtime": {
+    "node": "v24.22.1",
+    "npm": "11.9.0",
+    "platform": "linux",
+    "arch": "x64"
+  },
+  "sourceIdentity": {
+    "revision": "b7612c2d4190898f99682d79e843161c6e94b02a+verified-worktree",
+    "sourceHash": "0d87a72ed715ca291c0278cc6facd0db4a6c3d04a4b92b06d1fb24c76c0a4d83",
+    "lockHash": "d12b9b2e3c0f04faf380c321a41c8e10a189f1f1fe8411d4c7bb92899cce4599",
+    "catalogIdentity": "514a7b9136246e1df9c9ba1f50703d1a98a1a48fc0eef2f09e280fafae8c22c3"
+  },
+  "gitTrees": {
+    "src": "723196a073b493dc49c800ca4283127dd97b747f",
+    "examples": "0405edea7da0bd9a207755d85ec918af7524f029",
+    "test": "3f600eacbadd41b8823706efac0c0f275cce2f77"
+  },
+  "native": {
+    "server": "FoundationDB 7.3 (v7.3.81)\nsource version d40f65d20e4ac102c788e9bdec4160c1c1306dd3\nprotocol fdb00b073000000",
+    "cli": "FoundationDB CLI 7.3 (v7.3.81)\nsource version d40f65d20e4ac102c788e9bdec4160c1c1306dd3\nprotocol fdb00b073000000"
+  },
+  "tests": {
+    "total": 713,
+    "passed": 713,
+    "failed": 0,
+    "skipped": 0,
+    "cancelled": 0
+  },
+  "commands": [
+    "node test/helpers/verified-environment.mjs",
+    "npm test -- --test-reporter=spec (the helper uses an isolated FoundationDB server and verifies the installed package)",
+    "git diff --cached --check",
+    "base=$(mktemp -d)",
+    "git archive b7612c2 src | tar -x -C \"$base\"",
+    "ln -s \"$PWD/node_modules\" \"$base/node_modules\"",
+    "KV_BASE_BENCH_MODULE=\"$base/src/index.mjs\" node test/benchmarks/extension.mjs",
+    "node test/benchmarks/extension.mjs"
+  ],
+  "measurements": {
+    "before": [
+      {
+        "experiment": "sixth",
+        "size": 4096,
+        "mode": "generation",
+        "elapsedMs": 6547,
+        "transactions": 2,
+        "writes": 53263,
+        "maxWritesPerTransaction": 28681,
+        "priorNodesTouched": 20480,
+        "check": {
+          "sources": 4096,
+          "trees": 6,
+          "occurrences": 24576,
+          "references": 0,
+          "claims": 0
+        }
+      },
+      {
+        "experiment": "active-queues",
+        "size": 256,
+        "cold": {
+          "runtimes": 256,
+          "idle": 0,
+          "maxIdleTenants": 8
+        },
+        "opens": 256,
+        "repairs": 0,
+        "dispatched": 4,
+        "remaining": {
+          "runtimes": 256,
+          "idle": 4,
+          "maxIdleTenants": 8
+        }
+      }
+    ],
+    "after": [
+      {
+        "experiment": "sixth",
+        "size": 4096,
+        "mode": "paged",
+        "elapsedMs": 1827,
+        "transactions": 35,
+        "writes": 16204,
+        "maxWritesPerTransaction": 778,
+        "priorNodesTouched": 0,
+        "check": {
+          "sources": 4096,
+          "trees": 6,
+          "occurrences": 24576,
+          "references": 0,
+          "claims": 0
+        }
+      },
+      {
+        "experiment": "active-queues",
+        "size": 256,
+        "cold": {
+          "runtimes": 8,
+          "idle": 8,
+          "maxIdleTenants": 8
+        },
+        "opens": 256,
+        "repairs": 0,
+        "dispatched": 4,
+        "remaining": {
+          "runtimes": 8,
+          "idle": 8,
+          "maxIdleTenants": 8
+        }
+      }
+    ]
+  },
+  "limits": [
+    "One local SQLite run per revision, 4096 records and five existing orderings. Elapsed time includes maintenance through activation and any automatic retirement. The independent final audit is outside that timer. Writes are logical set and delete calls. Transactions count writable callbacks.",
+    "The new ordering requires scanning tenant source keys and exclusive maintenance for that tenant. Changing existing indexes or adding historical windows still requires a bounded transaction. Replacing indexes in a catalog with calculations may require full replay.",
+    "Recovery tests inject failures and simulate an unavailable writer after a committed page. No distributed production failover was measured.",
+    "The second experiment counts cached host runtimes for 256 real SQLite tenants. Initial discovery still configures populated tenants. Cache counts do not measure heap size. Explicit scheduler subscriptions still retain user-supplied engines.",
+    "The public distinct reader requires compatible leading fields of a single owner-readable index. Shared external quotas require trusted mapping. No live provider or million-tenant throughput was tested."
+  ]
+}

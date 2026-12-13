@@ -8,7 +8,7 @@ import { canonical, decodeDomain, fail } from './values.mjs';
 
 // The tenant host can hand over an already-read header in a complete discovery pass.
 export const scannedRoot = Symbol('scanned root');
-export const retainGroup = Symbol('retain group runtime');
+export const knownRoot = Symbol('known queue route');
 const positive = n => Number.isSafeInteger(n) && n > 0;
 const invalid = () => fail('INVALID_SCHEDULE', 'Invalid root schedule or budget');
 const maxTimer = 2147483647;
@@ -22,11 +22,10 @@ function subscription({
   priority = 0,
   due = 'nextDue',
   [scannedRoot]: header,
-  [retainGroup]: retain,
 } = {}) {
   if (
-    typeof engine?.subscribeIndex !== 'function' ||
-    typeof engine.read !== 'function' ||
+    (header === undefined && typeof engine?.subscribeIndex !== 'function') ||
+    typeof engine?.read !== 'function' ||
     typeof run !== 'function' ||
     !Number.isSafeInteger(priority)
   )
@@ -36,11 +35,10 @@ function subscription({
   const minimum = contract.aggregates[due];
   if (minimum?.monoid !== 'min' || contract.inputs[minimum.input] !== 'integer') invalid();
   const values = decodeDomain(contract.partition, partition),
-    id = canonical([engine.tenant, view, values]);
+    id = rootKey(engine.catalog, { tenant: engine.tenant, view, partition: values });
   return {
     id,
     engine,
-    retain,
     sparse: header !== undefined,
     header,
     index: signature,
@@ -147,10 +145,7 @@ export function createRootScheduler({
     groups.delete(group.id);
     dirty.delete(group);
     fixed.delete(group);
-    if (group.sparse) {
-      group.release?.();
-      return;
-    }
+    if (group.sparse) return;
     const views = watches.get(engine),
       watch = views.get(view);
     if (!--watch.users) {
@@ -168,7 +163,7 @@ export function createRootScheduler({
     const views = watches.get(engine) ?? new Map();
     if (!views.has(view)) {
       const unsubscribe = engine.subscribeIndex(index, key => {
-        const current = groups.get(canonical([engine.tenant, view, key]));
+        const current = groups.get(rootKey(engine.catalog, { tenant: engine.tenant, view, partition: key }));
         if (current?.engine === engine) mark(current);
       });
       if (typeof unsubscribe !== 'function') invalid();
@@ -183,7 +178,6 @@ export function createRootScheduler({
       for (const group of entries) {
         if (groups.has(group.id)) invalid();
         if (!group.sparse) watch(group);
-        else group.release = group.retain?.();
         group.source = String(++sequence);
         group.discovered = discovered;
         if (!discovered) fixed.add(group);
@@ -206,7 +200,7 @@ export function createRootScheduler({
     if (
       old &&
       (!old.discovered ||
-        old.engine !== group.engine ||
+        (old.sparse ? old.engine.read !== group.engine.read : old.engine !== group.engine) ||
         old.sparse !== group.sparse ||
         old.priority !== group.priority ||
         old.resource !== group.resource ||
@@ -241,7 +235,6 @@ export function createRootScheduler({
         group.seen = pass.id;
         dirty.delete(group);
         // A hint predating this walk is covered by the newer observation.
-        notices.get(group.id)?.release?.();
         notices.delete(group.id);
       } else maintenance.supersede(group.id);
     }
@@ -331,11 +324,7 @@ export function createRootScheduler({
         notices.delete(id);
         if (page.length === reconcileBatchSize) break;
       }
-      try {
-        for (const { group } of accept(page.map(item => item.hint))) dirty.add(group);
-      } finally {
-        for (const item of page) item.release?.();
-      }
+      for (const { group } of accept(page)) dirty.add(group);
     }
     const batch = selected ?? [];
     if (!selected) {
@@ -383,7 +372,7 @@ export function createRootScheduler({
     const hint = { ...entry, [scannedRoot]: null },
       id = subscription(hint).id;
     maintenance.supersede(id);
-    if (!notices.has(id)) notices.set(id, { hint, release: entry[retainGroup]?.() });
+    notices.set(id, hint);
     wake();
   }
 
@@ -479,11 +468,10 @@ export function createRootScheduler({
     });
   }
   function launch(group, jobs) {
-    const release = group.retain?.();
     reserved += jobs;
     const outcome = { tenant: group.engine.tenant, resource: group.resource };
     const task = Promise.resolve()
-      .then(() => group.run({ maxJobs: jobs }))
+      .then(() => (group.sparse ? group.run({ maxJobs: jobs }, group) : group.run({ maxJobs: jobs })))
       .then(
         result => {
           group.failures = 0;
@@ -501,7 +489,6 @@ export function createRootScheduler({
         },
       )
       .finally(() => {
-        release?.();
         reserved -= jobs;
         active.delete(group.id);
         group.ran = true;
@@ -652,7 +639,6 @@ export function createRootScheduler({
     return (stopping = Promise.all([chain, maintenance.stop()]).then(async () => {
       for (const group of groups.values()) detach(group);
       await Promise.allSettled([...active.values()]);
-      for (const item of notices.values()) item.release?.();
       notices.clear();
       indexes.close();
     }));
@@ -664,6 +650,23 @@ export function createRootScheduler({
     announce,
     dispatch,
     [scannedRoot]: notify,
+    [knownRoot](id, header) {
+      const hint = notices.get(id);
+      if (hint) return { ...hint, [scannedRoot]: header };
+      const group = groups.get(id);
+      if (!group?.sparse) return;
+      const { engine, index, scope, resource, due, priority, run } = group;
+      return {
+        engine,
+        index,
+        partition: scope.partition,
+        resource,
+        due,
+        priority: Number(priority),
+        run,
+        [scannedRoot]: header,
+      };
+    },
     reconcile,
     progress,
     flush,

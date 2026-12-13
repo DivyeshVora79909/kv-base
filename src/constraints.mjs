@@ -128,7 +128,11 @@ export async function checkWindows(tx, catalog, entries) {
       for (const [duration, max] of times.get(at).caps) {
         const range = { lower: { value: [at - duration], inclusive: false }, upper: { value: [at] } };
         const result = await treeAggregate(tx, catalog, target, range);
-        if (result[aggregate] > max) fail('RATE_LIMIT', 'Window limit exceeded');
+        if (result[aggregate] > max) {
+          const error = Object.assign(Error('Window limit exceeded'), { code: 'RATE_LIMIT' });
+          if (duration <= BigInt(Number.MAX_SAFE_INTEGER)) error.retryMs = Number(duration);
+          throw error;
+        }
       }
   }
 }

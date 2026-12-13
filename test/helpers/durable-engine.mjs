@@ -1,3 +1,4 @@
+import {added,extended} from './ordering-extension.mjs';
 import { intent,externalKey } from '../effects-fixture.mjs';
 import { createKeyring,createTenantHost, effectModels, messagingOperations,acceptEffectInTransaction } from '../../src/index.mjs';
 import { reportCatalog,reportQueues,enrollment } from '../../examples/reports.mjs';
@@ -13,6 +14,111 @@ import { causalDefinition, causalCalculations, causalDiamond, causalOutput } fro
 
 export function registerDurableEngineConformance(name, database) {
 const put = record => ({ type: 'put', record });
+test(
+  name + ': paged ordering build preserves old indexes, rolls back and resumes after lost progress',
+  async t => {
+    const store = await (await database(t))(),
+      tenant = bulkTenant;
+    t.after(() => store.close());
+    const old = createEngine({ store, catalog: bulkCatalog, tenant });
+    const rows = Array.from({ length: 43 }, (_, i) => entry(i, i % 5 ? 'a' : 'b', i % 9));
+    await old.mutate(rows.map(put));
+    await old.rebuild();
+    const snapshot = () => store.read(tx => tx.scan());
+    const prior = await snapshot();
+    const written = new Set(),
+      scans = [];
+    let drop = false;
+    const wrapped = {
+      ...store,
+      transact: (fn, options) => {
+        if (drop) throw Error('writer unavailable');
+        return store.transact(
+          tx =>
+            fn({
+              ...tx,
+              scan: spec => {
+                scans.push(spec);
+                return tx.scan(spec);
+              },
+              set: (key, value) => {
+                written.add(key);
+                return tx.set(key, value);
+              },
+              delete: key => {
+                written.add(key);
+                return tx.delete(key);
+              },
+            }),
+          options,
+        );
+      },
+    };
+    const next = createEngine({ store: wrapped, catalog: extended, tenant, limits: { maxSources: 7 } });
+    assert.deepEqual(next.planBackfill(bulkCatalog), { mode: 'paged', indexes: [added] });
+    const options = { fromCatalog: bulkCatalog, batchSize: 6 };
+    await assert.rejects(
+      next.rebuild({
+        ...options,
+        beforeCommit() {
+          throw Error('fault');
+        },
+      }),
+      /fault/,
+    );
+    assert.deepEqual(await snapshot(), prior);
+    await assert.rejects(
+      next.rebuild({
+        ...options,
+        onProgress: async ({ batches }) => {
+          if (batches !== 2) return;
+          await assert.rejects(old.mutate([put(entry(100))]), { code: 'CATALOG_MISMATCH' });
+          await assert.rejects(next.check(), { code: 'CATALOG_MISMATCH' });
+          await assert.rejects(next.rebuild(options), { code: 'BACKFILL_PENDING' });
+          drop = true;
+          throw Error('lost process');
+        },
+      }),
+      /writer unavailable/,
+    );
+    drop = false;
+    const progress = [];
+    const result = await next.rebuild({
+      ...options,
+      recovery: 'resume',
+      onProgress: p => progress.push(p.sources),
+    });
+    assert.deepEqual(progress, [18, 24, 30, 36, 42, 43]);
+    assert.equal(result.mode, 'paged');
+    assert.equal(result.generation, 1);
+    assert.equal(result.batches, 8);
+    assert.deepEqual(result.publicationCheck, { sources: 43, trees: 2, occurrences: 43 });
+    const unchanged = prior.filter(
+      ({ key }) => !['engine/', 'catalog/', 'definitions/'].some(prefix => key.startsWith(prefix)),
+    );
+    assert.ok(unchanged.length > 100);
+    assert.ok(unchanged.every(row => !written.has(row.key)));
+    assert.ok(scans.every(scan => scan.limit <= 6));
+    const b = createEngine({ store, tenant, catalog: extended });
+    assert.equal((await b.check()).occurrences, 129);
+    await assert.rejects(
+      old.read(() => null),
+      { code: 'CATALOG_MISMATCH' },
+    );
+    await b.mutate([put(entry(6, 'b', -11)), { type: 'delete', id: '7' }]);
+    assert.equal((await b.check()).occurrences, 126);
+    const page = await b.window({ index: added, partition: ['a'], limit: 50 });
+    assert.deepEqual(
+      page.occurrences.map(o => o.sourceId),
+      rows
+        .filter(r => r.data.group === 'a' && !['6', '7'].includes(r.id))
+        .sort((a, b) => +a.data.tie - +b.data.tie || +a.data.at - +b.data.at || (a.id < b.id ? -1 : 1))
+        .map(r => r.id),
+    );
+  },
+);
+
+
 
 test(
   name + ': additive model, index and operation install preserves live generations and fences old writers',
@@ -176,7 +282,10 @@ test(
     }
     assert.deepEqual(await store.read(tx => tx.scan()), before);
     const result = await b.rebuild(options);
-    assert.equal(result.generation, 2);
+    assert.equal(result.mode, 'atomic');
+    assert.equal(result.indexes, 2);
+    assert.equal(result.generation, 1);
+    assert.equal((await b.inspect()).generation, 1);
     assert.equal(result.publicationCheck.sources, 2);
     const sum = index =>
       b.read(async tx => (await treeAggregate(tx, target, { tenant, index, partition: ['a'] })).sum);

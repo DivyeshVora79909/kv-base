@@ -55,38 +55,63 @@ export async function treeDistinct(tx, catalog, scopes, options) {
     if (metrics.reads > maxReads) fail('WORK_LIMIT', 'Distinct read budget exceeded');
     return tx.getMany(keys);
   }
+  const groups = fixed.map(scope => {
+    let stream;
+    return [
+      {
+        async next(before) {
+          stream ??= await createOrderedStream(catalog, scope, {}, fetch);
+          metrics.seeks++;
+          return stream.next(before);
+        },
+      },
+    ];
+  });
+  await intersectPrefixes(groups, domain, range, limit, 32, value => values.push(value));
+  return { values, metrics };
+}
+
+// Each requested partition can have several authorized owner streams.
+// Take their union within the partition and intersect across partitions.
+// A head beyond the current cut is retained until the other streams catch up.
+export async function intersectPrefixes(groups, domain, range, limit, batchSize, output) {
   const compare = (a, b) => compareDomain(domain, a, b);
-  const prefix = node => node.order.slice(0, prefixLength);
-  const group = fixed.map(scope => ({ scope }));
-  let pending = group,
-    lower = range.lower;
-  async function advance(item) {
-    item.stream ??= await createOrderedStream(catalog, item.scope, {}, fetch);
-    metrics.seeks++;
-    const node = await item.stream.next(
-      lower && (node => belowRange(domain, { order: prefix(node) }, { lower })),
+  const prefix = node => node.order.slice(0, domain.length);
+  const items = groups.flat();
+  let lower = range.lower;
+  for (let count = 0; count < limit; ) {
+    const before = lower && (node => belowRange(domain, { order: prefix(node) }, { lower }));
+    const pending = items.filter(
+      item => !Object.hasOwn(item, 'head') || (item.head && before && before(item.head)),
     );
-    item.value = node && prefix(node);
-  }
-  while (values.length < limit) {
-    for (let i = 0; i < pending.length; i += 32) {
-      const results = await Promise.allSettled(pending.slice(i, i + 32).map(advance));
-      const error = results.find(result => result.status === 'rejected');
+    for (let i = 0; i < pending.length; i += batchSize) {
+      const results = await Promise.allSettled(
+        pending.slice(i, i + batchSize).map(async item => {
+          item.head = await item.next(before);
+        }),
+      );
+      const error = results.find(r => r.status === 'rejected');
       if (error) throw error.reason;
     }
-    if (pending.some(item => !item.value)) break;
-    let largest = group[0].value;
-    for (const { value } of group) if (compare(value, largest) > 0) largest = value;
-    if (aboveRange(domain, { order: largest }, range)) break;
-    pending = group.filter(item => compare(item.value, largest) < 0);
-    if (pending.length) lower = { value: largest };
-    else {
-      values.push(largest);
-      lower = { value: largest, inclusive: false };
-      pending = group;
+    let largest,
+      aligned = true;
+    for (const group of groups) {
+      let first;
+      for (const { head } of group)
+        if (head) {
+          const value = prefix(head);
+          if (!first || compare(value, first) < 0) first = value;
+        }
+      if (!first || aboveRange(domain, { order: first }, range)) return;
+      if (largest && compare(largest, first) !== 0) aligned = false;
+      if (!largest || compare(first, largest) > 0) largest = first;
     }
+    if (aligned) {
+      output(largest);
+      count++;
+    }
+    lower = { value: largest, inclusive: !aligned };
   }
-  return { values, metrics };
 }
 
 /** Privileged raw occurrences. Use one read-only transaction for all composed windows.
@@ -99,7 +124,7 @@ export function treeReadWindow(tx, catalog, scope, options) {
 
 // The private page control collects the partition revision and a one-row
 // lookahead. Neither the lookahead nor its bytes count as disclosed output.
-export function readWindow(tx, catalog, scope, options, page) {
+export function readWindow(tx, catalog, scope, options, page, inspect) {
   scope = normalizeScope(catalog, scope);
   fields(options, ['ranks', 'range', 'limits']);
   fields(options.limits, ['maxNodes', 'maxBatches', 'maxBytes', 'maxOutput', 'batchKeys']);
@@ -222,6 +247,7 @@ export function readWindow(tx, catalog, scope, options, page) {
         const rank = item.offset + (l?.size ?? 0);
         if (!natural(rank) || rank >= total) corrupt();
         if (rank >= start && rank < stop && !belowRange(domain, n, range) && !aboveRange(domain, n, range)) {
+          inspect?.(n,l,r,rank,header.head===item.token);
           if (page && rank===start+page.limit) {
             page.more=true;
           } else {

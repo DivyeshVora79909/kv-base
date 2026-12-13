@@ -94,15 +94,24 @@ export async function writeCatalog(tx, catalog, tenant, current = initialGenerat
   await tx.set(activeGenerationKey(catalog, tenant), { ...current, catalog: catalog.identity });
 }
 
+function includesDefinitions(entries, previous, changed) {
+  for (const page of previous.pages)
+    for (const [key,digest] of Object.entries(page))
+      if (!changed?.has(key) && entries[key] !== digest) return false;
+  return true;
+}
+
 // Only additive index changes can pass this gate. The caller supplies the
 // prepared source catalog so that no second copy of the schemas is stored.
-function extendsIndexes(previous, next) {
+export function metadataOnly(previous, next) {
   if (
     !previous?.compiled ||
     previous.storageId !== next.storageId ||
     fingerprint(previous.manifest) !== previous.identity
   )
     mismatch();
+  const entries = Object.assign({}, ...next.manifest.pages);
+  if (includesDefinitions(entries, previous.manifest)) return true;
   const changed = new Set();
   function subset(before, after) {
     for (const [name, value] of Object.entries(before))
@@ -133,22 +142,27 @@ function extendsIndexes(previous, next) {
   }
   for (const view of Object.keys(previous.indexes)) changed.add(fingerprint(['index', view]));
   // Registered implementation versions and operation schemas are immutable.
-  const entries = Object.assign({}, ...next.manifest.pages);
-  for (const page of previous.manifest.pages)
-    for (const [key, digest] of Object.entries(page))
-      if (!changed.has(key) && entries[key] !== digest) mismatch();
+  if (!includesDefinitions(entries, previous.manifest, changed)) mismatch();
+  return false;
 }
 
-export async function backfillGeneration(tx, tenant, previous, next) {
-  extendsIndexes(previous, next);
+// Structural compatibility is checked by indexPlan before opening the transaction.
+export async function backfillGeneration(tx, tenant, previous, next, owner) {
   const [revision, first, current] = await tx.getMany([
     catalogKey(tenant),
     definitionsKey(tenant),
     activeGenerationKey(next, tenant),
   ]);
-  if (revision !== previous.identity || !validGeneration(current, revision)) mismatch();
+  const match =
+    owner === undefined
+      ? revision === previous.identity
+      : revision?.kind === 'index-backfill' &&
+        revision.from === previous.identity &&
+        revision.to === next.identity &&
+        revision.owner === owner;
+  if (!match || !validGeneration(current, previous.identity)) mismatch();
   const installed = await readManifest(tx, tenant, first, previous.manifest.pages.length);
-  if (!installed || fingerprint(installed) !== revision) mismatch();
+  if (!installed || fingerprint(installed) !== previous.identity) mismatch();
   return current;
 }
 
@@ -180,8 +194,7 @@ export async function installCatalog(store, catalog, tenant, { beforeCommit, exi
         )
           mismatch();
         const next = Object.assign({}, ...catalog.manifest.pages);
-        for (const page of previous.pages)
-          for (const [name, digest] of Object.entries(page)) if (next[name] !== digest) mismatch();
+        if (!includesDefinitions(next, previous)) mismatch();
       }
       await writeCatalog(tx, catalog, tenant, current);
       return { changed: true };

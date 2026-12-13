@@ -1,3 +1,4 @@
+import { intersectPrefixes } from './read-window.mjs';
 import { minHeap } from './min-heap.mjs';
 import { resolveRequestAuthority, permits, permitsRecord } from './authority.mjs';
 import { discloseSource } from './disclosure.mjs';
@@ -277,6 +278,105 @@ async function chooseIndex(catalog, scope, model, query, meter, pinned) {
   return { index: signature, components, partition: values.filter((_, i) => i !== plan.ownerPartition), fetch };
 }
 
+async function allowedOccurrence(catalog, scope, query, plan, partition, node, meter) {
+  meter.charge('candidates');
+  let validatedSource;
+  const fetchSource = async keys => {
+    const values = await meter.fetch(keys, false);
+    const sourcePosition = keys.indexOf(sourceKey(scope.tenant, node.sourceId));
+    if (sourcePosition !== -1) validatedSource = values[sourcePosition];
+    return values;
+  };
+  const record = await discloseSource(catalog, scope, node.sourceId, fetchSource, {
+    occurrence: { ...node, view: plan.view, partition },
+  });
+  // Every candidate is validated against complete source facts before model,
+  // membership and permission filters. Other contributors share this stream.
+  if (validatedSource.model !== query.model || !own(plan.slots, node.slot)) return;
+  if (validatedSource.owner !== partition[plan.ownerPartition]) corrupt();
+  if (!record) corrupt();
+  if (
+    query.where &&
+    Object.entries(query.where).some(
+      ([field, value]) => !own(record.data, field) || record.data[field] !== value,
+    )
+  )
+    return;
+  return record;
+}
+
+/** Distinct visible order prefixes for one model in one or more partitions. */
+export async function readDistinctAuthorized(store, catalog, requestContext, requestQuery, options = {}) {
+  const { context, query, limits } = prepare(requestContext, requestQuery, options, [
+    'model',
+    'index',
+    'partitions',
+    'prefixLength',
+    'range',
+    'limit',
+  ]);
+  const { partitions, prefixLength, limit } = query;
+  if (!Array.isArray(partitions) || !partitions.length || !natural(prefixLength) || !prefixLength) invalid();
+  return store.read(async tx => {
+    const meter = work(tx, limits);
+    const scope = await authority(tx, catalog, context, limits, meter, limits.maxDiscovery);
+    const model = resource(catalog, scope, query.model);
+    const { view, contract } = resolveIndex(catalog, query.index);
+    const plan = model.ownerPlans[view];
+    if (!plan || prefixLength > contract.order.length) invalid();
+    // A readable child never grants visibility into a parent's order fields.
+    for (const binding of model.memberships) {
+      if (binding.view !== view || !own(plan.slots, binding.slot)) continue;
+      if (
+        [...binding.partition, ...binding.order.slice(0, prefixLength)].some(
+          s => s.path || s.field === 'redacted',
+        )
+      )
+        invalid();
+    }
+    const domain = contract.order.slice(0, prefixLength);
+    const range = normalizeRange(domain, query.range);
+    if (range.lower?.sourceId !== undefined || range.upper?.sourceId !== undefined) invalid();
+    const groups = partitions.map(values => {
+      if (!Array.isArray(values) || values.length !== contract.partition.length - 1) invalid();
+      let offset = 0;
+      const base = contract.partition.map((type, i) =>
+        i === plan.ownerPartition ? null : decodeDomain(type, values[offset++]),
+      );
+      meter.charge('streams', scope.accessible.length);
+      meter.charge('discovery', scope.accessible.length);
+      return scope.accessible.map(owner => {
+        const partition = [...base];
+        partition[plan.ownerPartition] = owner;
+        let stream;
+        return {
+          async next(before) {
+            if (stream) meter.charge('refills');
+            stream ??= await createOrderedStream(
+              catalog,
+              { tenant: scope.tenant, view, partition },
+              {},
+              meter.fetch,
+            );
+            for (;;) {
+              const node = await stream.next(before);
+              if (!node) return;
+              if (await allowedOccurrence(catalog, scope, query, plan, partition, node, meter)) return node;
+            }
+          },
+        };
+      });
+    });
+    const values = [];
+    await intersectPrefixes(groups, domain, range, limit, limits.batchSize, value => {
+      meter.output(value);
+      values.push(value);
+    });
+    if (limits.onMetrics) await limits.onMetrics(structuredClone(meter.metrics));
+    return { values };
+  });
+}
+
 /** Same-snapshot owner merge. Heads and iterator paths survive each heap pop;
  * no cross-request continuation or visible rank is implied. */
 export async function readAuthorized(store, catalog, context, query, options = {}) {
@@ -314,23 +414,8 @@ export async function mergeAuthorized(tx, catalog, requestContext, requestQuery,
     for (;;) {
       const node = await item.stream.next();
       if (!node) return;
-      meter.charge('candidates');
-      let validatedSource;
-      const fetchSource = async keys => {
-        const values = await meter.fetch(keys, false);
-        const sourcePosition = keys.indexOf(sourceKey(scope.tenant, node.sourceId));
-        if (sourcePosition !== -1) validatedSource = values[sourcePosition];
-        return values;
-      };
-      const record = await discloseSource(catalog, scope, node.sourceId, fetchSource, {
-        occurrence: { ...node, view: plan.view, partition: item.partition },
-      });
-      // Every candidate is validated against complete source facts before model,
-      // membership and permission filters. Other contributors share this stream.
-      if (validatedSource.model !== query.model || !own(plan.slots, node.slot)) continue;
-      if (validatedSource.owner !== item.partition[plan.ownerPartition]) corrupt();
-      if (!record) corrupt();
-      if (query.where && Object.entries(query.where).some(([field,value])=>!own(record.data,field)||record.data[field]!==value)) continue;
+      const record=await allowedOccurrence(catalog,scope,query,plan,item.partition,node,meter);
+      if(!record)continue;
       push({ ...item, head: node, record });
       return;
     }

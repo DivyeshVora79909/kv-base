@@ -32,6 +32,10 @@ export function rootKey(catalog, scope) {
   return indexRootsPrefix(catalog,scope.tenant,view)+canonical(partition);
 }
 export const occurrenceToken = occurrence => canonical([occurrence.sourceId, occurrence.slot]);
+// Nodes encode [view, partition] as a canonical tuple. Keep the outer
+// array open at the comma so similarly named indexes cannot overlap.
+export const indexNodesPrefix = (catalog,tenant,view) =>
+  allNodesPrefix(catalog,tenant) + canonical([view]).slice(0,-2) + ',';
 export const nodeKey = (catalog, scope, token) => `${allNodesPrefix(catalog, scope.tenant)}${canonical(scopeParts(catalog, scope))}/${token}`;
 export const incomingPrefix = (catalog, tenant, targetId) => `${allIncomingPrefix(catalog, tenant)}${canonical(targetId)}/`;
 export const incomingKey = (catalog, tenant, targetId, occurrence) => `${incomingPrefix(catalog, tenant, targetId)}${canonical([occurrence.sourceId, occurrence.slot, occurrence.position])}`;

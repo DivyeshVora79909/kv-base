@@ -13,7 +13,7 @@ export { canonical, fingerprint, decodeDomain, compareDomain } from './values.mj
 
 export { treeReadWindow, treeDistinct } from './read-window.mjs';
 export { prepareAuthority, resolveAuthority, permits } from './authority.mjs';
-export { readAuthorized, readIncomingAuthorized, readPointAuthorized, readAnchorSummaryAuthorized, readAuthorizedInTransaction, readAnchorSummaryAuthorizedInTransaction } from './authorized-read.mjs';
+export { readAuthorized, readDistinctAuthorized, readIncomingAuthorized, readPointAuthorized, readAnchorSummaryAuthorized, readAuthorizedInTransaction, readAnchorSummaryAuthorizedInTransaction } from './authorized-read.mjs';
 export { mutateAuthorized, mutateAuthorizedInTransaction } from './authorized-mutate.mjs';
 export { createEngine } from './lifecycle.mjs';
 export { inspectEngine, populateAdaptive, runSeededWorkload } from './developer-tools.mjs';

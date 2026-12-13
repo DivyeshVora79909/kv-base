@@ -22,10 +22,14 @@ call. Clients never operate the queue or supply a grant.
 [Install independent additions](docs/api.md#adding-a-model-or-operation)
 without rewriting prior data. Existing projections must keep their meaning.
 Keep a full source reconstruction available for audits and rebuilds.
-Backfill additions to populated indexes explicitly and validate existing facts
-before activation. Seek by the last complete key. Check partition revisions
-by default or opt into a live view while retaining permission checks. A later component of a composite order can exclude
-whole branches when earlier components are fixed.
+Plan changes with `target.planBackfill(previousCatalog)`. Add a new ordering
+in bounded pages during tenant maintenance. Validate the new index against
+original facts before activation. Replace only affected indexes when safe.
+Retain full replay when changed ranges may affect generated outputs.
+
+Seek by the last complete key. Check partition revisions by default or opt
+into a live view while retaining permission checks. A later component of a
+composite order can exclude whole branches when earlier components are fixed.
 
 The [shared host](src/tenant-host.mjs) discovers tenants through the ordered
 keys of private Tenant records. The [authority store](src/authority-store.mjs)
@@ -86,8 +90,8 @@ fences, password checks and provider protocols remain server responsibilities.
 
 - A pending email, payment or file change is a typed fact. Its state, due
   time, priority, owner and credential are ordinary dimensions. Keep durable
-  queues separate by tenant and resource. Shared quotas legitimately share
-  a constraint. Unrelated tenants should never compete for a durable
+  queues separate by tenant and resource. Apply owner, tenant and shared
+  account limits in the same transaction using ordinary charge indexes. Unrelated tenants should never compete for a durable
   scheduling root.
 - After commit, refresh the affected root once. In memory, index those
   summaries globally, by resource and in other useful orders. Choose ready
@@ -96,7 +100,8 @@ fences, password checks and provider protocols remain server responsibilities.
 - A lost signal delays work. Serve requests while the first directory walk
   runs. Publish bounded batches from populated roots using the same AVL edits
   as live signals. Pace later walks and report partial coverage. Remove missing
-  roots only where the pass established absence. Keep idle tenant memory bounded.
+  roots only where the pass established absence. Retain the summary and a
+  compact route for each waiting group. Load a full runtime for execution.
 - Dispatch by priority among eligible groups. Use ordered prefix counts on the
   selected groups to size work without extrapolating a global due count.
   A worker must claim a lease and recheck the

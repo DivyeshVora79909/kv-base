@@ -1,5 +1,55 @@
 # Checkpoints and acceptance gates
 
+## Selective index backfills and lightweight queue registrations
+
+**Verified locally on 2026-12-13.** The installed package passed 713 tests
+on Node 24.22.1 with SQLite and isolated FoundationDB 7.3.81. Zero failures,
+skips or cancellations. See the [commands, measurements and source hashes](evidence/2026-12-13-selective-indexes.json).
+
+- A new independent model with its own index installed with a zero source
+  budget. Adding an ordering to existing records scanned source pages and
+  validated the new index before publication. Other tenants could commit
+  while the affected tenant was paused.
+- On both durable stores, a simulated outage interrupted a build after 12
+  of 43 records and prevented cleanup. Recovery resumed at the next page
+  of six. Both catalogs refused requests during maintenance. The original
+  data and index keys received no writes. Further checks covered cancellation,
+  a stale builder, corrupted candidate data, reference paths across pages
+  and ordinary edits after activation.
+- Replacing an existing index or validating historical rolling windows
+  still needs one bounded transaction. Changes to existing indexes in a
+  catalog with calculations conservatively use full replay. See the
+  [deployment procedure](api.md#adding-a-model-or-operation).
+- The shared host reopens handlers at dispatch and checks the restore fence.
+  A second directory walk reused the known routes. Owner, tenant and mapped
+  provider limits were tested together, including rollback on rejection.
+- Authorized distinct queries combine readable owners within each partition
+  before intersecting across partitions. Tests cover revocation, hidden
+  ordering values, read limits and authenticated HTTP. These queries use
+  leading fields from a single compatible index.
+
+### Local SQLite comparison with `b7612c2`
+
+One run of [the same workload](../test/benchmarks/extension.mjs) per revision
+added a sixth ordering to 4,096 records. Both independent final audits checked
+six trees and 24,576 entries. Timing includes activation and automatic
+retirement, and excludes the audit. Writes count logical sets and deletes.
+
+| Measurement | Previous | Selective |
+| --- | ---: | ---: |
+| Time to complete | 6,547 ms | 1,827 ms |
+| Writes to existing index nodes | 20,480 | 0 |
+| Total writes | 53,263 | 16,204 |
+| Largest write count in one transaction | 28,681 | 778 |
+| Write transactions | 2 | 35 |
+
+A separate run populated queues for 256 tenants with an idle cache limit
+of eight. Both hosts initially configured all 256 and dispatched four jobs.
+After discovery, the previous host retained 256 full runtimes and the new
+one retained eight. This measures cached objects only. Heap usage,
+million-tenant operation, production failover and live providers remain
+unverified by these experiments.
+
 ## Incremental scheduling and checked index backfill
 
 **Verified locally on 2026-12-13.** The installed package run passed 700

@@ -378,10 +378,14 @@ every configured resource and state. A cold tenant with an empty prefix
 and current catalog needs no provider setup.
 
 The listener accepts requests during the first walk. Idle runtimes share
-a bounded least-recently-used cache. Requests, active scans, live groups,
-pending hints and handlers keep their runtime and listeners alive. Memory
-still grows with the number of active tenants, memberships, projections
-and changed keys during a pass. Each scan lane holds at most one page
+a bounded least-recently-used cache. Requests, active scans and handlers
+can hold a runtime. The shared host keeps a compact route for each queued
+group. A common reader opens the current generation when needed. The
+scheduler can match a known key without constructing providers. Dispatch
+reacquires the tenant and verifies its incarnation and subscription before
+calling the worker. Explicit third-party registrations retain their supplied
+engine and callback. Memory still grows with memberships, projections and
+changed keys during a pass. Each scan lane holds at most one page
 of root headers. A generation change between pages invalidates that
 tenant's coverage. The durable directory remains the only tenant inventory.
 
@@ -425,8 +429,10 @@ in the index after delivery. A full audit uses sorted source rows and prefix
 sums. Separate commits can share a timestamp. Checking the smallest remaining
 allowance first verifies that at least one valid order exists. The snapshot
 cannot recover the actual order of those commits or past state transitions.
-A trusted account mapping can add a shared rolling window across credentials
-and tenants. The private account policy and charged starts use ordinary
+A trusted account mapping can add shared rolling windows across credentials
+and tenants. The stored effect supplies owner and tenant. The operator
+identifies any shared external account. One start can contribute to all
+three scopes, including separate durations and limits. The private account policy and charged starts use ordinary
 records with references and time indexes under one shared store prefix.
 Their changes commit or roll back with the attempt and per-tenant charges.
 Only writers in the same quota partition must coordinate for that limit.
@@ -527,10 +533,32 @@ stored manifest must match its fingerprint. Structural comparisons preserve
 every old model base, binding, role, ordering, summary and implementation
 version. Additional indexes, inputs, aggregates, validators and contributors
 run against all retained facts. Rebuild refuses changed source outputs.
-New semantics for existing data need an independent migration design.
+A new ordering occupies previously empty root and node prefixes. During
+maintenance the catalog revision key holds a durable source cursor and
+a unique builder token. Reads and writes through either engine reject.
+A page commits ordinary bulk AVL edits with its cursor. A replacement
+operator takes ownership transactionally. Every subsequent edit, cleanup
+step and publication checks the token. Only a successful verification
+replaces the fence with the new catalog revision. Cancellation deletes only
+the prefixes proved empty before this build and restores the old revision.
+
+Independent selectors count expected occurrences from source records.
+Rank windows check ordering, AVL shape, subtree summaries, source identity,
+membership and contributions. Root counts and physical node inventory must
+agree. Validators run on complete partitions. A lost build can resume from
+the last source cut and repeat verification. No second persistent directory
+or permanent lock key is needed.
+
+Changes to populated signatures and historical rolling windows use the
+adapter's single-transaction rollback and the flat source checker for
+affected trees. The planner compares slots as well as contributor IDs.
+These selective modes preserve the storage generation and unchanged root
+revisions. When an existing signature changes in a catalog with calculations,
+the conservative fallback is a complete generation replay. New semantics
+for existing data need an independent migration design.
 The lifecycle obligations below continue to constrain future migration/durable work.
 
-Lifecycle: `declared -> building -> checked -> active -> retired`. Initially pause
+Full generation lifecycle follows `declared -> building -> checked -> active -> retired`. Initially pause
 all writers, including workers, while building a candidate generation; readers retain
 the old catalog/snapshot. Build/fold/check from source, activate once, retain old data
 until admitted in-flight reads finish. Activation invalidates old-generation cursors;

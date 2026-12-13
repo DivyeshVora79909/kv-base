@@ -54,29 +54,10 @@ export function sourceOracle(prepared, records) {
       claimed.add(key);
       claims.push({ tenant: record.tenant, model: record.model, slot: unique.slot, values, sourceId: record.id });
     }
-    for (const binding of model.memberships ?? []) {
-      if (binding.when && !binding.when.in.some(value=>record.data[binding.when.field]===value)) continue;
-      const contractId = prepared.compiled.views[binding.view].contract;
-      const declaration = prepared.compiled.contracts[contractId];
-      const contract = prepared.contracts[contractId];
-      let missing = false;
-      const read = (selector, domain) => {
-        const selected = select(record, selector, sources, prepared.compiled.models);
-        if (!selected.present) { missing = true; return undefined; }
-        return decodeDomain(domain, selected.value);
-      };
-      const partition = binding.partition.map((selector, index) => read(selector, declaration.partition[index]));
-      const order = Array.isArray(declaration.order) ? binding.order.map((selector, index) => read(selector, declaration.order[index])) : read(binding.order, declaration.order), inputs = Object.create(null);
-      for (const [name, domain] of Object.entries(declaration.inputs)) inputs[name] = read(binding.inputs[name], domain);
-      if (missing) {
-        if (binding.onMissing === 'skip') continue;
-        reject('MISSING_PROJECTION', `Missing membership value ${binding.slot}`);
-      }
-      const contributions = Object.create(null);
-      for (const [name, aggregate] of Object.entries(declaration.aggregates)) contributions[name] = contract.aggregates[name].implementation.lift(inputs[aggregate.input]);
-      const key = canonical([record.tenant, binding.view, partition]);
-      if (!groups.has(key)) groups.set(key, { tenant: record.tenant, view: binding.view, partition, members: [] });
-      groups.get(key).members.push({ sourceId: record.id, slot: binding.slot, order, inputs, contributions });
+    for (const {view, partition, ...member} of oracleMembers(prepared,record,sources)){
+      const key = canonical([record.tenant, view, partition]);
+      if (!groups.has(key)) groups.set(key, { tenant: record.tenant, view, partition, members: [] });
+      groups.get(key).members.push(member);
     }
   }
   const trees = [...groups.values()];
@@ -94,4 +75,31 @@ export function sourceOracle(prepared, records) {
   references.sort((a, b) => textCompare(a.tenant, b.tenant) || textCompare(a.sourceId, b.sourceId) || textCompare(a.slot, b.slot) || a.position - b.position);
   claims.sort((a, b) => textCompare(a.tenant, b.tenant) || textCompare(a.model, b.model) || textCompare(a.slot, b.slot) || textCompare(a.sourceId, b.sourceId));
   return { trees, references, claims };
+}
+
+// Shared by the full audit and bounded checks on newly populated indexes.
+export function* oracleMembers(prepared, record, sources) {
+  const model=prepared.compiled.models[record.model];
+  for (const binding of model.memberships ?? []) {
+    if (binding.when && !binding.when.in.some(value=>record.data[binding.when.field]===value)) continue;
+    const contractId = prepared.compiled.views[binding.view].contract;
+    const declaration = prepared.compiled.contracts[contractId];
+    const contract = prepared.contracts[contractId];
+    let missing = false;
+    const read = (selector, domain) => {
+      const selected = select(record, selector, sources, prepared.compiled.models);
+      if (!selected.present) { missing = true; return undefined; }
+      return decodeDomain(domain, selected.value);
+    };
+    const partition = binding.partition.map((selector, index) => read(selector, declaration.partition[index]));
+    const order = Array.isArray(declaration.order) ? binding.order.map((selector, index) => read(selector, declaration.order[index])) : read(binding.order, declaration.order), inputs = Object.create(null);
+    for (const [name, domain] of Object.entries(declaration.inputs)) inputs[name] = read(binding.inputs[name], domain);
+    if (missing) {
+      if (binding.onMissing === 'skip') continue;
+      reject('MISSING_PROJECTION', `Missing membership value ${binding.slot}`);
+    }
+    const contributions = Object.create(null);
+    for (const [name, aggregate] of Object.entries(declaration.aggregates)) contributions[name] = contract.aggregates[name].implementation.lift(inputs[aggregate.input]);
+    yield {view:binding.view, partition, sourceId:record.id,slot:binding.slot,order,inputs,contributions};
+  }
 }

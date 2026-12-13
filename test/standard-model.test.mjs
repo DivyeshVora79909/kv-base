@@ -167,7 +167,7 @@ test('catalog rejects incomplete charge indexes, bad state rules and unsafe HTTP
   }
 });
 
-test('an added rolling constraint checks historical charges before publishing a new generation', async () => {
+test('an added rolling constraint checks historical charges before publishing the new catalog', async () => {
   const raw = definition();
   delete raw.models.Charge.indexes;
   delete raw.models.Charge.memberships;
@@ -183,4 +183,47 @@ test('an added rolling constraint checks historical charges before publishing a 
   await next.rebuild({ fromCatalog: previous });
   await assert.rejects(next.mutate([put(charge('later', 10, 1))]), { code: 'RATE_LIMIT' });
   assert.equal((await next.check()).sources, 2);
+});
+
+test('account, tenant and owner windows all constrain one transaction across credentials', async () => {
+  const { chargeSharedQuota, checkSharedQuotas } = await import('../src/shared-quota.mjs');
+  const store = createMemoryStore();
+  const rules = ({ credentialId }) => [
+    { id: credentialId, limit: 2, windowMs: 30 },
+    { scope: 'tenant', limit: 2, windowMs: 20 },
+    { scope: 'owner', limit: 1, windowMs: 10 },
+  ];
+  let sequence = 0;
+  const start = (tenant, owner, credentialId, now, policy = rules) =>
+    store.transact(async tx => {
+      await tx.set('attempt', ++sequence);
+      await chargeSharedQuota(
+        tx,
+        policy,
+        { tenant, owner, data: { provider: 'mail', credentialId } },
+        String(sequence),
+        now,
+      );
+    });
+  const rejected = async (args, retryMs) => {
+    const before = await store.read(tx => tx.scan());
+    await assert.rejects(start(...args), { code: 'RATE_LIMIT', retryMs });
+    assert.deepEqual(await store.read(tx => tx.scan()), before);
+  };
+  await start('a', 'u', 'provider1', 1);
+  await rejected(['a', 'u', 'provider2', 1], 10);
+  await start('a', 'v', 'provider2', 1);
+  await rejected(['a', 'w', 'provider3', 1], 20);
+  await start('b', 'u', 'provider1', 1);
+  await rejected(['c', 'u', 'provider1', 1], 30);
+  await start('a', 'u', 'provider2', 21);
+  await start('c', 'u', 'provider1', 31);
+  await assert.rejects(
+    start('a', 'u', 'p', 40, () => [
+      ...rules({ credentialId: 'p' }),
+      { scope: 'tenant', limit: 4, windowMs: 30 },
+    ]),
+    { code: 'INVALID_QUOTA' },
+  );
+  assert.equal((await checkSharedQuotas(store)).occurrences, 15);
 });

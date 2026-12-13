@@ -8,7 +8,7 @@ import { createWebhookInbox } from './webhooks.mjs';
 import { httpListener, serviceHandler } from './service.mjs';
 import { checkStore } from './check.mjs';
 import { discoveryPage } from './reconciliation.mjs';
-import { createRootScheduler, scannedRoot, retainGroup, validateSubscriptions } from './root-scheduler.mjs';
+import { createRootScheduler, scannedRoot, knownRoot, validateSubscriptions } from './root-scheduler.mjs';
 import { mutateInTransaction } from './mutate.mjs';
 import { namespace } from './namespace.mjs';
 import { rootKey, sourceKey, sourcePrefix, timedRootsPrefix } from './keys.mjs';
@@ -187,10 +187,11 @@ export function createTenantHost({
       objects,
       subscriptions,
       handle,
+      incarnation,
       checkFence: getRestoreFence,
     };
   }
-  // Active scheduler entries, requests and walks pin their runtime. Idle
+  // Active handlers, requests and walks pin their runtime. Idle
   // runtimes share a bounded least-recently-used cache, including listeners.
   const idle = new Map(),
     routes = new WeakMap();
@@ -209,7 +210,28 @@ export function createTenantHost({
       }
     };
   }
+  // These functions belong to the host. A parked queue holds a small
+  // descriptor with no closures over the runtime, keyring or providers.
+  function readQueue(fn) {
+    return createEngine({ store, catalog, tenant: this.tenant }).read(fn);
+  }
+  async function runQueue(options, group) {
+    return lookup(group.scope.tenant, async runtime => {
+      if ((await runtime.checkFence()) !== group.engine.incarnation)
+        fail('RESTORE_FENCED', 'Queue belongs to a previous incarnation');
+      const actual = routes.get(runtime).byRoot.get(group.id)?.actual;
+      if (
+        !actual ||
+        actual.resource !== group.resource ||
+        (actual.due ?? 'nextDue') !== group.due ||
+        BigInt(actual.priority ?? 0) !== group.priority
+      )
+        fail('INVALID_SCHEDULE', 'Queue routing changed');
+      return actual.run(options);
+    });
+  }
   function watch(runtime) {
+    const engine = { tenant: runtime.tenant, catalog, incarnation: runtime.incarnation, read: readQueue };
     const byRoot = new Map(),
       watched = new Set(),
       unsubscribe = [];
@@ -217,13 +239,17 @@ export function createTenantHost({
     const key = (index, partition) => rootKey(catalog, { tenant: runtime.tenant, index, partition });
     for (const entry of runtime.subscriptions) {
       const signature = canonical(entry.index);
-      byRoot.set(key(entry.index, entry.partition), { ...entry, [retainGroup]: () => retain(runtime) });
+      const { index, partition, resource, priority, due } = entry;
+      byRoot.set(key(index, partition), {
+        actual: entry,
+        route: { engine, index, partition, resource, priority, due, run: runQueue },
+      });
       if (watched.has(signature)) continue;
       watched.add(signature);
       unsubscribe.push(
         runtime.engine.subscribeIndex(entry.index, partition => {
           const item = byRoot.get(key(entry.index, partition));
-          if (item && !closing) scheduler[scannedRoot](item);
+          if (item && !closing) scheduler[scannedRoot](item.route);
         }),
       );
     }
@@ -286,12 +312,16 @@ export function createTenantHost({
           fail('GENERATION_CHANGED', 'Queue generation changed during discovery');
         generation = page.generation;
         if (!page.rows.length) return;
-        lease ??= await acquire(id);
-        const { byRoot } = routes.get(lease.runtime),
-          entries = [];
+        const entries = [];
         for (const { key, value } of page.rows) {
-          const entry = byRoot.get(key);
-          if (entry) entries.push({ ...entry, [scannedRoot]: value });
+          const known = scheduler[knownRoot](key, value);
+          if (known) {
+            entries.push(known);
+            continue;
+          }
+          lease ??= await acquire(id);
+          const entry = routes.get(lease.runtime).byRoot.get(key);
+          if (entry) entries.push({ ...entry.route, [scannedRoot]: value });
         }
         yield entries;
         if (page.rows.length < limit) return;

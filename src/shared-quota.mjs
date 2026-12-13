@@ -40,46 +40,69 @@ const catalog = prepareCatalog({
   },
 });
 
-export async function chargeSharedQuota(tx, resolve, effect, attemptId, now) {
-  const {
-    tenant,
-    data: { provider, credentialId },
-  } = effect;
-  const rule = resolve({ tenant, provider, credentialId });
-  if (rule === null) return;
-  assertJson(rule);
+function partition(rule, tenant, owner) {
   if (
     !rule ||
+    typeof rule !== 'object' ||
+    Array.isArray(rule) ||
     !Number.isSafeInteger(rule.limit) ||
     rule.limit < 1 ||
     !Number.isSafeInteger(rule.windowMs) ||
     rule.windowMs < 1 ||
-    Object.keys(rule).length !== 3
+    Object.keys(rule).some(name => !['id', 'scope', 'limit', 'windowMs'].includes(name))
   )
-    fail('INVALID_QUOTA', 'Invalid shared provider quota');
-  const account = 'account:' + fingerprint(decodeDomain('id', rule.id));
-  const policy = { limit: String(rule.limit), windowMs: String(rule.windowMs) };
-  const put = (model, id, data) => ({
-    type: 'put',
-    record: { tenant: scope, owner: account, createdAt: String(now), id, model, data },
-  });
-  const space = records(tx),
-    old = await space.get(sourceKey(scope, account));
-  const charges = [];
-  if (old === undefined) charges.push(put('Account', account, policy));
-  else if (old?.model !== 'Account' || canonical(old.data) !== canonical(policy))
-    fail('QUOTA_MISMATCH', 'Workers must agree on the shared account policy');
-  const id = 'start:' + fingerprint([tenant, attemptId]);
-  if ((await space.get(sourceKey(scope, id))) !== undefined)
-    fail('CORRUPT_STATE', 'Duplicate shared quota charge');
-  charges.push(put('Charge', id, { account, ...policy }));
-  try {
-    await mutateInTransaction(space, catalog, scope, charges);
-  } catch (error) {
-    if (error.code === 'RATE_LIMIT') error.retryMs = rule.windowMs;
-    throw error;
+    fail('INVALID_QUOTA', 'Invalid quota policy');
+  // The server derives owner and tenant from the stored intent. Account IDs
+  // deliberately span tenants. The other partition types never can.
+  const id = rule.id === undefined ? null : decodeDomain('id', rule.id);
+  switch (rule.scope === undefined ? 'account' : rule.scope) {
+    case 'account':
+      if (id !== null) return 'account:' + fingerprint(id);
+      break;
+    case 'tenant':
+      return 'tenant:' + fingerprint([tenant, id]);
+    case 'owner':
+      return 'owner:' + fingerprint([tenant, owner, id]);
   }
+  fail('INVALID_QUOTA', 'Invalid quota partition');
 }
 
+export async function chargeSharedQuota(tx, resolve, effect, attemptId, now) {
+  const {
+    tenant,
+    owner,
+    data: { provider, credentialId },
+  } = effect;
+  const selection = resolve({ tenant, provider, credentialId });
+  if (selection === null) return;
+  assertJson(selection);
+  const rules = Array.isArray(selection) ? selection : [selection];
+  const accounts = rules.map(rule => partition(rule, tenant, owner));
+  if (!accounts.length || new Set(accounts).size !== accounts.length)
+    fail('INVALID_QUOTA', 'Expected distinct quota policies');
+  const space = records(tx),
+    charges = [];
+  const ids = accounts.map(account => 'start:' + fingerprint([tenant, attemptId, account]));
+  const existing = await space.getMany([...accounts, ...ids].map(id => sourceKey(scope, id)));
+  for (const [i, account] of accounts.entries()) {
+    const rule = rules[i],
+      old = existing[i];
+    const policy = { limit: String(rule.limit), windowMs: String(rule.windowMs) };
+    const put = (model, id, data) => ({
+      type: 'put',
+      record: { tenant: scope, owner: account, createdAt: String(now), id, model, data },
+    });
+    if (old === undefined) charges.push(put('Account', account, policy));
+    else if (old?.model !== 'Account' || !samePolicy(old, account, policy))
+      fail('QUOTA_MISMATCH', 'Workers must agree on the quota policy');
+    if (existing[accounts.length + i] !== undefined) fail('CORRUPT_STATE', 'Duplicate quota charge');
+    charges.push(put('Charge', ids[i], { account, ...policy }));
+  }
+  await mutateInTransaction(space, catalog, scope, charges);
+}
+
+function samePolicy(row, id, policy) {
+  return row.id === id && row.owner === id && row.tenant === scope && canonical(row.data) === canonical(policy);
+}
 export const checkSharedQuotas = store =>
   checkStore({ read: fn => store.read(tx => fn(records(tx))) }, catalog, scope);

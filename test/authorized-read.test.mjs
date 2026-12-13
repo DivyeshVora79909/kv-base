@@ -391,3 +391,65 @@ test('automatic owner merge uses observed group sizes, applies residual predicat
   for (const bad of [{range:{lower:{value:['1'],sourceId:'first',slot:'label'}}},{orderBy:['amount']},{where:{}},{where:{redacted:'secret'}},{index}])
     await assert.rejects(run({...q,...bad}),{code:'INVALID_READ'});
 });
+
+test('distinct values union authorized owners before intersecting partitions, with no hidden matches', async () => {
+  const { readDistinctAuthorized, createEngine } = await import('../src/index.mjs');
+  const f = await fixture([
+    ...records(),
+    record('other-match', 'g', -3, { account: 'elsewhere' }),
+    record('other-match-2', 'u', 2, { account: 'elsewhere' }),
+    record('other-hidden', 'x', '9007199254740993123456789', { account: 'elsewhere' }),
+    record('trap', 'd', -100, { account: 'elsewhere' }),
+    ...Array.from({ length: 96 }, (_, i) => record('copy-' + i, 'd', 2)),
+  ]);
+  const engine = createEngine({ store: f.store, catalog: f.catalog, tenant: 't' });
+  const q = { model: 'Entry', index, partitions: [['book', true]], prefixLength: 1, limit: 5 };
+  let stats;
+  const read = (request, opts) => engine.distinctAuthorized(context, request, { ...f.options, ...opts });
+  assert.deepEqual(await read(q, { onMetrics: m => (stats = m) }), {
+    values: [[-3n], [2n], [9007199254740993123456789n], [9007199254740993123456790n]],
+  });
+  assert.ok(stats.candidates < 10);
+  const both = { ...q, partitions: [...q.partitions, ['elsewhere', true]] };
+  assert.deepEqual(await read(both), { values: [[-3n], [2n]] });
+  assert.deepEqual(await read({ ...both, range: { lower: { value: ['-3'], inclusive: false } } }), {
+    values: [[2n]],
+  });
+  assert.deepEqual(await read({ ...both, limit: 1 }), { values: [[-3n]] });
+  assert.deepEqual(await read({ ...both, limit: 0 }), { values: [] });
+  await assert.rejects(read(both, { maxStreams: 1 }), { code: 'WORK_LIMIT' });
+  await assert.rejects(read(both, { maxCandidates: 1 }), { code: 'WORK_LIMIT' });
+  await assert.rejects(read({ ...q, partitions: [['book', 'x', true]] }), { code: 'INVALID_READ' });
+  await assert.rejects(read({ ...q, model: 'Secret' }), { code: 'FORBIDDEN' });
+  await assert.rejects(
+    readDistinctAuthorized(f.store, f.catalog, { ...context, actor: 'without-grants' }, both, f.options),
+    { code: 'FORBIDDEN' },
+  );
+  const revoked = graph();
+  revoked.principals.find(p => p.id === 'g').grants.resources.Entry = [];
+  await assert.rejects(read(q, { getAuthority: () => prepareAuthority(f.catalog, revoked) }), {
+    code: 'FORBIDDEN',
+  });
+});
+
+test('distinct queries cannot disclose the sort keys of a referenced private parent', async () => {
+  const { readDistinctAuthorized } = await import('../src/index.mjs');
+  const declaration = definition();
+  const model = declaration.models.Entry;
+  model.indexes[0].roles.effective = 'string';
+  model.memberships[0].order = [{ path: [{ reference: 'target', target: 'Secret' }], field: 'name' }];
+  const f = await fixture(
+    [anchor('private', 'x', 'Secret'), record('a', 'u', 3, { target: 'private' })],
+    declaration,
+  );
+  await assert.rejects(
+    readDistinctAuthorized(
+      f.store,
+      f.catalog,
+      context,
+      { model: 'Entry', index, partitions: [query.partition], prefixLength: 1, limit: 10 },
+      f.options,
+    ),
+    { code: 'INVALID_READ' },
+  );
+});

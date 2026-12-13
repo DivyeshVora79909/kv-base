@@ -1,3 +1,4 @@
+import { indexPlan, populateIndexes, replaceIndexes } from './backfill.mjs';
 import { randomBytes } from 'node:crypto';
 import { createMemoryStore } from './memory.mjs';
 import { backfillGeneration, installCatalog, writeCatalog, validGeneration } from './catalog-storage.mjs';
@@ -5,7 +6,7 @@ import { rebuilding } from './constraints.mjs';
 import { stagedRoots } from './stage.mjs';
 import { mutate } from './mutate.mjs';
 import { mutateAuthorized } from './authorized-mutate.mjs';
-import { readAuthorized, mergeAuthorized, ownerQueryFields } from './authorized-read.mjs';
+import { readAuthorized, readDistinctAuthorized, mergeAuthorized, ownerQueryFields } from './authorized-read.mjs';
 import { checkStore } from './check.mjs';
 import { readWindow } from './read-window.mjs';
 import { normalizeRange } from './range.mjs';
@@ -306,13 +307,26 @@ export function createEngine(configuration){
       await tx.set(activeKey,{...current,retired:current.retired.filter(g=>!ready.includes(g))});return {removed:keys.length,metrics:tx.inspect()};
     });
   }
-  async function rebuild(options={}){
-    fields(options,['beforeCommit','mutation','fromCatalog']);
-    if(options.beforeCommit!==undefined&&typeof options.beforeCommit!=='function')fail('INVALID_ENGINE','Invalid publication callback');
-    const {beforeCommit,mutation:mutationOptions={},fromCatalog}=options;
+  async function rebuild(options={}) {
+    fields(options, ['beforeCommit','mutation','fromCatalog','batchSize','onProgress','recovery']);
+    const {beforeCommit,mutation:mutationOptions={},fromCatalog,batchSize,onProgress,recovery}=options;
+    if(beforeCommit!==undefined&&typeof beforeCommit!=='function')fail('INVALID_ENGINE','Invalid publication callback');
     exact(mutationOptions,['maxProducers','maxEdges','maxRouteVisits','maxPotentialVisits'],[]);
     if(!Object.values(mutationOptions).every(natural))fail('INVALID_ENGINE','Invalid rebuild mutation budgets');
     const fixedMutation=structuredClone(mutationOptions);
+    const plan = fromCatalog === undefined ? undefined : indexPlan(fromCatalog, catalog);
+    if (
+      (batchSize !== undefined && (!natural(batchSize) || !batchSize)) ||
+      (onProgress !== undefined && typeof onProgress !== 'function') ||
+      (recovery !== undefined && !['cancel', 'resume'].includes(recovery)) ||
+      (plan?.mode !== 'paged' && [batchSize, onProgress, recovery].some(value => value !== undefined))
+    ) fail('INVALID_ENGINE','Invalid paged index build options');
+    if (plan && plan.mode !== 'generation') {
+      const config = { store, transaction, tenant, catalog, previous: fromCatalog, plan, caps, beforeCommit };
+      return plan.mode === 'paged'
+        ? populateIndexes({ ...config, batchSize, onProgress, recovery })
+        : replaceIndexes({ ...config, sources });
+    }
     const result=await store.transact(async tx=>{
       const current=fromCatalog===undefined?await state(tx):await backfillGeneration(tx,tenant,fromCatalog,catalog);
       const logical=transaction(tx,current.generation),witness=await sources(logical),scratch=createMemoryStore();
@@ -334,7 +348,7 @@ export function createEngine(configuration){
       return {generation,check:checked,publicationCheck,sourceDigest:fingerprint(original),sources:original.length,sourceBytes:witness.sourceBytes,candidateKeys:derived.length,candidateBytes,build:built.metrics,activation:tx.inspect()};
     },{beforeCommit});
     let retirement;try{retirement=await retire();}catch(error){retirement={pending:true,error:{code:error.code??'ERROR',message:error.message}};}
-    return {...result,retirement};
+    return { ...result, retirement, ...(plan ? { mode: plan.mode } : {}) };
   }
   async function inspect(){
     return activeStore.read(async(tx,current)=>{
@@ -342,13 +356,37 @@ export function createEngine(configuration){
       return {catalog:catalog.identity,tenant,generation:current.generation,limits:{...caps},sources:witness.records.length,sourceBytes:witness.sourceBytes,derivedKeys:derived.length,derivedBytes:derived.reduce((n,row)=>n+Buffer.byteLength(row.key)+bytes(row.value),0),cursors:cursors.size,readers:[...readers.values()].reduce((a,b)=>a+b,0)-1,metrics:tx.inspect()};
     });
   }
-  return Object.freeze({catalog,tenant,subscribeIndex,store:activeStore,read:activeStore.read,transact:activeStore.transact,
-    ...(activeStore.getReceipt?{getReceipt:activeStore.getReceipt}:{}),
-    mutate:(changes,options)=>mutate(activeStore,catalog,tenant,changes,options),
-    mutateAuthorized:async(context,changes,options)=>mutateAuthorized(activeStore,catalog,fixedContext(context),changes,options),
-    readAuthorized:async(context,query,options)=>readAuthorized(activeStore,catalog,fixedContext(context),query,options),
-    install:options=>installCatalog(store,catalog,tenant,options),
-    window,authorizedPage,rebuild,retire,inspect,check:()=>checkStore(activeStore,catalog,tenant),
-    releaseCursor:id=>pendingCursors.has(id)?false:cursors.delete(id),
+  return Object.freeze({
+    catalog,
+    tenant,
+    subscribeIndex,
+    store: activeStore,
+    read: activeStore.read,
+    transact: activeStore.transact,
+    ...(activeStore.getReceipt ? { getReceipt: activeStore.getReceipt } : {}),
+    mutate: (changes, options) => mutate(activeStore, catalog, tenant, changes, options),
+    mutateAuthorized: async (context, changes, options) =>
+      mutateAuthorized(activeStore, catalog, fixedContext(context), changes, options),
+    readAuthorized: async (context, query, options) =>
+      readAuthorized(activeStore, catalog, fixedContext(context), query, options),
+    distinctAuthorized: async (context, query, options) =>
+      readDistinctAuthorized(activeStore, catalog, fixedContext(context), query, options),
+    install: options => installCatalog(store, catalog, tenant, options),
+    planBackfill: previous => {
+      const { mode, views = [] } = indexPlan(previous, catalog);
+      return {
+        mode,
+        indexes: (mode === 'generation' ? Object.keys(catalog.indexes) : views).map(
+          id => catalog.indexes[id].signature,
+        ),
+      };
+    },
+    window,
+    authorizedPage,
+    rebuild,
+    retire,
+    inspect,
+    check: () => checkStore(activeStore, catalog, tenant),
+    releaseCursor: id => (pendingCursors.has(id) ? false : cursors.delete(id)),
   });
 }

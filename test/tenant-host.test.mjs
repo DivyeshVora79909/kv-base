@@ -132,10 +132,11 @@ test('duplicate subscriptions fail before a tenant is visible and restored hosts
   t.after(() => bad.close());
   await assert.rejects(bad.create(enroll('bad')), { code: 'INVALID_SCHEDULE' });
   assert.deepEqual(await store.read(tx => tx.scan()), []);
-  const instance = host(),
+  const instance = host(store,reportCatalog,{maxIdleTenants:0}),
     tenant = 'team';
   t.after(() => instance.close());
   await instance.create({ ...enroll(tenant), sources: [report(tenant)] });
+  assert.equal(instance.cache().runtimes,0);
   restore();
   const [outcome] = await instance.scheduler.dispatch({ maxJobs: 1 });
   assert.equal(outcome.error, 'RESTORE_FENCED');
@@ -316,7 +317,7 @@ test('a newer commit and drain win over a delayed populated header and concurren
   assert.equal(reader.scheduler.progress().pass, 1);
 });
 
-test('idle cache evicts old handlers but keeps active queues until the last job leaves', async t => {
+test('idle cache evicts full handlers while preserving queued summaries and live wakeups', async t => {
   const { store, host, configured } = await fixture(t);
   const reader = host(store, reportCatalog, { maxIdleTenants: 1 });
   t.after(reader.close);
@@ -327,10 +328,13 @@ test('idle cache evicts old handlers but keeps active queues until the last job 
   await reader.open('b');
   await reader.open('c');
   await reader.scheduler.flush();
-  assert.deepEqual(reader.cache(), { runtimes: 2, idle: 1, maxIdleTenants: 1 });
-  assert.equal(await reader.open('a'), a);
+  assert.deepEqual(reader.cache(), { runtimes: 1, idle: 1, maxIdleTenants: 1 });
+  assert.equal((await reader.scheduler.summary()).groups, 1);
+  await reader.scheduler.reconcile();
+  assert.deepEqual(configured, ['a', 'b', 'c']);
+  assert.notEqual(await reader.open('a'), a);
   await reader.open('b');
-  assert.deepEqual(configured, ['a', 'b', 'c', 'b']);
+  assert.deepEqual(configured, ['a', 'b', 'c', 'a', 'b']);
   await reader.scheduler.dispatch({ maxJobs: 1 });
   assert.equal(reader.cache().runtimes, 1);
   assert.equal(reader.cache().idle, 1);
@@ -386,9 +390,11 @@ test('an operator can pin a runtime for a local write even with the idle cache d
   });
   await reader.scheduler.flush();
   assert.equal((await reader.scheduler.summary()).groups, 1);
-  assert.equal(reader.cache().runtimes, 1);
-  await reader.scheduler.dispatch({ maxJobs: 1 });
   assert.equal(reader.cache().runtimes, 0);
+  const [outcome]=await reader.scheduler.dispatch({ maxJobs: 1 });
+  assert.equal(outcome.error,undefined);
+  assert.equal(reader.cache().runtimes, 0);
+  assert.equal((await reader.scheduler.summary()).groups,0);
 });
 
 test('a slow first tenant does not hold up publishing or draining another tenant', async t => {

@@ -27,8 +27,12 @@ use the same queue machinery.
 
 Start with a fresh format 5 namespace. You can [install another model or
 operation](docs/api.md#adding-a-model-or-operation) without rebuilding
-existing indexes. To add an ordering to populated data, use a checked
-[backfill](docs/api.md#adding-a-model-or-operation). Pages check the
+existing indexes. To add an ordering to populated data, preview
+`target.planBackfill(previousCatalog)` and run a checked
+[backfill](docs/api.md#adding-a-model-or-operation) during tenant maintenance.
+New orderings build in pages without rewriting existing trees. Use
+[distinct values](docs/api.md#distinct-values-visible-to-a-caller) to
+intersect readable order prefixes across partitions. Pages check the
 participating partitions by default. Use `consistency: 'live'` to continue
 from the last key as records change. Full inventory checks remain available through
 `engine.check()`. Models are private unless they opt in with

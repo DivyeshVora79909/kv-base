@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
-import { readAuthorizedInTransaction, readPointAuthorized, readIncomingAuthorized, readAnchorSummaryAuthorizedInTransaction } from './authorized-read.mjs';
+import { readDistinctAuthorized, readAuthorizedInTransaction, readPointAuthorized, readIncomingAuthorized, readAnchorSummaryAuthorizedInTransaction } from './authorized-read.mjs';
 import { mutateAuthorizedInTransaction } from './authorized-mutate.mjs';
 import { readBatches } from './kv-data.mjs';
 import { sourceKey } from './keys.mjs';
@@ -110,7 +110,7 @@ export function serviceHandler({ engine, identity, logins, operations = {}, obje
   }
   async function query(bearer, input) {
     fields(input, ['kind', 'query', 'model', 'cursor'], ['kind', 'query']);
-    if (!['point', 'index', 'page', 'incoming', 'summary'].includes(input.kind)) fail('BAD_REQUEST', 'Invalid query');
+    if (!['point', 'index', 'page', 'incoming', 'summary', 'distinct'].includes(input.kind)) fail('BAD_REQUEST', 'Invalid query');
     if (input.kind === 'point') allowed(input.model);
     else if (input.kind === 'summary') allowed(input.query?.index?.[0]);
     else allowed(input.query?.model);
@@ -124,6 +124,7 @@ export function serviceHandler({ engine, identity, logins, operations = {}, obje
         if (record && record.model !== input.model) return { records: [] };
         return readPointAuthorized(store, engine.catalog, context, input.query, options);
       }
+      if (input.kind === 'distinct') return readDistinctAuthorized(store,engine.catalog,context,input.query,options);
       if (input.kind === 'incoming') return readIncomingAuthorized(store, engine.catalog, context, input.query, options);
       if (input.kind === 'summary') return readAnchorSummaryAuthorizedInTransaction(tx, engine.catalog, context, input.query, options);
       return readAuthorizedInTransaction(tx, engine.catalog, context, input.query, options);

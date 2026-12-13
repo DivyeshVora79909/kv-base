@@ -218,3 +218,24 @@ for (const phase of ['beforeCommit', 'afterCommit']) test(`primary FoundationDB 
   const replay = await f.call('/v1/mutate', input, f.token); assert.equal(replay.status, 200, replay.text); assert.deepEqual(replay.body, { applied: 1 }); const sources = await f.sourceRows(); f.time += 1;
   assert.deepEqual((await f.call('/v1/mutate', input, f.token)).body, replay.body); assert.deepEqual(await f.sourceRows(), sources); await f.engine.check();
 });
+
+test(
+  'primary FoundationDB HTTP: distinct order prefixes are authorized and exact on the wire',
+  { skip },
+  async t => {
+    const f = await fixture(t);
+    assert.equal((await mutate(f, 'two-rows', [put('first-extra'), put('second-extra')])).status, 200);
+    const request = {
+      kind: 'distinct',
+      query: { model: 'Entry', index: ownerIndex, partitions: [['ledger']], prefixLength: 1, limit: 20 },
+    };
+    const result = await f.call('/v1/query', request, f.token);
+    assert.equal(result.status, 200, result.text);
+    assert.deepEqual(result.body, { values: [['1'], ['2']] });
+    await expectError(
+      f.call('/v1/query', { ...request, query: { ...request.query, index: ledgerIndex } }, f.token),
+      400,
+      'INVALID_READ',
+    );
+  },
+);
