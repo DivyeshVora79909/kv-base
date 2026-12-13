@@ -1,4 +1,5 @@
-import { createKeyring,createTenantHost, effectModels, messagingOperations } from '../../src/index.mjs';
+import { intent,externalKey } from '../effects-fixture.mjs';
+import { createKeyring,createTenantHost, effectModels, messagingOperations,acceptEffectInTransaction } from '../../src/index.mjs';
 import { reportCatalog,reportQueues,enrollment } from '../../examples/reports.mjs';
 import { catalog as bulkCatalog, entry, tenant as bulkTenant, index as bulkIndex } from './bulk-entries.mjs';
 import test from 'node:test';
@@ -125,6 +126,72 @@ test(
 );
 
 test(
+  name + ': explicit index backfill adds ordering, aggregate and existing contributors in one activation',
+  async t => {
+    const store = await (await database(t))(),
+      tenant = bulkTenant;
+    t.after(() => store.close());
+    const definition = structuredClone(bulkCatalog.definition);
+    const model = definition.models.Entry;
+    definition.models.Other = { schema: structuredClone(model.schema) };
+    const original = prepareCatalog(definition);
+    const engine = catalog => createEngine({ store, tenant, catalog });
+    const a = engine(original);
+    await a.mutate([put(entry(1, 'a', 3, 2)), put({ ...entry(2, 'a', 4, 3), model: 'Other' })]);
+    await a.rebuild();
+    const before = await store.read(tx => tx.scan());
+    const second = ['Entry', ['group'], ['tie', 'at']];
+    model.indexes[0].aggregates.sum = { monoid: 'sum', input: 'amount' };
+    model.indexes.push({ ...model.indexes[0], orderFields: second[2] });
+    definition.models.Other.memberships = [structuredClone(model.memberships[0])];
+    model.memberships.push({
+      ...model.memberships[0],
+      slot: 'second',
+      index: second,
+      order: [{ field: 'tie' }, { field: 'at' }],
+    });
+    const target = prepareCatalog(definition),
+      b = engine(target);
+    await assert.rejects(b.install(), { code: 'CATALOG_MISMATCH' });
+    const options = { fromCatalog: original };
+    await assert.rejects(
+      b.rebuild({
+        ...options,
+        beforeCommit() {
+          throw Error('backfill fault');
+        },
+      }),
+      /backfill fault/,
+    );
+    await assert.rejects(b.rebuild({ fromCatalog: bulkCatalog }), { code: 'CATALOG_MISMATCH' });
+    for (const change of [
+      entry => (entry.indexes[0].version = '2'),
+      entry => (entry.memberships[0].inputs.amount = { field: 'tie' }),
+      entry => entry.memberships.shift(),
+      entry => (entry.schema.properties.group.minLength = 1),
+    ]) {
+      const bad = structuredClone(definition);
+      change(bad.models.Entry);
+      await assert.rejects(engine(prepareCatalog(bad)).rebuild(options), { code: 'CATALOG_MISMATCH' });
+    }
+    assert.deepEqual(await store.read(tx => tx.scan()), before);
+    const result = await b.rebuild(options);
+    assert.equal(result.generation, 2);
+    assert.equal(result.publicationCheck.sources, 2);
+    const sum = index =>
+      b.read(async tx => (await treeAggregate(tx, target, { tenant, index, partition: ['a'] })).sum);
+    assert.equal(await sum(bulkIndex), 7n);
+    assert.equal(await sum(second), 2n);
+    await assert.rejects(a.mutate([put(entry(3))]), { code: 'CATALOG_MISMATCH' });
+    await assert.rejects(b.rebuild(options), { code: 'CATALOG_MISMATCH' });
+    await b.mutate([put(entry(3, 'a', 5, 5))]);
+    assert.equal(await sum(bulkIndex), 17n);
+    assert.equal(await sum(second), 7n);
+    assert.equal((await b.check()).sources, 3);
+  },
+);
+
+test(
   name + ': a large catalog can grow past one native value and missing definition pages block upgrades',
   async t => {
     const open = await database(t),
@@ -157,6 +224,87 @@ test(
   },
 );
 
+test(name + ': two tenants sharing a provider account cannot exceed its transactional start limit', async t => {
+  const open = await database(t),
+    store = await open(),
+    catalog = prepareCatalog({
+      ...reportCatalog.definition,
+      models: { ...reportCatalog.definition.models, ...effectModels() },
+    });
+  const keyring = createKeyring({ keys: { one: externalKey }, activeKey: 'one' });
+  const providers = {
+    resend: {
+      version: '1',
+      operation: 'email.send',
+      validate() {},
+      send: () => assert.fail('no remote sends'),
+    },
+  };
+  let now = 100,
+    limit = 1;
+  const clock = () => now;
+  const host = createTenantHost({
+    store,
+    catalog,
+    clock,
+    sharedQuota: ({ credentialId }) => ({
+      id: credentialId === 'other' ? 'separate' : 'same-external-account',
+      limit,
+      windowMs: 50,
+    }),
+    configure: () => ({
+      providers,
+      keyring,
+      getRestoreFence: () => 'one',
+      logins: { owner: 'operator' },
+      passwordPolicy: { N: 1024 },
+    }),
+  });
+  t.after(() => host.close());
+  const prepare = async (tenant, credentialId, id) => {
+    const { engine, custody, effects } = await host.open(tenant),
+      context = { tenant, actor: 'operator' };
+    await engine.transact(tx =>
+      custody.storeRevision(tx, context, { id: credentialId, provider: 'resend', secret: 'private-fixture' }),
+    );
+    await engine.transact(tx =>
+      acceptEffectInTransaction(
+        tx,
+        catalog,
+        context,
+        { ...intent(id), credentialId },
+        { custody, providers, clock },
+      ),
+    );
+    const token = await effects.claim('effect:' + id);
+    return () => effects.start(token);
+  };
+  for (const tenant of ['red', 'blue']) {
+    const input = enrollment(tenant, 'tenant test password');
+    input.principals[1].grants.resources.Credential = ['read', 'create', 'update'];
+    await host.create(input);
+  }
+  const start = [await prepare('red', 'a', 'same'), await prepare('blue', 'b', 'same')];
+  const results = await Promise.allSettled(start.map(fn => fn()));
+  const winner = results.findIndex(x => x.status === 'fulfilled');
+  assert.ok(winner >= 0);
+  assert.ok(['RATE_LIMIT', 'STORAGE_CONFLICT'].includes(results[1 - winner].reason?.code));
+  assert.equal((await start[winner]()).replayed, true);
+  const retry = start[1 - winner];
+  await assert.rejects(retry(), { code: 'RATE_LIMIT' });
+  limit = 2;
+  await assert.rejects(retry(), { code: 'QUOTA_MISMATCH' });
+  limit = 1;
+  assert.equal((await host.checkSharedQuotas()).occurrences, 1);
+  const other = await prepare('red', 'other', 'other');
+  assert.equal((await other()).replayed, false);
+  now = 149;
+  await assert.rejects(retry(), { code: 'RATE_LIMIT' });
+  now = 150;
+  assert.equal((await retry()).replayed, false);
+  assert.equal((await host.checkSharedQuotas()).occurrences, 3);
+});
+
 test(name + ': atomic tenant enrollment, isolated HTTP and recovery from the durable tenant index', async t => {
   const open=await database(t), password='correct horse battery staple', key=Buffer.alloc(32,12);
   const keyring=createKeyring({keys:{one:key},activeKey:'one'});
@@ -170,6 +318,7 @@ test(name + ': atomic tenant enrollment, isolated HTTP and recovery from the dur
     const instance=createTenantHost({store,catalog:reportCatalog,clock:()=>now,configure});
     t.after(()=>instance.close());
     const {port}=await instance.start({reconcileMs:0});
+    await instance.scheduler.reconcile();
     return {instance,port};
   };
   let {instance,port}=await launch();

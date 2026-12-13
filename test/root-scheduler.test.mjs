@@ -474,7 +474,7 @@ test('the primary order uses declared root ranks, refreshes changed counts and n
   assert.throws(()=>createRootScheduler({dispatchOrder:{fields:['wake'],project:()=>[1]}}),{code:'INVALID_SCHEDULE'});
 });
 
-test('adaptive sizing counts only the due prefix of sampled queues without reading any tasks', async t => {
+test('adaptive sizing counts only the due prefix of selected queues without reading any tasks', async t => {
   const { reportCatalog } = await import('../examples/reports.mjs');
   const index = ['Report', ['format', 'state'], ['dueAt']],
     partition = ['summary', 'queued'];
@@ -536,12 +536,247 @@ test('adaptive sizing counts only the due prefix of sampled queues without readi
   await scheduler.dispatch({ maxJobs: 20 });
   assert.deepEqual(jobs, [2]);
   assert.equal(budgets[0].queuedInReadyGroups, 256n);
-  assert.equal(budgets[0].sampledGroups, 2);
-  assert.equal(budgets[0].dueInSample, 4n);
-  assert.equal(budgets[0].estimatedDemand, 4n);
+  assert.equal(budgets[0].selectedGroups, 2);
+  assert.equal(budgets[0].selectedDue, 4n);
+  assert.equal(budgets[0].unorderedGroups, 0);
   assert.ok(nodeReads > 0 && nodeReads <= 18);
   now.time = 9;
   await scheduler.dispatch({ maxJobs: 20 });
-  assert.equal(budgets[1].dueInSample, 256n);
+  assert.equal(budgets[1].selectedDue, 256n);
   assert.deepEqual(jobs, [2, 10, 10]);
+});
+
+test('priority orders the entire ready prefix, with exact ties and a strict time boundary', async t => {
+  const { reportCatalog: catalog } = await import('../examples/reports.mjs');
+  const store = createMemoryStore(),
+    subscriptions = [],
+    jobs = [],
+    expected = [];
+  const index = ['Report', ['format', 'state'], ['dueAt']];
+  for (let i = 0; i < 97; i++) {
+    const tenant = 't' + i,
+      engine = createEngine({ tenant, store, catalog });
+    const due = i === 95 ? 49 : i === 96 ? 51 : (i * 13) % 61;
+    const priority = i >= 95 ? -Number.MAX_SAFE_INTEGER : i % 5;
+    const secondary = i === 96 ? -Number.MAX_SAFE_INTEGER : i === 95 ? Number.MAX_SAFE_INTEGER : i % 3;
+    const record = {
+      id: 'job',
+      tenant,
+      model: 'Report',
+      owner: 'x',
+      createdAt: '1',
+      data: { format: 'summary', state: 'queued', dueAt: String(due), values: [] },
+    };
+    await engine.mutate([{ type: 'put', record }]);
+    subscriptions.push({
+      engine,
+      index,
+      partition: ['summary', 'queued'],
+      priority,
+      resource: 'render',
+      run: async options => {
+        jobs.push([tenant, options.maxJobs]);
+        return { outcomes: [1] };
+      },
+    });
+    if (due <= 50) expected.push({ tenant, priority, secondary, due, i });
+  }
+  const scheduler = createRootScheduler({
+    subscriptions,
+    concurrency: 50,
+    clock: () => 50,
+    dispatchOrder: {
+      fields: ['important', 'secondary'],
+      project: ({ priority, tenant }) => [
+        priority,
+        tenant === 't96'
+          ? -Number.MAX_SAFE_INTEGER
+          : tenant === 't95'
+            ? Number.MAX_SAFE_INTEGER
+            : Number(tenant.slice(1)) % 3,
+      ],
+    },
+  });
+  t.after(scheduler.stop);
+  expected.sort((a, b) => a.priority - b.priority || a.secondary - b.secondary || a.due - b.due || a.i - b.i);
+  await scheduler.dispatch({ maxJobs: 100, resource: 'render' });
+  assert.equal(jobs[0][0], 't95');
+  assert.deepEqual(
+    jobs,
+    expected.slice(0, 50).map(({ tenant }) => [tenant, 1]),
+  );
+});
+
+test('a blocked directory publishes an early batch and only a complete pass removes missing roots', async t => {
+  const now = { time: 10 },
+    a = await fixture('a', now),
+    b = await fixture('b', now);
+  await a.accept('a');
+  await b.accept('b');
+  const group = f =>
+    effectSubscriptions(f.engine, f.worker).find(
+      x => x.partition[0] === 'email.send' && x.partition[1] === 'pending',
+    );
+  const gate = Promise.withResolvers(),
+    entered = Promise.withResolvers();
+  let phase = 0;
+  const s = createRootScheduler({
+    clock: a.clock,
+    reconcileBatchSize: 1,
+    discover: async function* () {
+      yield group(a);
+      if (phase === 0) {
+        entered.resolve();
+        await gate.promise;
+        yield group(b);
+      }
+      if (phase === 1) throw Error('directory interrupted');
+    },
+  });
+  t.after(() => {
+    gate.resolve();
+    return s.stop();
+  });
+  const pass = s.reconcile();
+  await entered.promise;
+  assert.equal(s.progress().running, true);
+  assert.equal((await s.summary()).count, 1n);
+  assert.equal((await s.summary('email.send')).groups, 1);
+  await s.dispatch({ maxJobs: 1 });
+  assert.deepEqual(a.sent, ['a']);
+  gate.resolve();
+  await pass;
+  assert.equal((await s.summary()).count, 1n);
+  phase = 1;
+  assert.equal((await s.reconcile()).discoveryError, 'DISCOVERY_ERROR');
+  assert.equal(s.progress().complete, false);
+  assert.equal((await s.summary()).count, 1n);
+  phase = 2;
+  await s.reconcile();
+  assert.equal(s.progress().removed, 1);
+  assert.equal((await s.summary()).count, 0n);
+});
+
+test('dispatch sizes work from exact selected counts even with a large unrelated ready backlog', async t => {
+  const { reportCatalog: catalog } = await import('../examples/reports.mjs');
+  const store = createMemoryStore(),
+    subscriptions = [],
+    budgets = [],
+    jobs = [];
+  for (const [i, tenant] of ['first', 'second', 'other'].entries()) {
+    const engine = createEngine({ tenant, catalog, store });
+    await engine.mutate(
+      Array.from({ length: i === 2 ? 101 : 1 }, (_, j) => ({
+        type: 'put',
+        record: {
+          id: String(j),
+          tenant,
+          model: 'Report',
+          owner: String(j),
+          createdAt: '0',
+          data: { format: 'summary', state: 'queued', dueAt: j === 0 ? '1' : '200', values: [] },
+        },
+      })),
+    );
+    subscriptions.push({
+      engine,
+      index: ['Report', ['format', 'state'], ['dueAt']],
+      partition: ['summary', 'queued'],
+      resource: 'report',
+      priority: i,
+      run: async options => {
+        jobs.push([tenant, options.maxJobs]);
+        return { outcomes: [1] };
+      },
+    });
+  }
+  const s = createRootScheduler({
+    clock: () => 10,
+    subscriptions,
+    concurrency: 2,
+    jobsPerWorker: 2,
+    capacity: info => {
+      budgets.push(info);
+      return 10;
+    },
+  });
+  t.after(s.stop);
+  await s.dispatch({ maxJobs: 10 });
+  assert.equal(budgets[0].queuedInReadyGroups, 103n);
+  assert.equal(budgets[0].selectedDue, 2n);
+  assert.deepEqual(jobs, [['first', 1]]);
+});
+
+test('reconciliation paces subsequent passes, manual repair expedites a pass and stop interrupts sleep', async t => {
+  const { reconciliation } = await import('../src/reconciliation.mjs');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const steps = [];
+  const loop = reconciliation({
+    walk: async pass => {
+      for (let i = 0; i < 3 && !pass.signal.aborted; i++) {
+        steps.push([pass.id, i]);
+        await pass.checkpoint(1);
+      }
+    },
+    report: assert.fail,
+  });
+  const turn = () => new Promise(resolve => setImmediate(resolve));
+  loop.start(60000);
+  await loop.reconcile();
+  assert.equal(loop.progress().complete, true);
+  assert.equal(loop.progress().batches, 3);
+  t.mock.timers.tick(19999);
+  assert.equal(loop.progress().running, false);
+  t.mock.timers.tick(1);
+  await turn();
+  await turn();
+  assert.deepEqual(steps.at(-1), [2, 0]);
+  assert.equal(loop.progress().running, true);
+  await loop.reconcile();
+  assert.deepEqual(steps.at(-1), [2, 2]);
+  t.mock.timers.tick(20000);
+  await turn();
+  await turn();
+  assert.deepEqual(steps.at(-1), [3, 0]);
+  await loop.stop();
+  assert.deepEqual(steps.at(-1), [3, 0]);
+  assert.equal(loop.progress().complete, false);
+  assert.equal(loop.progress().running, false);
+});
+
+test('a partial page from a slow iterator is visible and shutdown cancels the pending read', async t => {
+  const now = { time: 10 },
+    a = await fixture('a', now),
+    b = await fixture('b', now);
+  await a.accept('one');
+  await b.accept('two');
+  const entered = Promise.withResolvers();
+  let closed = false;
+  const s = createRootScheduler({
+    clock: a.clock,
+    discover: async function* ({ signal }) {
+      try {
+        for (const f of [a, b])
+          yield effectSubscriptions(f.engine, f.worker).find(
+            x => x.partition[0] === 'email.send' && x.partition[1] === 'pending',
+          );
+        entered.resolve();
+        await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      } finally {
+        closed = true;
+      }
+    },
+  });
+  t.after(s.stop);
+  const pass = s.reconcile();
+  await entered.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal((await s.summary()).count, 2n);
+  assert.equal(s.progress().batches, 1);
+  assert.equal(s.progress().running, true);
+  await s.stop();
+  await pass;
+  assert.equal(closed, true);
+  assert.equal(s.progress().complete, false);
 });

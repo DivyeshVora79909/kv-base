@@ -1,3 +1,4 @@
+import { chargeSharedQuota } from './shared-quota.mjs';
 import { mutateInTransaction } from './mutate.mjs';
 import { timingSafeEqual } from 'node:crypto';
 import { validateRecord } from './catalog.mjs';
@@ -209,8 +210,8 @@ export async function acceptEffectInTransaction(tx,catalog,context,input,{custod
 }
 
 /** Durable leases and start proofs fence effects; provider calls are outside tx. */
-export function createEffectWorker({engine,custody,providers,workerId='worker',clock=Date.now,leaseMs=30000,apply}={}){
-  if(!engine?.transact||!custody?.resolveForStart||!positive(leaseMs)||typeof workerId!=='string'||!workerId.length||apply!==undefined&&typeof apply!=='function')fail('INVALID_EFFECT','Invalid effect worker');
+export function createEffectWorker({engine,custody,providers,workerId='worker',clock=Date.now,leaseMs=30000,apply,sharedQuota}={}){
+  if(sharedQuota!==undefined && typeof sharedQuota!=='function'||!engine?.transact||!custody?.resolveForStart||!positive(leaseMs)||typeof workerId!=='string'||!workerId.length||apply!==undefined&&typeof apply!=='function')fail('INVALID_EFFECT','Invalid effect worker');
   const {catalog,tenant}=engine, partitions=queue.partitions(operationsFor(catalog));
   const failedLeases=new WeakMap(),rememberFailure=(error,token)=>{if(error&&typeof error==='object')failedLeases.set(error,token);return error;};
   const get=(tx,id,model='Effect')=>load(tx,catalog,tenant,id,model);
@@ -241,6 +242,7 @@ export function createEffectWorker({engine,custody,providers,workerId='worker',c
     const restored=data.incarnation!==undefined&&data.incarnation!==incarnation;
     if(restored&&!qualified(provider))fail('RESTORED_EFFECT_UNSAFE','Restored operation requires safe original-key status');
     const credential=await custody.resolveForStart(tx,effect);
+    if (sharedQuota) await chargeSharedQuota(tx,sharedQuota,effect,aid,now);
     const charge={limit:String(data.rate.limit), windowMs:String(data.rate.windowMs)};
     if (data.rate.ownerLimit!==undefined) charge.ownerLimit=String(data.rate.ownerLimit);
     const attempt=row(tenant,aid,effect.owner,'EffectAttempt',now,{...charge,effectId:effect.id,credentialId:data.credentialId,revision:data.credentialRevision,revisionId:data.revisionId,providerOperationId:data.providerOperationId,requestDigest:data.requestDigest,epoch:token.epoch,worker:token.workerId,...(incarnation===undefined?{}:{incarnation}),startedAt:String(now),state:'started'});
@@ -271,7 +273,7 @@ export function createEffectWorker({engine,custody,providers,workerId='worker',c
       if(error.code==='RESTORE_FENCED')return {effectId:id,error:error.code,restorationRequired:true};
       if(error.code==='STALE_LEASE')return {effectId:id,error:error.code};
       if(['STORAGE_CONFLICT','COMMIT_UNKNOWN','STORAGE_ERROR'].includes(error.code))return {effectId:id,error:error.code,recoveryRequired:error.code==='COMMIT_UNKNOWN'};
-      await transaction(async(tx,incarnation)=>{if(token.incarnation!==incarnation)fail('RESTORE_FENCED','Worker error belongs to old incarnation');const effect=await get(tx,id);if(effect&&owns(effect,token)&&effect.data.state==='leased')await save(tx,[{...effect,data:{...effect.data,state:error.code==='RATE_LIMIT'?'pending':'isolated',dueAt:String(time(clock)+BigInt(effect.data.rate.windowMs)),reason:error.code??'start rejected'}}]);});
+      await transaction(async(tx,incarnation)=>{if(token.incarnation!==incarnation)fail('RESTORE_FENCED','Worker error belongs to old incarnation');const effect=await get(tx,id);if(effect&&owns(effect,token)&&effect.data.state==='leased')await save(tx,[{...effect,data:{...effect.data,state:error.code==='RATE_LIMIT'?'pending':'isolated',dueAt:String(time(clock)+BigInt(error.retryMs??effect.data.rate.windowMs)),reason:error.code??'start rejected'}}]);});
       return {effectId:id,error:error.code??'ERROR'};
     }
     if(started.replayed)return {effectId:id,state:'started',recoveryRequired:true};

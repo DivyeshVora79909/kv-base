@@ -336,10 +336,20 @@ inherit the resource read grant when all contributors opt in and have no paths.
 Use an explicit list to narrow disclosure. Member and anchor proofs require
 their own declarations.
 
-R5 cursors bind the structural query, catalog, authority and relevant data state,
-including payload edits and owner transfers. Changed dependencies reject the cursor
-or trigger an explicit restart. Scope-local fencing allows unrelated writes to proceed
-without updating a global revision counter.
+All cursors bind structural query, catalog, generation and authority.
+Checked cursors also guard participating roots against payload edits and
+owner transfers. Live cursors pin the chosen view and recheck current
+access at the last complete position. A record moving across that position
+may be missed or appear twice.
+
+Distinct leading tuples, owner reads and indexed reverse relations use
+one ordered iterator. During intersection, every stream behind the maximum
+head seeks to that prefix. When all heads agree, emit the tuple and advance
+strictly past it. A pending left branch whose enclosing pivot is already
+below the new cut can be skipped wholesale. This skips duplicates and gaps.
+Alternating disjoint values can still require visiting most nodes. The
+privileged intersection compares ordered values across compatible scopes.
+It never infers permission to disclose a value.
 
 ### Durable work and the runtime index of indexes
 
@@ -367,23 +377,40 @@ business minima can add rows. This avoids probing an empty partition for
 every configured resource and state. A cold tenant with an empty prefix
 and current catalog needs no provider setup.
 
-The host retains opened runtimes and their configured routes. One listener
-per index coalesces local hints, including the first write to an empty queue.
-A drained partition leaves the scheduler. A truncated directory read keeps
-the previous registrations. A configuration failure omits that tenant until
-a later successful pass. A dedicated runtime can also use an external scheduler.
+The listener accepts requests during the first walk. Idle runtimes share
+a bounded least-recently-used cache. Requests, active scans, live groups,
+pending hints and handlers keep their runtime and listeners alive. Memory
+still grows with the number of active tenants, memberships, projections
+and changed keys during a pass. Each scan lane holds at most one page
+of root headers. A generation change between pages invalidates that
+tenant's coverage. The durable directory remains the only tenant inventory.
 
-Two built-in volatile trees order roots globally and per resource. A separate
-host projection can map each nonempty root into additional declared indexes
-with independent dimensions, orderings and summaries. Changes to custom
-aggregates refresh these projections even when count and due time stay fixed.
-The primary order uses the earliest eligible time, a configurable tuple of
-integer ranks and a rotating tie breaker. This keeps a complete ready prefix
-for the demand calculation and preserves wakeups for future jobs. Cold
-construction batches large changes in a private forest and publishes only
-the finished forest. Adaptive dispatch counts tasks through the current
-time on a bounded set of roots whose minimum matches the first order key.
-Group totals still estimate the remaining backlog.
+Startup and periodic repair are the same walk. Directory I/O runs outside
+the serialized dispatch decision. Each batch publishes through the same
+volatile AVL transaction as commit hints. Local changes supersede older
+observations for the pass, even when the group has already been drained.
+After traversing the directory, a bounded sweep removes unseen discovered
+groups, skipping unavailable tenants and concurrent changes. A truncated
+directory suppresses the sweep entirely. Previously published batches
+remain visible. Startup statistics are partial. Remote commits that race a
+page can require another pass. Between batches the walker yields to I/O.
+Later automatic passes spread earlier observed work over a target interval.
+
+Two volatile trees order roots globally and per resource. A host projection
+can add dimensions, orders and summaries using ordinary catalog declarations.
+A changed aggregate refreshes projections even when count and due time
+are unchanged. Each time-ordered tree also stores the minimum priority
+tuple encoded as an exact mixed-radix integer. The radix exceeds the full
+span of a rank. Split the eligible prefix into complete branches and pivots.
+A heap expands the best minimum first and uses in-order position to break
+ties. This lets a newly due high-priority group win while preserving time
+range counts and the earliest future wake in the same tree.
+
+Only selected groups need durable due counts. When the declared minimum
+matches the first order key across every binding, inclusive prefix counts
+follow one AVL path per group. For an unordered minimum the scheduler
+offers one job. The total of all queued items in ready groups still includes
+future work and never determines the default worker target.
 
 An authored record may participate only while its state matches a condition.
 The local worker rechecks the row and changes job and domain records in one
@@ -398,6 +425,11 @@ in the index after delivery. A full audit uses sorted source rows and prefix
 sums. Separate commits can share a timestamp. Checking the smallest remaining
 allowance first verifies that at least one valid order exists. The snapshot
 cannot recover the actual order of those commits or past state transitions.
+A trusted account mapping can add a shared rolling window across credentials
+and tenants. The private account policy and charged starts use ordinary
+records with references and time indexes under one shared store prefix.
+Their changes commit or roll back with the attempt and per-tenant charges.
+Only writers in the same quota partition must coordinate for that limit.
 
 Commit signals mark affected roots. A serialized refresh consumes a snapshot
 of those marks before reading. Signals arriving during refresh stay pending.
@@ -405,7 +437,7 @@ A full pass repairs lost signals. Explicit registrations probe each partition,
 including empty ones. The shared host discovers occupied roots instead.
 Each pass applies changes in batches using the same AVL joins as ordinary
 writes. The first batch builds trees bottom-up. An optional worker target
-uses the demand estimate described above. Hosts can cap admission by current load
+uses the selected counts described above. Hosts can cap admission by current load
 or fold a custom projected range in the same scheduling decision. Workers
 already running count towards the target for the requested resource.
 Repeated failures delay that root exponentially up to a configured base times 64.
@@ -468,8 +500,7 @@ Format 5 separates storage identity from the installed catalog revision.
 The format, catalog name and application version determine the storage
 namespace. Hashes cover models, tagged variants, structural indexes,
 contributors and used implementation versions. Pages of up to 512 entries
-bound each metadata value. An extension must preserve every installed
-digest. A new contributor could change an existing summary, so it requires
+bound each metadata value. A metadata-only installation preserves every installed digest. A new contributor could change an existing summary, so it requires
 explicit validation. The deployment transaction updates the manifest,
 revision and generation marker together. Existing writers protect the
 revision with a serializable read. A tenant can advance independently
@@ -484,14 +515,19 @@ publication aborts. Writers are paused for the operational rebuild procedure.
 Old reads drain and
 retirement follows. Cleanup errors report pending retirement after successful
 activation. Process-local opaque cursors fence query, complete position, generation,
-participating root revisions and current authority. A payload-only edit
+current authority and, in checked mode, participating root revisions. A payload-only edit
 updates each affected root, which may increase contention even when no AVL
 node needs rewriting. Reverted changes within one mutation workspace restore
 the revision. Raw seek uses subtree sizes to locate the next rank. The
 authorized merge seeks after the last complete occurrence in each permitted
 owner stream. Neither path reconstructs a tenant inventory. The independent
 checker still reprojects and sorts source facts and checks root summaries.
-Definition migration and changed source outputs are not accepted by this rebuild.
+A checked additive backfill also requires the prior prepared catalog. The
+stored manifest must match its fingerprint. Structural comparisons preserve
+every old model base, binding, role, ordering, summary and implementation
+version. Additional indexes, inputs, aggregates, validators and contributors
+run against all retained facts. Rebuild refuses changed source outputs.
+New semantics for existing data need an independent migration design.
 The lifecycle obligations below continue to constrain future migration/durable work.
 
 Lifecycle: `declared -> building -> checked -> active -> retired`. Initially pause

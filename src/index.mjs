@@ -11,7 +11,7 @@ export { checkStore } from './check.mjs';
 export { readRoot, treeGet, treeSelect, treeAggregate } from './tree.mjs';
 export { canonical, fingerprint, decodeDomain, compareDomain } from './values.mjs';
 
-export { treeReadWindow } from './read-window.mjs';
+export { treeReadWindow, treeDistinct } from './read-window.mjs';
 export { prepareAuthority, resolveAuthority, permits } from './authority.mjs';
 export { readAuthorized, readIncomingAuthorized, readPointAuthorized, readAnchorSummaryAuthorized, readAuthorizedInTransaction, readAnchorSummaryAuthorizedInTransaction } from './authorized-read.mjs';
 export { mutateAuthorized, mutateAuthorizedInTransaction } from './authorized-mutate.mjs';

@@ -165,6 +165,27 @@ test('primary FoundationDB HTTP: explicit download byte cap returns only a bound
   const response = await fetch(f.baseUrl + '/v1/objects/attachment/data', { headers: { authorization: `Bearer ${f.token}` } }); assert.equal(response.status, 429); assert.deepEqual(await response.json(), { error: 'WORK_LIMIT' }); await f.objects.checkFiles();
 });
 
+test('primary FoundationDB HTTP: live pages follow edits while retaining session checks', { skip }, async t => {
+  const f = await fixture(t);
+  assert.equal((await mutate(f, 'next', [put('next')])).status, 200);
+  const query = {
+    kind: 'page',
+    query: { model: 'Entry', index: ownerIndex, partition: ['ledger'], limit: 1, consistency: 'live' },
+  };
+  const first = await f.call('/v1/query', query, f.token);
+  assert.equal(first.status, 200, first.text);
+  assert.equal(typeof first.body.cursor, 'string');
+  assert.equal((await mutate(f, 'earlier', [put('aaa')])).status, 200);
+  const resume = { ...query, cursor: first.body.cursor };
+  await expectError(f.call('/v1/query', resume, await f.httpLogin()), 409, 'STALE_CURSOR');
+  const second = await f.call('/v1/query', resume, f.token);
+  assert.equal(second.status, 200, second.text);
+  assert.deepEqual(
+    second.body.records.map(item => item.id),
+    ['aaa'],
+  );
+});
+
 test('primary FoundationDB HTTP: opaque pages fence replacement sessions password revisions and live incarnation changes', { skip }, async t => {
   const f = await fixture(t); assert.equal((await mutate(f, 'second', [put('second')])).status, 200);
   const query = { kind: 'page', query: { model: 'Entry', index: ownerIndex, partition: ['ledger'], limit: 1 } }, first = await f.call('/v1/query', query, f.token); assert.equal(typeof first.body.cursor, 'string'); assert.deepEqual(first.body.records.map(row => row.id), ['visible-entry']);

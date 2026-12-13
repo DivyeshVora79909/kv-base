@@ -166,3 +166,21 @@ test('catalog rejects incomplete charge indexes, bad state rules and unsafe HTTP
     assert.throws(() => prepareCatalog(raw), { code: 'INVALID_CATALOG' });
   }
 });
+
+test('an added rolling constraint checks historical charges before publishing a new generation', async () => {
+  const raw = definition();
+  delete raw.models.Charge.indexes;
+  delete raw.models.Charge.memberships;
+  const previous = prepareCatalog(raw),
+    store = createMemoryStore();
+  const initial = createEngine({ store, tenant, catalog: previous });
+  const next = createEngine({ store, tenant, catalog });
+  await initial.mutate([charge('first', 1, 6), charge('second', 4, 5)].map(put));
+  const before = await store.read(tx => tx.scan());
+  await assert.rejects(next.rebuild({ fromCatalog: previous }), { code: 'INTEGRITY' });
+  assert.deepEqual(await store.read(tx => tx.scan()), before);
+  await initial.mutate([put(charge('second', 4, 4))]);
+  await next.rebuild({ fromCatalog: previous });
+  await assert.rejects(next.mutate([put(charge('later', 10, 1))]), { code: 'RATE_LIMIT' });
+  assert.equal((await next.check()).sources, 2);
+});

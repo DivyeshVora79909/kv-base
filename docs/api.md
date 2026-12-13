@@ -36,6 +36,31 @@ and folds complete source facts; it never reads maintained indexes. It also chec
 final reference targets and unique claims. This deliberate whole-source operation is
 an inspector/test oracle, not a mutation algorithm.
 
+### Distinct order prefixes and intersections
+
+Use `treeDistinct` inside one trusted read transaction. For example, on an
+index ordered by `[customer, date]`, the following returns the first 50
+customer values present in both partitions.
+
+```js
+const {values, metrics} = await engine.read(tx =>
+  treeDistinct(tx, catalog, ['invoiced', 'paid'].map(state => ({
+    tenant, index: ['Order', ['state'], ['customer', 'date']], partition: [state]
+  })), {prefixLength: 1, limit: 50, maxReads: 10000})
+);
+```
+
+One scope gives distinct prefixes. Multiple scopes intersect their leading
+tuples. Use the same tenant, compatible ordered domains and matching business
+meaning. This compares order values, including aliases. It never joins records
+by source ID implicitly. `values` contains decoded tuples in ascending order.
+An optional `range` takes prefix tuple cuts without occurrence IDs. Resume
+after a tuple with `lower:{value:lastTuple,inclusive:false}`. Each call reads
+its own snapshot. `metrics.reads` counts headers and nodes against `maxReads`
+(default 100000), and `metrics.seeks` counts iterator advances. Exceeding
+the budget rejects the whole result. These raw results can disclose private
+values and are restricted to trusted code.
+
 ## Structural declarations (R1)
 
 Models declare `indexes: [{ version, partitionFields, orderFields, roles, inputs,
@@ -106,7 +131,29 @@ using the old revision. They will encounter a transaction conflict or
 | New model with its own indexes, constraints and handlers | Install without scanning business records |
 | New operation schema in `effectModels({...messagingOperations, 'payment.capture': schema})` | Existing variants keep their validation rules |
 | Change or drop an existing model, binding, variant, constraint, ordering or used implementation version | Reject |
-| Add an index to an existing model or a new contributor to an existing tree | Reject pending a separate backfill or validation procedure |
+| Add an ordering, aggregate, binding or contributor over existing records | Use the explicit rebuild below |
+
+For example, when adding a second ordering to an existing model, pause
+writers and workers. Keep the original prepared catalog. Use the same
+store and tenant for both revisions.
+
+```js
+const target = createEngine({store, tenant, catalog: prepareCatalog(nextDefinition)});
+const result = await target.rebuild({fromCatalog: previousCatalog});
+if (result.retirement.pending) await target.retire();
+```
+
+Supply the exact installed catalog. The engine checks its stored manifest,
+preserves each existing binding by slot and each ordering by signature,
+and allows added inputs, aggregates and appended validators. New bindings
+can add contributors or rolling windows. The old schemas, access rules,
+selectors, summary definitions and implementation versions must remain
+unchanged. Use `install` separately for new tagged cases. One transaction
+rebuilds **all derived indexes for this tenant**, verifies the original
+source values, checks the candidate and activates it. Failed validation,
+budget exhaustion or a conflicting writer aborts publication. The candidate
+must fit the adapter's transaction limits. Restart with the new catalog
+after success. This is an operator procedure for each affected tenant.
 
 A tagged model can declare `variants:{field,payload,cases}`. The required
 tag field has schema `{type:'string'}` and the payload property must be
@@ -117,7 +164,7 @@ lets the effect model keep an encrypted envelope after request validation.
 The [durable tests](../test/helpers/durable-engine.mjs) demonstrate additive
 installation, incompatible changes, rollback and multiple metadata pages.
 Changing code behind a trusted version requires bumping that version.
-Rebuild only reconstructs the current definition. Format upgrades and
+Format upgrades and
 changes to installed data semantics require a separate release procedure.
 
 ### Grouped orderings and bulk writes
@@ -938,7 +985,7 @@ with a missing marker fails closed. Use engine methods for all work in a
 lifecycle-managed namespace. Authorized contexts for another tenant reject before provider or data I/O.
 Raw adapter writes bypass this lifecycle boundary and remain privileged.
 
-`engine.window({index,partition,range?,limit},{cursor?,limits?})` returns a raw
+`engine.window({index,partition,range?,limit,consistency?},{cursor?,limits?})` returns a raw
 window, an opaque cursor or `null`, selected limits and privileged metrics
 including `scans` and `scannedKeys`. It finds the next complete occurrence
 using subtree sizes, then reads the page and checks for one more match.
@@ -952,9 +999,17 @@ in the active snapshot. The owner merge keeps the full tuple, source and
 slot for the next seek. Costs include authority discovery, opening streams,
 residual filters, hidden contributors and looking for another eligible result.
 
+Both page queries accept `consistency:'checked'` (default) or `'live'`.
+The HTTP `kind:'page'` route passes this field inside `query`. With live
+pages, each request reads the current committed state after the last complete
+key. Rows inserted ahead may appear. A change of sort position can repeat
+or omit a row. Live handles still bind the query, chosen index, generation
+and current authority, including the HTTP session and restore fence.
+Changing modes requires a fresh query.
+
 Each populated business root holds a random revision, size and aggregates.
 Changes to member records update the affected headers, including payload-only
-edits. Resume checks the generation, query, selected index, participating
+edits. Checked resume checks the generation, query, selected index, participating
 partition revisions and current authority. A change elsewhere in a participating
 partition can invalidate the cursor even outside the requested range.
 Changes to other partitions usually preserve it. No global revision is written.
@@ -972,7 +1027,7 @@ promise. Page reads have their own tree and authority limits. The lifecycle
 source budgets apply to inspection and reconstruction. Full checks can detect
 corruption in branches that page reads never visit.
 
-`engine.rebuild({beforeCommit?,mutation?})` pauses writers through the serialized
+`engine.rebuild({beforeCommit?,mutation?,fromCatalog?})` pauses writers through the serialized
 transaction boundary. It reconstructs a scratch candidate from authored facts and
 the retained reservation ledger, checks it independently, verifies exact shared
 source preservation, stages the new derived namespace and independently checks
@@ -981,9 +1036,10 @@ failure leaves the old active generation and its cursors usable. In-flight reads
 finish before activation; old derived entries retire afterwards. A cleanup failure
 returns successful activation with `retirement.pending` and an error; call
 `engine.retire()` to retry. It never turns a known successful activation into an
-apparent rebuild failure. Rebuild currently uses the same prepared catalog;
-definition migration, changed generated sources, online catch-up, persistent crash
-recovery and durable adapter concurrency remain deferred.
+apparent rebuild failure. By default rebuild uses the current catalog.
+[Explicit additive backfill](#adding-a-model-or-operation) also accepts the
+prior catalog. Changing stored source values or catching up online requires
+a separate procedure.
 
 `inspectEngine(engine)` reports active population/generation, derived keys/bytes,
 work counters and runtime. `populateAdaptive(engine,records,options?)` changes
@@ -1178,13 +1234,36 @@ with domain mutations and the original operation receipt in one `engine.transact
 It returns `{effectId,providerOperationId}` to the host; the operation identity is
 immutable. No public route accepts custody/context/provider configuration.
 
-`createEffectWorker({engine,custody,providers,workerId,clock,leaseMs,apply})`
+`createEffectWorker({engine,custody,providers,workerId,clock,leaseMs,apply,sharedQuota})`
 exposes privileged `claim`, `start`, `recordResult`, `runOne`, `reconcile`, `apply`,
 `drain` and `cancel`. Start commits a monotone lease epoch, exact request/revision
 proof and admission charge before network I/O. The rate interval is
 `(now-windowMs,now]`, including time zero when in range. A committed admission can
 retain its charge after death before dispatch. Callbacks do not silently retry.
 Existing starts require recovery and never send again directly.
+
+To enforce one provider account limit across credentials or tenants,
+configure the trusted synchronous `sharedQuota` resolver on the tenant
+host, effect worker or self-hosted `workerLimits`. For example, if all
+credentials for one mail provider share the same contract, use
+
+```js
+function sharedQuota({provider, tenant, credentialId}) {
+  if (provider === 'mail') return {id: 'mail-account-1', limit: 300, windowMs: 60000};
+  return null;
+}
+```
+
+Use a stable account ID across credential rotations. The ID alone selects
+the shared partition. Return `null` explicitly for unpooled credentials.
+Limits and durations must be positive safe integers. Every writer sharing
+the account must use the same store, physical prefix, clock basis, mapping
+and policy. A different policy on an existing ID fails with `QUOTA_MISMATCH`.
+Credential and owner limits still apply. An accepted start also writes a
+private charge in the same transaction. Replays reuse the start. After a
+shared rate rejection, automatic retry waits the configured window.
+`await host.checkSharedQuotas()` checks that private inventory. Charges
+remain stored for audit. The engine cannot count activity outside this store.
 
 Provider calls execute outside transactions. Immutable accepted/rejected/unknown/
 fenced-absent facts retain the original operation, attempt and observer epoch.
@@ -1261,20 +1340,30 @@ On shutdown await `host.close()` and then close the caller-owned store.
   `providers` and `worker` for effects, `webhooks`, `http` service options
   and `queues({engine,identity,clock,checkFence})` returning subscriptions.
   Keep provider keys and object namespaces distinct across tenants.
-- `start` reconciles before listening. The shared host reads the durable
-  directory, then scans each tenant's active root prefix for indexes with an
-  integer minimum. This can include business indexes with a minimum. Rows
-  arrive in batches of 128 inside one snapshot per tenant. The host matches
-  populated keys to subscriptions and uses the summaries already read.
-  An idle tenant on the current revision needs no configured runtime at
-  restart. A request, an occupied candidate prefix or a catalog install
-  can open one. Opened runtimes and their subscription routes stay cached.
+- `await host.start({host,port,reconcileMs,maxJobs})` opens the listener
+  and starts discovery in the background. Automatic dispatch can use the
+  first published roots. `reconcileMs:0` starts one background pass with
+  manual dispatch. For a complete directory walk, await
+  `host.scheduler.reconcile()` and check `host.scheduler.progress()`.
+  An unfinished walk and partial totals are normal during startup.
+- The host enumerates tenants and scans active root headers for indexes with
+  an integer minimum. This can include business indexes. Each transaction
+  reads at most 128 headers. Generation changes interrupt that tenant's
+  scan. A slow tenant occupies one discovery lane. Other lanes can publish
+  independently up to `scheduling.concurrency` (default 4).
+- A request, a populated candidate prefix or a catalog installation may
+  open a tenant runtime. The host keeps at most `maxIdleTenants` idle
+  runtimes (default 128, zero disables caching). `host.cache()` reports
+  `{runtimes,idle,maxIdleTenants}`. Requests, queue memberships, pending
+  signals, workers and active scans pin their runtime. For direct operator
+  work, use `await host.withTenant(id, async runtime => { ... })` to pin it
+  until the callback settles. After eviction, a new runtime cannot resume old
+  page handles. A retained `open` handle may still access the engine but loses
+  local wakeups. Reopen after a restore.
 - Enrollment announces populated roots after commit. A local edit can wake
-  an empty queue. A missed signal or remote write is repaired on the next
-  pass. `reconcileMs:0` selects manual scheduling through `host.scheduler`.
-  A configuration failure is reported and retried on a later pass. Reopen
-  after a restore. Tenant installation is atomic per tenant. Hosts running
-  different catalog revisions should avoid overlapping service.
+  an empty queue. A missed signal or remote write is repaired on a later
+  pass. Configuration failures are reported and retried. Install compatible
+  revisions per tenant and avoid running overlapping catalog versions.
 
 ### Scheduling from durable roots
 
@@ -1303,14 +1392,17 @@ await scheduler.stop();
 These are trusted host functions. Register each tenant, index and partition once.
 A custom subscription supplies `{engine,index,partition,resource,run,priority?,due?}`.
 The index needs a minimum integer aggregate named by `due` (default `nextDue`).
-Use distinct nonempty resource names. A smaller integer subscription priority
-breaks ties in wake times. Equal groups take turns.
+Use nonempty resource names. Among **all currently eligible roots** a
+smaller subscription priority wins. Equal priorities prefer earlier wake
+times and exact ties take turns. Priority never advances a future job.
+Sustained higher-priority work can delay lower-priority queues.
 
-To order simultaneous roots by more fields, supply the scheduler with
+To rank ready roots by more fields, supply the scheduler with
 `dispatchOrder:{fields:['class','largestFirst'],project:({priority,count})=>[priority,-count]}`.
 The pure projector receives the same detached snapshot as the optional
 runtime projection below. Return one safe integer or equivalent bigint per
-field. Wake time stays first and a rotating tie-breaker stays last.
+field. Ranks compare lexicographically. `peek` shows chronological wake
+order for diagnostics, while dispatch searches the eligible prefix by rank.
 
 `run({maxJobs})` must limit
 its work, recheck the source transactionally, and return `{outcomes}`. Handlers
@@ -1320,20 +1412,21 @@ handlers run independently. Manual dispatch awaits its own handlers.
 Automatic dispatch reserves a share of the budget per worker, leaving slots
 for later arrivals. `stop()` drains admitted handlers. A synchronous
 optional `capacity({groups,count,nextDue,wake,now,resource,maxJobs,readyGroups,
-queuedInReadyGroups,activeWorkers,reserved,aggregates,sampledGroups,dueInSample,
-estimatedDemand})` can lower the budget to zero.
+queuedInReadyGroups,activeWorkers,reserved,aggregates,selectedGroups,selectedDue,
+unorderedGroups})` can lower the budget to zero.
 
-`queuedInReadyGroups` includes future tasks. With `capacity` or `jobsPerWorker`,
-the scheduler samples at most one dispatch window of ready groups. For indexes
-where every binding orders first by the same integer as the minimum due
-aggregate, a subtree count finds the number due at the current clock in
-O(log n) node reads per sampled group. It includes ties. Singletons use the
-summary. `sampledGroups` and `dueInSample` describe this sample.
-`estimatedDemand` replaces those groups' totals with their due counts and
-retains total counts for unsampled groups. It can overestimate launchable work.
-Leases, quotas and provider availability still apply. With `jobsPerWorker`,
-divide this estimate by the positive target, round up and account for active
-workers. Each sampled group receives at most its due count.
+`readyGroups` and `queuedInReadyGroups` report the current runtime prefix.
+The latter includes future tasks in those groups. For each selected group
+where every binding orders first by the exact due selector, a subtree
+count finds the number due at the current clock including ties. This costs
+O(log n) node reads per group and reads no task bodies. `selectedDue` sums
+these counts as a bigint. `selectedGroups` includes the `unorderedGroups`
+whose custom minimum permits only a conservative one-job offer each.
+With `jobsPerWorker`, divide selected due work plus one per unordered group
+by the positive target, round up and account for active workers. Group
+shares are capped at the respective count. These observations can come
+from different snapshots. Workers still validate membership, leases,
+credentials and quotas. No global due count is inferred.
 
 Empty work delays a group by `retryMs`
 (default 1000). Repeated errors double the delay up to 64 times that base.
@@ -1341,11 +1434,16 @@ Empty work delays a group by `retryMs`
 
 `const unregister = await scheduler.register(entries)` adds groups immediately.
 `await unregister()` removes them and waits for their active handlers. An
-optional `discover()` supplies a complete trusted iterable or async iterable
-of subscriptions during initial and full refresh. Keep engine identity,
-resource, priority and due selector stable until removal. Static registrations
-cannot overlap this directory. A failed discovery preserves the previous
-directory and adds `discoveryError` to the refresh result.
+optional `discover({signal,batchSize})` supplies a complete trusted
+iterable or async iterable. Honor the abort signal during external I/O
+so shutdown can drain the iterator. Keep engine identity, resource, priority
+and due selector stable until removal. Static registrations cannot overlap
+this directory. The scheduler publishes up to `reconcileBatchSize` roots
+per discovery batch (default 256). A slow async source can publish a shorter
+page. A failed traversal retains already published changes, skips the
+absence sweep and returns `discoveryError`. A shared host that cannot read
+one tenant keeps that tenant's entries and can remove confirmed missing
+roots elsewhere.
 
 For additional runtime indexes supply `projection: {catalog, model, project}`.
 `project({tenant,index,partition,resource,priority,count,nextDue,wake,aggregates})`
@@ -1366,13 +1464,29 @@ built-in due order still controls dispatch. See the
 `engine.subscribeIndex(signature, listener)` returns an unsubscribe function.
 A successful local transaction signals each affected partition once. Signals
 carry the tuple only. A rollback sends none. A lost acknowledgment, another
-writer or a restart can leave the cache stale. `flush()` rereads dirty roots,
-`reconcile()` covers all registered roots and removes empty ones. Both return
-`{roots,failed}`. A read failure temporarily removes affected entries until a
-successful refresh. `start()` performs an initial reconciliation, handles
-signals and schedules the nearest wake or periodic repair. `summary()` and
-`peek()` inspect the in-memory snapshot. Count includes future tasks and
-in-flight leases. `nextDue` comes from storage and `wake` includes local backoff.
+writer or a restart can leave the cache stale. `flush()` rereads queued
+changes in batches. Before the first walk a manual flush or dispatch
+initiates reconciliation. `start()` schedules an eager first pass and handles
+signals and wakeups independently of the directory reader.
+`reconcile()` starts a full walk, or joins and expedites the current walk.
+It returns `{roots,failed}` plus `discoveryError` on traversal failure.
+`roots` counts observations considered. Explicit subscriptions can include
+empty partitions. A tenant host counts matching populated headers.
+
+Use `scheduler.progress()` for `running`, `pass`, `batches`, `tenants`,
+`roots`, `failed`, `removed`, `complete` and the last successful
+`completedAt` in epoch milliseconds. Finished passes include `durationMs`.
+Coverage means that traversal succeeded. The directory is read across
+snapshots, so totals can still lag concurrent writes. Automatic walks use
+the previous tenant count (or registration count) and elapsed work time
+to spread batches across `reconcileMs` (default 60000). One million tenants
+over six hours implies about 46.3 tenants per second, plus the cost of
+reading populated headers. The interval is a target. Slow reads, new
+tenants and foreground work can extend it. Walks never overlap.
+
+`summary()` and `peek()` inspect the published subset. Count includes future
+tasks and in-flight leases. `nextDue` comes from storage and `wake` includes
+local backoff.
 No global runtime summary grants permission, reserves a task or admits a quota.
 
 ## Delivered email and phone proofs (D2b)

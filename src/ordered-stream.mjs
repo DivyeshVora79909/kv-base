@@ -3,14 +3,14 @@ import { decodeDomain, fail } from './values.mjs';
 import { rootKey, nodeKey, occurrenceToken } from './keys.mjs';
 import { compareKey, belowRange, aboveRange, containsRange } from './range.mjs';
 
-const corrupt = () => fail('CORRUPT_STATE', 'Invalid owner stream tree');
+const corrupt = () => fail('CORRUPT_STATE', 'Invalid ordered stream tree');
 
 /** Internal same-snapshot inorder iterator. The caller supplies normalized cuts
  * and a budgeted fetch(keys, nodes) operation. A persistent stack avoids seeking
  * from the root for every row; loaded nodes and pending heads are never refetched.
  * Pruned subtrees remain the independent full checker's responsibility.
  */
-export async function createOwnerStream(catalog, scope, range, fetch, components) {
+export async function createOrderedStream(catalog, scope, range, fetch, components) {
   scope = normalizeScope(catalog, scope);
   const headerKey = rootKey(catalog, scope);
   const fixedScope = structuredClone(scope),
@@ -25,46 +25,42 @@ export async function createOwnerStream(catalog, scope, range, fetch, components
     (!header || typeof header.head !== 'string' || typeof header.revision !== 'string')
   )
     corrupt();
-  const cache = new Map(),
-    parents = new Map(),
+  const parents = new Set(),
     stack = [];
   let pending = header === undefined ? null : { token: header.head };
-  if (pending) parents.set(pending.token, null);
+  if (pending) parents.add(pending.token);
   let reading = false;
 
   async function load(item) {
-    let node = cache.get(item.token);
-    if (!node) {
-      const values = await fetch([nodeKey(catalog, fixedScope, item.token)], true);
-      if (!Array.isArray(values) || values.length !== 1) corrupt();
-      node = values[0];
-      try {
-        if (
-          !node ||
-          occurrenceToken(node) !== item.token ||
-          !Number.isSafeInteger(node.height) ||
-          node.height < 1 ||
-          !Number.isSafeInteger(node.size) ||
-          node.size < 1 ||
-          ![node.left, node.right].every(link => link === null || typeof link === 'string')
-        )
-          corrupt();
-        decodeDomain(domain, node.order);
-        decodeDomain('id', node.sourceId);
-        decodeDomain('string', node.slot);
-      } catch {
+    let node;
+    const values = await fetch([nodeKey(catalog, fixedScope, item.token)], true);
+    if (!Array.isArray(values) || values.length !== 1) corrupt();
+    node = values[0];
+    try {
+      if (
+        !node ||
+        occurrenceToken(node) !== item.token ||
+        !Number.isSafeInteger(node.height) ||
+        node.height < 1 ||
+        !Number.isSafeInteger(node.size) ||
+        node.size < 1 ||
+        ![node.left, node.right].every(link => link === null || typeof link === 'string')
+      )
         corrupt();
-      }
-      // Claim links even when their subtrees will be pruned. A loaded branch
-      // cannot link back to an ancestor or share a child with another branch.
-      for (const token of [node.left, node.right]) {
-        if (token === null) continue;
-        if (parents.has(token)) corrupt();
-        parents.set(token, item.token);
-      }
-      if (node.left === null && node.right === null && (node.height !== 1 || node.size !== 1)) corrupt();
-      cache.set(item.token, node);
+      decodeDomain(domain, node.order);
+      decodeDomain('id', node.sourceId);
+      decodeDomain('string', node.slot);
+    } catch {
+      corrupt();
     }
+    // Claim links even when their subtrees will be pruned. A loaded branch
+    // cannot link back to an ancestor or share a child with another branch.
+    for (const token of [node.left, node.right]) {
+      if (token === null) continue;
+      if (parents.has(token)) corrupt();
+      parents.add(token);
+    }
+    if (node.left === null && node.right === null && (node.height !== 1 || node.size !== 1)) corrupt();
     if (
       (item.lower && compare(node, item.lower) <= 0) ||
       (item.upper && compare(node, item.upper) >= 0) ||
@@ -90,10 +86,15 @@ export async function createOwnerStream(catalog, scope, range, fetch, components
     return false;
   }
 
-  async function next() {
-    if (reading) fail('INVALID_READ', 'Owner stream advances must be sequential');
+  const rightOf = ({ node, upper }) =>
+    node.right === null ? null : { token: node.right, lower: node, upper, parent: node };
+  async function next(before) {
+    if (reading) fail('INVALID_READ', 'Ordered stream advances must be sequential');
     reading = true;
     try {
+      // A monotone lower cut can discard an entire pending left branch
+      // and its pivot, even when the pivot has many equal leading fields.
+      while (before && stack.length && before(stack.at(-1).node)) pending = rightOf(stack.pop());
       for (;;) {
         while (pending) {
           if (components && disjoint(pending)) {
@@ -102,9 +103,8 @@ export async function createOwnerStream(catalog, scope, range, fetch, components
           }
           const item = pending,
             node = await load(item);
-          if (belowRange(domain, node, cuts)) {
-            pending =
-              node.right === null ? null : { token: node.right, lower: node, upper: item.upper, parent: node };
+          if ((before && before(node)) || belowRange(domain, node, cuts)) {
+            pending = rightOf({ node, upper: item.upper });
           } else if (aboveRange(domain, node, cuts)) {
             pending =
               node.left === null ? null : { token: node.left, lower: item.lower, upper: node, parent: node };
@@ -116,10 +116,7 @@ export async function createOwnerStream(catalog, scope, range, fetch, components
         }
         const item = stack.pop();
         if (!item) return undefined;
-        pending =
-          item.node.right === null
-            ? null
-            : { token: item.node.right, lower: item.node, upper: item.upper, parent: item.node };
+        pending = rightOf(item);
         if (
           !components ||
           components.every(

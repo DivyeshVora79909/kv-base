@@ -1,7 +1,7 @@
 // Synthetic per-tenant root snapshots drive the actual directory, indexes
 // and repair loop. No queue records, network I/O or provider calls.
 import assert from 'node:assert/strict';
-import { createRootScheduler, prepareCatalog } from '../../src/index.mjs';
+const { createRootScheduler, prepareCatalog } = await import(process.env.KV_BASE_BENCH_MODULE ?? '../../src/index.mjs');
 import { occurrenceToken } from '../../src/keys.mjs';
 
 const index=['Task',['resource'],['due']];
@@ -33,7 +33,16 @@ for(const size of [1000,10000,100000]) {
   const scheduler=createRootScheduler({discover:()=>directory});
   try {
     const start=performance.now();
-    assert.deepEqual(await scheduler.reconcile(),{roots:size,failed:0});
+    const building=scheduler.reconcile();
+    let firstGroups,done=false;
+    building.then(()=>done=true,()=>done=true);
+    do {
+      await new Promise(resolve=>setImmediate(resolve));
+      firstGroups=(await scheduler.summary()).groups;
+    } while (!firstGroups && !done);
+    const firstMs=elapsed(start);
+    assert.deepEqual(await building,{roots:size,failed:0});
+    assert.equal(firstGroups,scheduler.progress?256:size);
     const coldMs=elapsed(start);
     assert.equal(gets,size);
     assert.equal((await scheduler.summary()).count,BigInt(size));
@@ -53,7 +62,7 @@ for(const size of [1000,10000,100000]) {
     const repairMs=elapsed(repair);
     assert.equal(gets,size*2+1);
     assert.equal((await scheduler.summary()).nextDue,1n);
-    console.log(JSON.stringify({size,coldMs,signalMs,repairMs,gets,signals,peakKiB:process.resourceUsage().maxRSS}));
+    console.log(JSON.stringify({size,firstGroups,firstMs,coldMs,signalMs,repairMs,gets,signals,peakKiB:process.resourceUsage().maxRSS}));
   } finally { await scheduler.stop(); }
   assert.equal(listeners,0);
 }

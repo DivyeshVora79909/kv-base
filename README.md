@@ -8,7 +8,9 @@ Start with [the report app](examples/reports.mjs). One model defines client
 access, legal state changes, a rolling limit and a queue. Its worker calculates
 the result and publishes it in the same transaction that removes the work
 from the queue. The [shared host](docs/api.md#one-host-for-many-tenants) uses
-one HTTP listener and a durable tenant directory. The [tests](test/helpers/durable-engine.mjs)
+one HTTP listener and a durable tenant directory. It accepts requests as soon
+as it listens and starts scheduling from the first batch of queue summaries.
+The [tests](test/helpers/durable-engine.mjs)
 take this app through login, two tenants, restart, retry and rebuild.
 
 The [design brief](CONTEXT.md) follows a single invoice change from input to
@@ -25,8 +27,10 @@ use the same queue machinery.
 
 Start with a fresh format 5 namespace. You can [install another model or
 operation](docs/api.md#adding-a-model-or-operation) without rebuilding
-existing indexes. Ordinary pages seek the last key and check only the
-participating partitions. Full inventory checks remain available through
+existing indexes. To add an ordering to populated data, use a checked
+[backfill](docs/api.md#adding-a-model-or-operation). Pages check the
+participating partitions by default. Use `consistency: 'live'` to continue
+from the last key as records change. Full inventory checks remain available through
 `engine.check()`. Models are private unless they opt in with
 `access: true`. Declare `http: 'read'` or `http: 'write'` for the generic
 routes. Authorized reads can select a compatible index by observed

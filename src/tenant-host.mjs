@@ -1,3 +1,4 @@
+import { checkSharedQuotas } from './shared-quota.mjs';
 import { prepareCatalog, validateRecord } from './catalog.mjs';
 import { createEngine } from './lifecycle.mjs';
 import { createIdentity } from './identity.mjs';
@@ -6,7 +7,8 @@ import { openObjectStore } from './objects.mjs';
 import { createWebhookInbox } from './webhooks.mjs';
 import { httpListener, serviceHandler } from './service.mjs';
 import { checkStore } from './check.mjs';
-import { createRootScheduler, scannedRoot, validateSubscriptions } from './root-scheduler.mjs';
+import { discoveryPage } from './reconciliation.mjs';
+import { createRootScheduler, scannedRoot, retainGroup, validateSubscriptions } from './root-scheduler.mjs';
 import { mutateInTransaction } from './mutate.mjs';
 import { namespace } from './namespace.mjs';
 import { rootKey, sourceKey, sourcePrefix, timedRootsPrefix } from './keys.mjs';
@@ -48,14 +50,19 @@ export function createTenantHost({
   configure,
   clock = Date.now,
   scheduling = {},
+  maxIdleTenants = 128,
+  sharedQuota,
   onError = () => {},
 }) {
   if (
     !store?.capabilities?.durable ||
     !catalog?.identity ||
     typeof configure !== 'function' ||
+    (sharedQuota !== undefined && typeof sharedQuota !== 'function') ||
     typeof clock !== 'function' ||
     typeof onError !== 'function' ||
+    !Number.isSafeInteger(maxIdleTenants) ||
+    maxIdleTenants < 0 ||
     scheduling.discover ||
     scheduling.subscriptions
   )
@@ -144,7 +151,14 @@ export function createTenantHost({
         clock,
         getAuthority: identity.getAuthorityInTransaction,
       });
-      effects = createEffectWorker({ ...worker, engine, custody, providers, clock });
+      effects = createEffectWorker({
+        ...worker,
+        engine,
+        custody,
+        providers,
+        clock,
+        sharedQuota: sharedQuota ?? worker?.sharedQuota,
+      });
       subscriptions.push(...effectSubscriptions(engine, effects));
     }
     if (webhooks) {
@@ -176,102 +190,199 @@ export function createTenantHost({
       checkFence: getRestoreFence,
     };
   }
-  // One listener per configured index handles transitions from empty to nonempty.
-  // The scheduler only retains active groups. A cold, idle tenant needs no handlers.
-  const unwatch = new Set(),
-    subscriptionsByRoot = new WeakMap();
+  // Active scheduler entries, requests and walks pin their runtime. Idle
+  // runtimes share a bounded least-recently-used cache, including listeners.
+  const idle = new Map(),
+    routes = new WeakMap();
+  function retain(runtime) {
+    const state = routes.get(runtime);
+    state.users++;
+    idle.delete(runtime.tenant);
+    return () => {
+      if (--state.users || !tenants.has(runtime.tenant)) return;
+      idle.set(runtime.tenant, runtime);
+      if (idle.size > maxIdleTenants) {
+        const id = idle.keys().next().value;
+        for (const unsubscribe of routes.get(idle.get(id)).unsubscribe) unsubscribe();
+        idle.delete(id);
+        tenants.delete(id);
+      }
+    };
+  }
   function watch(runtime) {
     const byRoot = new Map(),
-      watched = new Set();
+      watched = new Set(),
+      unsubscribe = [];
+    routes.set(runtime, { byRoot, unsubscribe, users: 0 });
     const key = (index, partition) => rootKey(catalog, { tenant: runtime.tenant, index, partition });
     for (const entry of runtime.subscriptions) {
       const signature = canonical(entry.index);
-      byRoot.set(key(entry.index, entry.partition), entry);
+      byRoot.set(key(entry.index, entry.partition), { ...entry, [retainGroup]: () => retain(runtime) });
       if (watched.has(signature)) continue;
       watched.add(signature);
-      unwatch.add(
+      unsubscribe.push(
         runtime.engine.subscribeIndex(entry.index, partition => {
           const item = byRoot.get(key(entry.index, partition));
-          if (item) scheduler[scannedRoot](item);
+          if (item && !closing) scheduler[scannedRoot](item);
         }),
       );
     }
-    subscriptionsByRoot.set(runtime, byRoot);
     return runtime;
   }
-  // Only successful registrations can populate this cache. Concurrent
-  // reconciliation and HTTP requests share one engine and its commit hooks.
-  function open(tenant) {
+  async function acquire(tenant, created) {
     if (!tenants.has(tenant)) {
-      const opening = build(tenant).then(async runtime => {
-        await runtime.engine.install({ beforeCommit: runtime.checkFence });
-        return watch(runtime);
-      });
+      const opening = created
+        ? Promise.resolve(watch(created))
+        : build(tenant).then(async runtime => {
+            await runtime.engine.install({ beforeCommit: runtime.checkFence });
+            return watch(runtime);
+          });
       tenants.set(tenant, opening);
       opening.catch(() => {
         if (tenants.get(tenant) === opening) tenants.delete(tenant);
       });
     }
-    return tenants.get(tenant);
+    const runtime = await tenants.get(tenant);
+    return { runtime, release: retain(runtime) };
   }
-  async function lookup(tenant) {
+  async function lookup(tenant, fn) {
     tenantId(tenant);
     if (!tenants.has(tenant)) {
       const row = await store.read(tx => records(tx).get(sourceKey(system, tenant)));
       if (!row || check(row) !== tenant) fail('UNKNOWN_TENANT', 'Unknown tenant');
     }
-    return open(tenant);
+    const { runtime, release } = await acquire(tenant);
+    try {
+      return await fn(runtime);
+    } finally {
+      release();
+    }
   }
   const timed = Object.values(catalog.indexes).some(index => index.timed);
-  async function populated(id) {
-    if (!timed) return [];
+  // One transaction per page. A rebuild between pages invalidates the
+  // coverage proof, so an interrupted tenant can never cause a removal sweep.
+  async function* populated(id, limit, signal) {
+    if (!timed) return;
     const prefix = timedRootsPrefix(catalog, id);
-    const scan = engine =>
-      engine.read(async tx => {
-        const headers = new Map();
-        let gt;
-        for (;;) {
-          const rows = await tx.scan({ prefix, limit: 128, ...(gt ? { gt } : {}) });
-          for (const row of rows) headers.set(row.key, row.value);
-          if (rows.length < 128) return headers;
-          gt = rows.at(-1).key;
-        }
-      });
-    let headers;
+    let lease, gt, generation;
     try {
-      headers = await scan(
-        tenants.has(id) ? (await open(id)).engine : createEngine({ store, catalog, tenant: id }),
-      );
-    } catch (error) {
-      if (error.code !== 'CATALOG_MISMATCH') throw error;
-      // A new release may need to install additive declarations first.
-      headers = await scan((await open(id)).engine);
-    }
-    if (!headers.size) return [];
-    const byRoot = subscriptionsByRoot.get(await open(id)),
-      entries = [];
-    for (const [key, header] of headers) {
-      const entry = byRoot.get(key);
-      if (entry) entries.push({ ...entry, [scannedRoot]: header });
-    }
-    return entries;
-  }
-  async function* discover() {
-    const width = scheduling.concurrency ?? 4;
-    const load = id =>
-      populated(id).catch(error => {
-        report(error);
-        return [];
-      });
-    let batch = [];
-    for await (const id of list()) {
-      batch.push(id);
-      if (batch.length === width) {
-        for (const group of await Promise.all(batch.map(load))) yield* group;
-        batch = [];
+      if (tenants.has(id)) lease = await acquire(id);
+      const engine = lease?.runtime.engine ?? createEngine({ store, catalog, tenant: id });
+      while (!signal?.aborted) {
+        const scan = engine =>
+          engine.read(async (tx, state) => ({
+            generation: state.generation,
+            rows: await tx.scan({ prefix, limit, ...(gt ? { gt } : {}) }),
+          }));
+        let page;
+        try {
+          page = await scan(engine);
+        } catch (error) {
+          if (error.code !== 'CATALOG_MISMATCH' || lease) throw error;
+          lease = await acquire(id);
+          page = await scan(lease.runtime.engine);
+        }
+        if (generation !== undefined && generation !== page.generation)
+          fail('GENERATION_CHANGED', 'Queue generation changed during discovery');
+        generation = page.generation;
+        if (!page.rows.length) return;
+        lease ??= await acquire(id);
+        const { byRoot } = routes.get(lease.runtime),
+          entries = [];
+        for (const { key, value } of page.rows) {
+          const entry = byRoot.get(key);
+          if (entry) entries.push({ ...entry, [scannedRoot]: value });
+        }
+        yield entries;
+        if (page.rows.length < limit) return;
+        gt = page.rows.at(-1).key;
       }
+    } finally {
+      lease?.release();
     }
-    for (const group of await Promise.all(batch.map(load))) yield* group;
+  }
+
+  async function* discover({ signal, batchSize }) {
+    const width = scheduling.concurrency ?? 4;
+    const limit = Math.min(batchSize, 128);
+    // Each lane holds at most one page. A slow tenant cannot prevent another
+    // lane publishing its results. Pull the next page only after publication.
+    const directory = list(),
+      lanes = new Set(),
+      ready = [];
+    let waiter,
+      exhausted = false;
+    const read = lane => {
+      lane.pending = (async () => {
+        try {
+          if (!lane.pages) {
+            const item = await directory.next();
+            if (item.done) return { end: true };
+            lane.tenant = item.value;
+            lane.pages = populated(item.value, limit, signal);
+          }
+          const { done, value } = await lane.pages.next();
+          if (done) lane.pages = null;
+          return { entries: value ?? [], tenants: +done };
+        } catch (error) {
+          if (!lane.pages) return { error };
+          report(error);
+          lane.pages = null;
+          return { entries: [], tenants: 1, failed: lane.tenant };
+        }
+      })().then(result => {
+        ready.push({ lane, result });
+        waiter?.resolve();
+      });
+    };
+    for (let i = 0; i < width; i++) {
+      const lane = {};
+      lanes.add(lane);
+      read(lane);
+    }
+    try {
+      while (lanes.size && !signal.aborted) {
+        if (!ready.length) {
+          waiter = Promise.withResolvers();
+          await waiter.promise;
+          waiter = undefined;
+        }
+        const resume = [],
+          entries = [],
+          failures = [];
+        let tenants = 0;
+        while (ready.length && tenants < batchSize) {
+          const { lane, result } = ready[0];
+          if (result.error) throw result.error;
+          if (result.end) {
+            ready.shift();
+            exhausted = true;
+            lanes.delete(lane);
+            continue;
+          }
+          if (entries.length + result.entries.length > batchSize) break;
+          ready.shift();
+          entries.push(...result.entries);
+          tenants += result.tenants;
+          if (result.failed) failures.push(result.failed);
+          resume.push(lane);
+        }
+        if (!resume.length) continue;
+        yield { [discoveryPage]: true, entries, tenants, failures };
+        for (const lane of resume) {
+          if (exhausted && !lane.pages) lanes.delete(lane);
+          else if (!signal.aborted) read(lane);
+        }
+      }
+    } finally {
+      await Promise.all(
+        Array.from(lanes, async lane => {
+          await lane.pending;
+          await lane.pages?.return();
+        }),
+      );
+      await directory.return();
+    }
   }
   async function checkDirectory() {
     return checkStore({ read: fn => store.read(tx => fn(records(tx))) }, directory, system);
@@ -312,12 +423,14 @@ export function createTenantHost({
       if (seed) await seed(tx, runtime);
     });
     if (!seed && !sources.length) return { tenant };
-    if (!tenants.has(tenant)) tenants.set(tenant, Promise.resolve(watch(runtime)));
-    // A missed hint cannot invalidate the durable enrollment.
+    const lease = await acquire(tenant, runtime);
     try {
-      await scheduler.announce(await populated(tenant));
+      for await (const entries of populated(tenant, Math.min(128, scheduling.reconcileBatchSize ?? 256)))
+        if (entries.length) await scheduler.announce(entries);
     } catch (error) {
       report(error);
+    } finally {
+      lease.release();
     }
     return { tenant };
   }
@@ -332,9 +445,8 @@ export function createTenantHost({
         fail('UNKNOWN_TENANT', 'Unknown route');
       }
       if (encodeURIComponent(tenant) !== match[1]) fail('UNKNOWN_TENANT', 'Unknown route');
-      const runtime = await lookup(tenant);
       request.url = match[2];
-      await runtime.handle(request, response);
+      await lookup(tenant, runtime => runtime.handle(request, response));
     } catch (error) {
       request.resume();
       const unknown = ['UNKNOWN_TENANT', 'INVALID_TENANT', 'INVALID_VALUE'].includes(error.code);
@@ -355,10 +467,9 @@ export function createTenantHost({
     if (started) invalid();
     started = true;
     try {
-      const result = await scheduler.reconcile();
-      if (result.discoveryError) fail(result.discoveryError, 'Tenant enumeration failed');
       const address = await listener.listen({ host, port });
-      if (reconcileMs) scheduler.start({ reconcileMs, maxJobs });
+      if (reconcileMs === 0) void scheduler.reconcile();
+      else scheduler.start({ reconcileMs, maxJobs });
       return address;
     } catch (error) {
       await listener.close();
@@ -371,8 +482,11 @@ export function createTenantHost({
       await Promise.allSettled([...pending]);
       await listener.close();
       await scheduler.stop();
-      for (const unsubscribe of unwatch) unsubscribe();
-      unwatch.clear();
+      for (const opening of tenants.values()) {
+        const runtime = await opening.catch(() => null);
+        if (runtime) for (const unsubscribe of routes.get(runtime).unsubscribe) unsubscribe();
+      }
+      idle.clear();
       tenants.clear();
     })());
   }
@@ -380,8 +494,11 @@ export function createTenantHost({
     scheduler,
     list,
     checkDirectory: () => admit(checkDirectory),
+    checkSharedQuotas: () => admit(() => checkSharedQuotas(store)),
     create: (...args) => admit(() => create(...args)),
-    open: id => admit(() => lookup(id)),
+    open: id => admit(() => lookup(id, runtime => runtime)),
+    withTenant: (id, fn) => admit(() => lookup(id, fn)),
+    cache: () => ({ runtimes: tenants.size, idle: idle.size, maxIdleTenants }),
     start: options => admit(() => start(options)),
     close,
   });

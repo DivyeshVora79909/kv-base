@@ -1,7 +1,7 @@
 import { prepareCatalog, projectRecord } from './catalog.mjs';
 import { createMemoryStore } from './memory.mjs';
 import { resolveIndex } from './index-declaration.mjs';
-import { editPartition, partitionEdits, readRoot, treeAggregate } from './tree.mjs';
+import { bestInPrefix, editPartition, partitionEdits, readRoot, treeAggregate } from './tree.mjs';
 import { treeReadWindow } from './read-window.mjs';
 import { canonical, fail } from './values.mjs';
 
@@ -31,12 +31,13 @@ function dispatchIndex(fields) {
             partitionFields: index[1],
             orderFields: index[2],
             roles: { resource: 'string', ...Object.fromEntries(index[2].map(key => [key, 'integer'])) },
-            inputs: { groups: 'integer', count: 'integer', due: 'integer', wake: 'integer' },
+            inputs: { groups: 'integer', count: 'integer', due: 'integer', wake: 'integer', score: 'integer' },
             aggregates: {
               groups: aggregate('sum', 'groups'),
               count: aggregate('sum', 'count'),
               nextDue: aggregate('min', 'due'),
               wake: aggregate('min', 'wake'),
+              best: aggregate('min', 'score'),
             },
           },
         ],
@@ -121,11 +122,14 @@ export function rootIndexes(projection, dispatchOrder) {
     });
     same = same && ranks.every((value, i) => previous.order[i + 1] === value);
     const order = same ? previous.order : [wake, ...ranks, ++turn];
+    // All rank components are bounded signed integers. One radix step
+    // exceeds their full span, preserving the exact lexicographic order.
+    const best = ranks.reduce((score, value) => score * (2n * maximum + 1n) + value, 0n);
     const row = {
       sourceId: group.source,
       slot: 'root',
       order,
-      contributions: { groups: 1n, count, nextDue, wake },
+      contributions: { groups: 1n, count, nextDue, wake, best },
       signature,
     };
     if (project) {
@@ -167,15 +171,7 @@ export function rootIndexes(projection, dispatchOrder) {
   }
   async function publish(changes) {
     if (!changes.length) return;
-    // A cold forest is private until all batches have committed. Bound the
-    // transient transaction overlay while preserving all-or-nothing publication.
-    const batchSize = 4096;
-    if (!bySource.size && changes.length > batchSize) {
-      const candidate = createMemoryStore();
-      for (let i = 0; i < changes.length; i += batchSize)
-        await apply(candidate, changes.slice(i, i + batchSize));
-      memory = candidate;
-    } else await apply(memory, changes);
+    await apply(memory, changes);
     for (const { group, row } of changes) {
       group.row = row;
       group.ran = false;
@@ -199,6 +195,11 @@ export function rootIndexes(projection, dispatchOrder) {
       const { groups, count } = await treeAggregate(tx, runtime, scope(resource), { upper });
       return { readyGroups: Number(groups), queuedInReadyGroups: count };
     });
+  async function eligible(resource, now, limit) {
+    const upper = { value: [now, ...rankUpper, turn] };
+    const rows = await memory.read(tx => bestInPrefix(tx, runtime, scope(resource), upper, 'best', limit));
+    return rows.map(node => bySource.get(node.sourceId));
+  }
   async function first(resource, limit) {
     if (!Number.isSafeInteger(limit) || limit < 1) invalid();
     const { occurrences } = await memory.read(tx =>
@@ -224,6 +225,7 @@ export function rootIndexes(projection, dispatchOrder) {
     publish,
     summary,
     demand,
+    eligible,
     first,
     close() {
       bySource.clear();

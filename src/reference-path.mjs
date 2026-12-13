@@ -1,6 +1,6 @@
 import { assertJson, canonical, decodeDomain, fail, selectValue } from './values.mjs';
 import { readBatches } from './kv-data.mjs';
-import { createOwnerStream } from './owner-stream.mjs';
+import { createOrderedStream } from './ordered-stream.mjs';
 import { sourceKey, incomingPrefix, incomingKey } from './keys.mjs';
 
 const own = (value, key) => Object.hasOwn(value, key);
@@ -145,7 +145,7 @@ export async function affectedPathContributors(tx, catalog, tenant, changes, sta
       const view = model.memberships.find(m => m.slot === reference.reverseSlot).view;
       const key = canonical([view,targetId]);
       if (!dimensions.has(key)) {
-        const stream = await createOwnerStream(catalog, {tenant,view,partition:[targetId]}, {}, keys => tx.getMany(keys));
+        const stream = await createOrderedStream(catalog, {tenant,view,partition:[targetId]}, {}, keys => tx.getMany(keys));
         const children = [];
         for (let node; (node = await stream.next());) {
           metrics.reverseVisits = (metrics.reverseVisits ?? 0) + 1;

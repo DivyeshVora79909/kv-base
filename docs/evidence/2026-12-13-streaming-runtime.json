@@ -1,0 +1,126 @@
+{
+  "checkpoint": "Incremental scheduling and checked index backfill",
+  "date": "2026-12-13",
+  "baseRevision": "ef7aef7e624ae89bc5060c5697969e75c6ed5dc7",
+  "runtime": {
+    "node": "v24.22.1",
+    "npm": "11.9.0",
+    "platform": "linux",
+    "arch": "x64"
+  },
+  "sourceIdentity": {
+    "revision": "ef7aef7e624ae89bc5060c5697969e75c6ed5dc7+verified-worktree",
+    "sourceHash": "e098b564d6e3995e179b0b0729dd62e184e3f0199769ebfd254a5683d649778c",
+    "lockHash": "d12b9b2e3c0f04faf380c321a41c8e10a189f1f1fe8411d4c7bb92899cce4599",
+    "catalogIdentity": "514a7b9136246e1df9c9ba1f50703d1a98a1a48fc0eef2f09e280fafae8c22c3"
+  },
+  "gitTrees": {
+    "src": "1d3f171128038ce8c0af43ad0ef3ec1dcbda55db",
+    "examples": "0405edea7da0bd9a207755d85ec918af7524f029",
+    "test": "a83938f541aee64a78cb330bbe7bc52e507faf3d"
+  },
+  "native": {
+    "server": "FoundationDB 7.3 (v7.3.81)\nsource version d40f65d20e4ac102c788e9bdec4160c1c1306dd3\nprotocol fdb00b073000000",
+    "cli": "FoundationDB CLI 7.3 (v7.3.81)\nsource version d40f65d20e4ac102c788e9bdec4160c1c1306dd3\nprotocol fdb00b073000000"
+  },
+  "tests": {
+    "total": 700,
+    "passed": 700,
+    "failed": 0,
+    "skipped": 0,
+    "cancelled": 0
+  },
+  "commands": [
+    "node test/helpers/verified-environment.mjs",
+    "npm test -- --test-reporter=spec (the helper runs the installed package on an isolated FoundationDB server)",
+    "git diff --cached --check",
+    "base=$(mktemp -d)",
+    "git archive ef7aef7 src | tar -x -C \"$base\"",
+    "ln -s \"$PWD/node_modules\" \"$base/node_modules\"",
+    "KV_BASE_BENCH_MODULE=\"$base/src/index.mjs\" node --max-old-space-size=10000 test/benchmarks/scheduler.mjs",
+    "node --max-old-space-size=10000 test/benchmarks/scheduler.mjs"
+  ],
+  "measurements": {
+    "scheduler": {
+      "before": [
+        {
+          "size": 1000,
+          "firstGroups": 1000,
+          "firstMs": 90.35,
+          "coldMs": 90.98,
+          "signalMs": 2.87,
+          "repairMs": 37.79,
+          "gets": 2001,
+          "signals": 1,
+          "peakKiB": 89776
+        },
+        {
+          "size": 10000,
+          "firstGroups": 10000,
+          "firstMs": 862.57,
+          "coldMs": 862.6,
+          "signalMs": 3.62,
+          "repairMs": 115.43,
+          "gets": 20001,
+          "signals": 1,
+          "peakKiB": 257988
+        },
+        {
+          "size": 100000,
+          "firstGroups": 100000,
+          "firstMs": 5985.28,
+          "coldMs": 5985.34,
+          "signalMs": 2.62,
+          "repairMs": 1192.93,
+          "gets": 200001,
+          "signals": 1,
+          "peakKiB": 992028
+        }
+      ],
+      "after": [
+        {
+          "size": 1000,
+          "firstGroups": 256,
+          "firstMs": 24.01,
+          "coldMs": 94.66,
+          "signalMs": 2.03,
+          "repairMs": 14.57,
+          "gets": 2001,
+          "signals": 1,
+          "peakKiB": 92944
+        },
+        {
+          "size": 10000,
+          "firstGroups": 256,
+          "firstMs": 19.15,
+          "coldMs": 762,
+          "signalMs": 1.68,
+          "repairMs": 96.43,
+          "gets": 20001,
+          "signals": 1,
+          "peakKiB": 249460
+        },
+        {
+          "size": 100000,
+          "firstGroups": 256,
+          "firstMs": 11.54,
+          "coldMs": 7773.33,
+          "signalMs": 2.49,
+          "repairMs": 953.24,
+          "gets": 200001,
+          "signals": 1,
+          "peakKiB": 726736
+        }
+      ]
+    }
+  },
+  "limits": [
+    "The benchmark uses synthetic populated headers and one process per revision. The process builds three successively larger fixtures. First visibility measures when an ordinary scheduler summary reports groups. Peak RSS includes the directory, Node and earlier runs in that process.",
+    "The new scheduler exposes partial totals while walking. Wall time for the complete 100,000-group cold walk increased. No production latency, million-tenant or delivery claim follows.",
+    "The idle cache excludes pinned runtimes. Discovery visits every tenant. Pacing uses the last pass size and elapsed time. I/O delays can extend a pass.",
+    "Due counts apply to selected groups with a proven leading due key. Other minimum projections receive a one-job offer. Shared account limits require consistent trusted configuration in one store.",
+    "The backfill rebuilds a whole tenant inside one bounded transaction, preserves existing source data and rejects incompatible definitions. It does not provide online migration.",
+    "Live pages recheck access and can repeat or miss records that move across the last key. The raw distinct and intersection primitive is privileged and compares order prefixes.",
+    "No external provider was contacted."
+  ]
+}

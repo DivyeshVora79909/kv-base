@@ -367,3 +367,44 @@ test('automatic component ranges prune only proven prefixes, preserve ties and p
     ['hidden', 'r01023', 'tied'],
   );
 });
+
+test('live keyset pages follow the last complete occurrence while retaining query and authorization fences', async () => {
+  const { engine, records, options } = await setup(),
+    ctx = { tenant: 't', actor: 'u' };
+  const live = { ...query, consistency: 'live' };
+  const q = {
+    model: 'Entry',
+    where: { group: 'hot' },
+    orderBy: ['major', 'minor'],
+    limit: 1,
+    consistency: 'live',
+  };
+  const raw = await engine.window(live);
+  const first = await engine.authorizedPage(ctx, q, options);
+  assert.equal(first.records[0].id, 'a');
+  const edited = structuredClone(records[1]);
+  edited.data.label = 'new label';
+  await engine.mutate([
+    { type: 'delete', id: 'a' },
+    ...[edited, row('before', 'u', 0), row('after', 'u', 1)].map(record => ({ type: 'put', record })),
+  ]);
+  await assert.rejects(engine.window(query, { cursor: raw.cursor }), { code: 'STALE_CURSOR' });
+  assert.equal((await engine.window(live, { cursor: raw.cursor })).occurrences[0].sourceId, 'after');
+  await assert.rejects(
+    engine.authorizedPage(ctx, { ...q, consistency: 'checked' }, { ...options, cursor: first.cursor }),
+    { code: 'STALE_CURSOR' },
+  );
+  const next = await engine.authorizedPage(ctx, q, { ...options, cursor: first.cursor });
+  assert.equal(next.records[0].id, 'after');
+  const later = await engine.authorizedPage(ctx, q, { ...options, cursor: next.cursor });
+  assert.equal(later.records[0].data.label, 'new label');
+  await engine.transact(async tx => {
+    const policy = await tx.get('fixture-policy/t');
+    policy.principals.find(p => p.id === 'g').grants.resources.Entry = [];
+    await tx.set('fixture-policy/t', policy);
+  });
+  await assert.rejects(engine.authorizedPage(ctx, q, { ...options, cursor: later.cursor }), {
+    code: 'STALE_CURSOR',
+  });
+  await assert.rejects(engine.window({ ...query, consistency: 'invalid' }), { code: 'INVALID_READ' });
+});

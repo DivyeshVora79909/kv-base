@@ -22,8 +22,9 @@ call. Clients never operate the queue or supply a grant.
 [Install independent additions](docs/api.md#adding-a-model-or-operation)
 without rewriting prior data. Existing projections must keep their meaning.
 Keep a full source reconstruction available for audits and rebuilds.
-Ordinary pages should seek by the last complete key and check the affected
-partition revisions. A later component of a composite order can exclude
+Backfill additions to populated indexes explicitly and validate existing facts
+before activation. Seek by the last complete key. Check partition revisions
+by default or opt into a live view while retaining permission checks. A later component of a composite order can exclude
 whole branches when earlier components are fixed.
 
 The [shared host](src/tenant-host.mjs) discovers tenants through the ordered
@@ -92,9 +93,13 @@ fences, password checks and provider protocols remain server responsibilities.
   summaries globally, by resource and in other useful orders. Choose ready
   groups first, then a bounded page of tasks inside them. Adapt capacity to
   the near-term workload and host limits. Keep retries fair and bounded.
-- A lost signal delays work. Startup and periodic reconciliation rebuild
-  the hints from populated time-index roots. Use an ordered prefix count
-  to separate currently due work from future work in sampled queues. A worker must claim a lease and recheck the
+- A lost signal delays work. Serve requests while the first directory walk
+  runs. Publish bounded batches from populated roots using the same AVL edits
+  as live signals. Pace later walks and report partial coverage. Remove missing
+  roots only where the pass established absence. Keep idle tenant memory bounded.
+- Dispatch by priority among eligible groups. Use ordered prefix counts on the
+  selected groups to size work without extrapolating a global due count.
+  A worker must claim a lease and recheck the
   task in a transaction. Record provider outcomes idempotently and handle
   uncertain delivery explicitly. A database commit cannot roll back a
   remote call.

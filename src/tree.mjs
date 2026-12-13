@@ -1,3 +1,4 @@
+import { minHeap } from './min-heap.mjs';
 import { randomBytes } from 'node:crypto';
 import { readBatches } from './kv-data.mjs';
 import { canonical, decodeDomain, fail } from './values.mjs';
@@ -294,4 +295,40 @@ export async function treeAggregate(tx,catalog,scope,options={}) {
   if(lower===undefined&&upper===undefined)return n?.aggregates??c.identity();
   while(n) { enter(seen,occurrenceToken(n)); if(below(n))n=await c.get(n.right);else if(above(n))n=await c.get(n.left);else return c.combine(c.combine(await suffix(await c.get(n.left)),n.contributions),await prefix(await c.get(n.right))); }
   return c.identity();
+}
+
+// Split an ordered prefix into disjoint subtrees and individual pivots.
+// Each subtree advertises its minimum score. Break equal scores by inorder
+// position, so an expansion always leads to the next winning occurrence.
+export async function bestInPrefix(tx, catalog, scope, upper, minimum, limit) {
+  const c = context(tx, catalog, scope),
+    seen = new Set();
+  const heap = minHeap((a, b) => (a.score < b.score ? -1 : a.score > b.score ? 1 : a.offset - b.offset));
+  const subtree = (node, offset) => {
+    if (node) heap.push({ node, offset, score: node.aggregates[minimum], whole: true });
+  };
+  async function split(node, offset, whole) {
+    enter(seen, occurrenceToken(node));
+    const [left, right] = await Promise.all([c.get(node.left), c.get(node.right)]);
+    subtree(left, offset);
+    const rank = offset + (left?.size ?? 0);
+    heap.push({ node, offset: rank, score: node.contributions[minimum] });
+    if (whole) subtree(right, rank + 1);
+    return { node: right, offset: rank + 1 };
+  }
+  let node = await readRoot(tx, catalog, scope),
+    offset = 0;
+  while (node) {
+    if (aboveRange(c.contract.order, node, { upper })) {
+      enter(seen, occurrenceToken(node));
+      node = await c.get(node.left);
+    } else ({ node, offset } = await split(node, offset, false));
+  }
+  const results = [];
+  while (heap.length && results.length < limit) {
+    const item = heap.pop();
+    if (item.whole) await split(item.node, item.offset, true);
+    else results.push(item.node);
+  }
+  return results;
 }

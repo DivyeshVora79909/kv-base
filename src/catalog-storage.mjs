@@ -94,6 +94,64 @@ export async function writeCatalog(tx, catalog, tenant, current = initialGenerat
   await tx.set(activeGenerationKey(catalog, tenant), { ...current, catalog: catalog.identity });
 }
 
+// Only additive index changes can pass this gate. The caller supplies the
+// prepared source catalog so that no second copy of the schemas is stored.
+function extendsIndexes(previous, next) {
+  if (
+    !previous?.compiled ||
+    previous.storageId !== next.storageId ||
+    fingerprint(previous.manifest) !== previous.identity
+  )
+    mismatch();
+  const changed = new Set();
+  function subset(before, after) {
+    for (const [name, value] of Object.entries(before))
+      if (!Object.hasOwn(after, name) || fingerprint(after[name]) !== fingerprint(value)) mismatch();
+  }
+  function retain(before, after, additions) {
+    if (!after) mismatch();
+    const old = { ...before },
+      current = { ...after };
+    for (const name of additions) {
+      subset(old[name] ?? {}, current[name] ?? {});
+      delete old[name];
+      delete current[name];
+    }
+    if (fingerprint(old) !== fingerprint(current)) mismatch();
+  }
+  for (const [name, model] of Object.entries(previous.compiled.models)) {
+    if (!Object.hasOwn(next.compiled.models, name)) mismatch();
+    const { indexes = [], memberships = [], ...schema } = model;
+    const { indexes: newer = [], memberships: bindings = [], ...base } = next.compiled.models[name];
+    if (fingerprint(schema) !== fingerprint(base)) mismatch();
+    changed.add(fingerprint(['model', name]));
+    const key = index => fingerprint([index.partitionFields, index.orderFields]);
+    const ordered = new Map(newer.map(item => [key(item), item]));
+    const slots = new Map(bindings.map(item => [item.slot, item]));
+    for (const index of indexes) retain(index, ordered.get(key(index)), ['inputs', 'aggregates', 'validators']);
+    for (const binding of memberships) retain(binding, slots.get(binding.slot), ['inputs']);
+  }
+  for (const view of Object.keys(previous.indexes)) changed.add(fingerprint(['index', view]));
+  // Registered implementation versions and operation schemas are immutable.
+  const entries = Object.assign({}, ...next.manifest.pages);
+  for (const page of previous.manifest.pages)
+    for (const [key, digest] of Object.entries(page))
+      if (!changed.has(key) && entries[key] !== digest) mismatch();
+}
+
+export async function backfillGeneration(tx, tenant, previous, next) {
+  extendsIndexes(previous, next);
+  const [revision, first, current] = await tx.getMany([
+    catalogKey(tenant),
+    definitionsKey(tenant),
+    activeGenerationKey(next, tenant),
+  ]);
+  if (revision !== previous.identity || !validGeneration(current, revision)) mismatch();
+  const installed = await readManifest(tx, tenant, first, previous.manifest.pages.length);
+  if (!installed || fingerprint(installed) !== revision) mismatch();
+  return current;
+}
+
 // A deployment operation. Regular readers and writers check only the compact
 // revision. Old writers cannot continue across an installation.
 export async function installCatalog(store, catalog, tenant, { beforeCommit, existingOnly = false } = {}) {

@@ -1,4 +1,5 @@
-import { canonical, decodeDomain, fail } from './values.mjs';
+import { createOrderedStream } from './ordered-stream.mjs';
+import { canonical, compareDomain, decodeDomain, fail } from './values.mjs';
 import { rootKey, nodeKey, occurrenceToken } from './keys.mjs';
 import { normalizeRange, compareKey, belowRange, aboveRange } from './range.mjs';
 import { normalizeScope } from './index-declaration.mjs';
@@ -14,6 +15,79 @@ function fields(value, allowed) {
 }
 const natural = value => Number.isSafeInteger(value) && value >= 0;
 const bytes = value => Buffer.byteLength(canonical(value));
+
+/** Distinct leading tuples shared by one or more ordered partitions.
+ * A lagging iterator seeks straight to the largest head in the same snapshot.
+ */
+export async function treeDistinct(tx, catalog, scopes, options) {
+  fields(options, ['prefixLength', 'limit', 'range', 'maxReads']);
+  const { prefixLength, limit, maxReads = 100000 } = options;
+  if (
+    !Array.isArray(scopes) ||
+    !scopes.length ||
+    !natural(prefixLength) ||
+    !prefixLength ||
+    !natural(limit) ||
+    !natural(maxReads)
+  )
+    invalid();
+  canonical(scopes);
+  const fixed = structuredClone(scopes).map(scope => normalizeScope(catalog, scope));
+  let domain;
+  for (const scope of fixed) {
+    rootKey(catalog, scope);
+    const prefix = catalog.views[scope.view].contract.order.slice(0, prefixLength);
+    if (
+      scope.tenant !== fixed[0].tenant ||
+      prefix.length !== prefixLength ||
+      (domain && canonical(prefix) !== canonical(domain))
+    )
+      invalid();
+    domain = prefix;
+  }
+  const range = normalizeRange(domain, options.range);
+  if (range.lower?.sourceId !== undefined || range.upper?.sourceId !== undefined) invalid();
+  const metrics = { reads: 0, seeks: 0 },
+    values = [];
+  if (!limit) return { values, metrics };
+  function fetch(keys) {
+    metrics.reads += keys.length;
+    if (metrics.reads > maxReads) fail('WORK_LIMIT', 'Distinct read budget exceeded');
+    return tx.getMany(keys);
+  }
+  const compare = (a, b) => compareDomain(domain, a, b);
+  const prefix = node => node.order.slice(0, prefixLength);
+  const group = fixed.map(scope => ({ scope }));
+  let pending = group,
+    lower = range.lower;
+  async function advance(item) {
+    item.stream ??= await createOrderedStream(catalog, item.scope, {}, fetch);
+    metrics.seeks++;
+    const node = await item.stream.next(
+      lower && (node => belowRange(domain, { order: prefix(node) }, { lower })),
+    );
+    item.value = node && prefix(node);
+  }
+  while (values.length < limit) {
+    for (let i = 0; i < pending.length; i += 32) {
+      const results = await Promise.allSettled(pending.slice(i, i + 32).map(advance));
+      const error = results.find(result => result.status === 'rejected');
+      if (error) throw error.reason;
+    }
+    if (pending.some(item => !item.value)) break;
+    let largest = group[0].value;
+    for (const { value } of group) if (compare(value, largest) > 0) largest = value;
+    if (aboveRange(domain, { order: largest }, range)) break;
+    pending = group.filter(item => compare(item.value, largest) < 0);
+    if (pending.length) lower = { value: largest };
+    else {
+      values.push(largest);
+      lower = { value: largest, inclusive: false };
+      pending = group;
+    }
+  }
+  return { values, metrics };
+}
 
 /** Privileged raw occurrences. Use one read-only transaction for all composed windows.
  * Bytes are logical encoding charges checked after the adapter's eager batch clone;

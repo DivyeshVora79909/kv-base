@@ -32,8 +32,8 @@ async function fixture(t) {
       queues: reportQueues,
     };
   };
-  const host = (storage = store, catalog = reportCatalog) =>
-    createTenantHost({ catalog, store: storage, configure });
+  const host = (storage = store, catalog = reportCatalog, options={}) =>
+    createTenantHost({ catalog, store: storage, configure, ...options });
   return {
     store,
     host,
@@ -175,4 +175,252 @@ test('an additive deployment preserves login, jobs and authority and revives pre
   assert.equal((await current.scheduler.flush()).roots, 1);
   assert.equal((await current.scheduler.summary()).count, 1n);
   assert.equal((await engine.check()).sources, 2);
+});
+
+// Delay delivery after the snapshot commits, leaving SQLite free for concurrent requests.
+function pausedRead(store, matches) {
+  const entered = Promise.withResolvers(),
+    resume = Promise.withResolvers();
+  let armed = true;
+  return {
+    entered: entered.promise,
+    release: resume.resolve,
+    storage: {
+      ...store,
+      read: async fn => {
+        let wait = false;
+        const result = await store.read(tx =>
+          fn({
+            ...tx,
+            scan: options => {
+              if (armed && matches(options)) {
+                armed = false;
+                wait = true;
+              }
+              return tx.scan(options);
+            },
+          }),
+        );
+        if (wait) {
+          entered.resolve();
+          await resume.promise;
+        }
+        return result;
+      },
+    },
+  };
+}
+
+async function within(work) {
+  let timer;
+  try {
+    return await Promise.race([
+      work,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(Error('operation waited for suspended discovery')), 3000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+test('HTTP login, a local commit and automatic execution finish before the first directory page arrives', async t => {
+  const { store, host } = await fixture(t),
+    writer = host();
+  const tenant = 'live';
+  await writer.create(enroll(tenant));
+  await writer.close();
+  const gate = pausedRead(store, o => o.prefix.startsWith('directory/source/'));
+  const service = host(gate.storage);
+  t.after(() => {
+    gate.release();
+    return service.close();
+  });
+  const { port } = await within(service.start({ reconcileMs: 60000 }));
+  await within(gate.entered);
+  assert.equal(service.scheduler.progress().complete, false);
+  const post = async (path, body, token) => {
+    const response = await fetch('http://127.0.0.1:' + port + '/tenants/live/v1/' + path, {
+      method: 'POST',
+      body: JSON.stringify(body),
+      headers: { 'content-type': 'application/json', ...(token ? { authorization: 'Bearer ' + token } : {}) },
+    });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const { token } = await within(
+    post('login', { username: 'owner', password: 'test tenant passphrase', operationId: 'login' }),
+  );
+  await within(
+    post(
+      'mutate',
+      {
+        operationId: 'new',
+        changes: [
+          {
+            type: 'put',
+            record: {
+              id: 'job',
+              model: 'Report',
+              data: report(tenant).data,
+            },
+          },
+        ],
+      },
+      token,
+    ),
+  );
+  await within(
+    (async () => {
+      for (let i = 0; i < 100; i++) {
+        const body = await post('query', { kind: 'point', model: 'Report', query: { id: 'job' } }, token);
+        if (body.records[0].data.total === '5') return;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.fail('no work before end of discovery');
+    })(),
+  );
+  assert.equal(service.scheduler.progress().running, true);
+  const finished = service.scheduler.reconcile();
+  gate.release();
+  await finished;
+  assert.equal(service.scheduler.progress().complete, true);
+  assert.equal((await service.scheduler.summary()).groups, 0);
+});
+
+test('a newer commit and drain win over a delayed populated header and concurrent walks join', async t => {
+  const { store, host } = await fixture(t),
+    writer = host(),
+    tenant = 'one';
+  await writer.create({ ...enroll(tenant), sources: [report(tenant)] });
+  await writer.close();
+  const gate = pausedRead(store, o => o.prefix.includes('/timed/'));
+  const reader = host(gate.storage);
+  t.after(() => {
+    gate.release();
+    return reader.close();
+  });
+  const pass = reader.scheduler.reconcile();
+  await within(gate.entered);
+  assert.equal(reader.scheduler.reconcile(), pass);
+  const runtime = await reader.open(tenant);
+  await runtime.engine.mutate([{ type: 'put', record: { ...report(tenant), id: 'second' } }]);
+  await within(reader.scheduler.flush());
+  assert.equal((await reader.scheduler.summary()).count, 2n);
+  await within(reader.scheduler.dispatch({ maxJobs: 2 }));
+  assert.equal((await reader.scheduler.summary()).count, 0n);
+  gate.release();
+  await pass;
+  assert.equal((await reader.scheduler.summary()).groups, 0);
+  assert.equal(reader.scheduler.progress().pass, 1);
+});
+
+test('idle cache evicts old handlers but keeps active queues until the last job leaves', async t => {
+  const { store, host, configured } = await fixture(t);
+  const reader = host(store, reportCatalog, { maxIdleTenants: 1 });
+  t.after(reader.close);
+  for (const tenant of ['a', 'b', 'c']) await reader.create(enroll(tenant));
+  configured.length = 0;
+  const a = await reader.open('a');
+  await a.engine.mutate([{ type: 'put', record: report('a') }]);
+  await reader.open('b');
+  await reader.open('c');
+  await reader.scheduler.flush();
+  assert.deepEqual(reader.cache(), { runtimes: 2, idle: 1, maxIdleTenants: 1 });
+  assert.equal(await reader.open('a'), a);
+  await reader.open('b');
+  assert.deepEqual(configured, ['a', 'b', 'c', 'b']);
+  await reader.scheduler.dispatch({ maxJobs: 1 });
+  assert.equal(reader.cache().runtimes, 1);
+  assert.equal(reader.cache().idle, 1);
+});
+
+test('one unavailable tenant preserves its roots without preventing cleanup in a healthy tenant', async t => {
+  const { timedRootsPrefix } = await import('../src/keys.mjs');
+  const { store, host } = await fixture(t);
+  const writer = host();
+  let offline = false;
+  const reader = host({
+    ...store,
+    read: fn =>
+      store.read(tx =>
+        fn({
+          ...tx,
+          scan: options => {
+            if (offline && options.prefix === timedRootsPrefix(reportCatalog, 'a')) throw Error('unavailable');
+            return tx.scan(options);
+          },
+        }),
+      ),
+  });
+  t.after(() => Promise.all([reader.close(), writer.close()]));
+  for (const tenant of ['a', 'b']) await writer.create({ ...enroll(tenant), sources: [report(tenant)] });
+  await reader.scheduler.reconcile();
+  assert.equal((await reader.scheduler.summary()).groups, 2);
+  await writer.scheduler.dispatch({ maxJobs: 2 });
+  assert.equal((await writer.scheduler.summary()).groups, 0);
+  offline = true;
+  assert.deepEqual(await reader.scheduler.reconcile(), { roots: 0, failed: 1 });
+  assert.equal(reader.scheduler.progress().complete, false);
+  assert.equal(reader.scheduler.progress().removed, 1);
+  assert.deepEqual(
+    (await reader.scheduler.peek()).map(g => g.tenant),
+    ['a'],
+  );
+  offline = false;
+  await reader.scheduler.reconcile();
+  assert.equal(reader.scheduler.progress().complete, true);
+  assert.equal((await reader.scheduler.summary()).groups, 0);
+});
+
+test('an operator can pin a runtime for a local write even with the idle cache disabled', async t => {
+  const { store, host } = await fixture(t);
+  const reader = host(store, reportCatalog, { maxIdleTenants: 0 });
+  t.after(reader.close);
+  await reader.create(enroll('a'));
+  await reader.scheduler.reconcile();
+  await reader.withTenant('a', async ({ engine }) => {
+    assert.equal(reader.cache().runtimes, 1);
+    await engine.mutate([{ type: 'put', record: report('a') }]);
+  });
+  await reader.scheduler.flush();
+  assert.equal((await reader.scheduler.summary()).groups, 1);
+  assert.equal(reader.cache().runtimes, 1);
+  await reader.scheduler.dispatch({ maxJobs: 1 });
+  assert.equal(reader.cache().runtimes, 0);
+});
+
+test('a slow first tenant does not hold up publishing or draining another tenant', async t => {
+  const { timedRootsPrefix } = await import('../src/keys.mjs');
+  const { store, host } = await fixture(t),
+    writer = host();
+  for (const tenant of ['a', 'b']) await writer.create({ ...enroll(tenant), sources: [report(tenant)] });
+  await writer.close();
+  const gate = pausedRead(store, o => o.prefix === timedRootsPrefix(reportCatalog, 'a'));
+  const reader = host(gate.storage, reportCatalog, {
+    maxIdleTenants: 0,
+    scheduling: { concurrency: 2, reconcileBatchSize: 1 },
+  });
+  t.after(() => {
+    gate.release();
+    return reader.close();
+  });
+  const pass = reader.scheduler.reconcile();
+  await within(gate.entered);
+  for (let attempt = 0; attempt < 100 && !(await reader.scheduler.summary()).groups; attempt++)
+    await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(
+    (await reader.scheduler.peek()).map(g => g.tenant),
+    ['b'],
+  );
+  await within(reader.scheduler.dispatch({ maxJobs: 1 }));
+  assert.equal((await reader.scheduler.summary()).groups, 0);
+  gate.release();
+  await pass;
+  assert.deepEqual(
+    (await reader.scheduler.peek()).map(g => g.tenant),
+    ['a'],
+  );
+  assert.equal(reader.scheduler.progress().tenants, 2);
 });

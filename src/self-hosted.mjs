@@ -61,7 +61,7 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
   fields(unknown, [], []);
   if (process.platform !== 'linux') fail('INVALID_DEPLOYMENT', 'Selected self-hosted target is Linux');
   fields(serviceLimits, ['maxBodyBytes', 'maxResponseBytes', 'maxActive', 'maxPageSize', 'requestTimeoutMs', 'maxUploadBytes', 'maxDownloadBytes'], []);
-  fields(workerLimits, ['workerId', 'leaseMs'], []);
+  fields(workerLimits, ['workerId', 'leaseMs','sharedQuota'], []);
   fields(objectCheckLimits, ['maxFiles', 'maxBytes', 'maxSources', 'maxRows'], []);
   if (!Object.values(objectCheckLimits).every(value => Number.isSafeInteger(value) && value > 0)) fail('INVALID_DEPLOYMENT', 'Finite positive object check limits required');
   objectCheckLimits = Object.freeze(cloneData(objectCheckLimits));

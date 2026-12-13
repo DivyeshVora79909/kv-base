@@ -1,5 +1,59 @@
 # Checkpoints and acceptance gates
 
+## Incremental scheduling and checked index backfill
+
+**Verified locally on 2026-12-13.** The installed package run passed 700
+tests on Node 24.22.1 with zero failures, skips or cancellations, including
+SQLite and isolated FoundationDB 7.3.81. See the
+[commands, source identities and measurements](evidence/2026-12-13-streaming-runtime.json).
+
+- The shared HTTP host accepted a login, committed work and completed it
+  while the initial directory page was held back. A second test suspended
+  one tenant's first root scan while a healthy tenant published and drained.
+  Delayed headers, aborted scans, missed signals, unavailable tenants and
+  changes during removal have separate checks. A timer test exercises
+  automatic pacing, joining a running pass and cancellation.
+- Dispatch compares priorities across the eligible prefix. An independent
+  sort checked a 97-group fixture with future jobs and extreme ranks.
+  A two-group choice saw two due jobs despite 103 queued items across
+  ready groups. No estimate of global due work enters the worker target.
+- Two tenants sharing one account raced a one-start limit on each durable
+  adapter. Tests cover independent accounts, policy disagreement, replay
+  and the exact window boundary. An operator must map every participating
+  credential to the shared account. No external provider was contacted.
+- Existing sources acquired a second ordering, a new aggregate and a new
+  contributor through checked rebuild on both stores. Failed activation
+  preserved previous state. An invalid historical rolling limit failed
+  independently. This full tenant rebuild must fit one transaction.
+- Checked paging remains the default. Live paging survived edits and
+  rejected changed permissions and replacement HTTP sessions. Distinct
+  leading tuples and intersections matched independent sets for one to
+  three partitions. A long duplicate run with over 2,000 occurrences
+  required fewer than 65 header and node reads to obtain three values.
+
+### Time to first published batch
+
+The same [scheduler benchmark](../test/benchmarks/scheduler.mjs) measured
+one synthetic directory of 100,000 populated groups on each revision. It
+observes when an ordinary summary first returns data, then waits for full
+coverage. Each process ran the 1,000 and 10,000 cases first.
+
+| Measurement | `ef7aef7` | Incremental |
+| --- | ---: | ---: |
+| First visible groups | 100,000 | 256 |
+| Time to first nonempty summary | 5,985 ms | 11.54 ms |
+| Time to finish the cold walk | 5,985 ms | 7,773 ms |
+| Manual repair after one missed signal | 1,193 ms | 953 ms |
+| Peak process RSS including fixtures | 969 MiB | 710 MiB |
+| Logical header reads across startup, one hint and repair | 200,001 | 200,001 |
+
+The first batch was usable much earlier. Completing the cold walk took
+about 30% longer in this run. The memory figure includes Node, the test
+directory, registrations and their listeners. Results exclude provider
+traffic, real tenant initialization, disk and network latency. Each walk
+still visits every tenant. The interval is a pacing target. No million-tenant
+throughput, hard deadline or production latency follows from these timings.
+
 ## Additive installation, bounded pagination and sparse queue discovery
 
 **Verified locally on 2026-12-13.** All 680 tests passed on Node 24.22.1

@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { createMemoryStore } from './memory.mjs';
-import { installCatalog, writeCatalog, validGeneration } from './catalog-storage.mjs';
+import { backfillGeneration, installCatalog, writeCatalog, validGeneration } from './catalog-storage.mjs';
 import { rebuilding } from './constraints.mjs';
 import { stagedRoots } from './stage.mjs';
 import { mutate } from './mutate.mjs';
@@ -152,12 +152,27 @@ export function createEngine(configuration){
     if(sourceBytes>caps.maxSourceBytes)fail('WORK_LIMIT','Source witness byte budget exceeded');
     return {records:rows.map(row=>row.value),sourceBytes,scannedKeys};
   }
-  function fixedQuery(query){
-    exact(query,['index','partition','range','limit'],['index','partition','limit']);
-    if(!natural(query.limit))fail('INVALID_READ','Invalid page limit');
-    const index=resolveIndex(catalog,query.index),contract=catalog.views[index.view].contract;
-    if(!Array.isArray(query.partition)||query.partition.length!==contract.partition.length)fail('INVALID_SCOPE','Wrong page partition');
-    return {index:structuredClone(index.signature),view:index.view,partition:query.partition.map((v,i)=>decodeDomain(contract.partition[i],v)),range:normalizeRange(contract.order,Object.hasOwn(query,'range')?query.range:{}),limit:query.limit};
+  function consistency(query) {
+    const mode = query.consistency ?? 'checked';
+    if (query.consistency === null || !['checked', 'live'].includes(mode))
+      fail('INVALID_READ', 'Unknown continuation mode');
+    return mode;
+  }
+  function fixedQuery(query) {
+    exact(query, ['index', 'partition', 'range', 'limit', 'consistency'], ['index', 'partition', 'limit']);
+    if (!natural(query.limit)) fail('INVALID_READ', 'Invalid page limit');
+    const index = resolveIndex(catalog, query.index),
+      contract = catalog.views[index.view].contract;
+    if (!Array.isArray(query.partition) || query.partition.length !== contract.partition.length)
+      fail('INVALID_SCOPE', 'Wrong page partition');
+    return {
+      consistency: consistency(query),
+      index: structuredClone(index.signature),
+      view: index.view,
+      partition: query.partition.map((v, i) => decodeDomain(contract.partition[i], v)),
+      range: normalizeRange(contract.order, Object.hasOwn(query, 'range') ? query.range : {}),
+      limit: query.limit,
+    };
   }
   function token(current,queryHash,dataHash,authorityHash,position,replacing){
     if(cursors.size-(replacing&&cursors.has(replacing)?1:0)>=caps.maxCursors)fail('WORK_LIMIT','Cursor inventory budget exceeded');
@@ -214,7 +229,7 @@ export function createEngine(configuration){
           { range, limits },
           page,
         );
-        checkRevision(prior, page.revision);
+        if (fixed.consistency==='checked') checkRevision(prior, page.revision);
         const next = page.more
           ? {
               current,
@@ -234,8 +249,10 @@ export function createEngine(configuration){
   }
   async function authorizedPage(context, query, options = {}) {
     context = fixedContext(context);
-    exact(query, ownerQueryFields, ['model', 'limit']);
+    exact(query, [...ownerQueryFields, 'consistency'], ['model', 'limit']);
+    const live = consistency(query) === 'live';
     query = structuredClone(query);
+    delete query.consistency;
     const budgets = [
       'maxDiscovery',
       'maxStreams',
@@ -256,21 +273,23 @@ export function createEngine(configuration){
     const { cursor, getContinuationFence, ...readOptions } = options;
     if (getContinuationFence !== undefined && typeof getContinuationFence !== 'function')
       fail('INVALID_READ', 'Invalid continuation fence');
-    const queryHash = fingerprint(['authorized', context, query]);
+    const queryHash = fingerprint(['authorized', context, query, live]);
     return cursorPage(cursor, () =>
       activeStore.read(async (tx, current) => {
         let prior, authorityHash;
         const page = {
+          live,
           async start(scope) {
             const continuationFence =
               getContinuationFence === undefined ? null : await getContinuationFence(tx, context);
             authorityHash = fingerprint({ scope, continuationFence });
             prior = resume(cursor, current, queryHash, authorityHash);
+            if (live) page.pinned = prior?.dataHash;
             return prior?.position;
           },
         };
         const result = await mergeAuthorized(tx, catalog, context, query, readOptions, page);
-        const dataHash = fingerprint([page.view, page.revisions]);
+        const dataHash = live ? page.view : fingerprint([page.view, page.revisions]);
         checkRevision(prior, dataHash);
         const next = page.position
           ? { current, queryHash, dataHash, authorityHash, position: page.position }
@@ -288,14 +307,15 @@ export function createEngine(configuration){
     });
   }
   async function rebuild(options={}){
-    fields(options,['beforeCommit','mutation']);
+    fields(options,['beforeCommit','mutation','fromCatalog']);
     if(options.beforeCommit!==undefined&&typeof options.beforeCommit!=='function')fail('INVALID_ENGINE','Invalid publication callback');
-    const {beforeCommit,mutation:mutationOptions={}}=options;
+    const {beforeCommit,mutation:mutationOptions={},fromCatalog}=options;
     exact(mutationOptions,['maxProducers','maxEdges','maxRouteVisits','maxPotentialVisits'],[]);
     if(!Object.values(mutationOptions).every(natural))fail('INVALID_ENGINE','Invalid rebuild mutation budgets');
     const fixedMutation=structuredClone(mutationOptions);
     const result=await store.transact(async tx=>{
-      const current=await state(tx),logical=transaction(tx,current.generation),witness=await sources(logical),scratch=createMemoryStore();
+      const current=fromCatalog===undefined?await state(tx):await backfillGeneration(tx,tenant,fromCatalog,catalog);
+      const logical=transaction(tx,current.generation),witness=await sources(logical),scratch=createMemoryStore();
       const ledger=await logical.scan({prefix:reservationPrefix(catalog,tenant)});
       await scratch.transact(async target=>{for(const row of ledger)await target.set(row.key,row.value);});
       const replay = {transact:fn => scratch.transact(tx => fn({...tx,[rebuilding]:true}))};
@@ -309,8 +329,8 @@ export function createEngine(configuration){
       const generation=current.generation+1;if(!natural(generation))fail('GENERATION_OVERFLOW','Generation counter exhausted');
       if((await tx.scan({prefix:prefix(generation),limit:1})).length)fail('CORRUPT_STATE','Candidate generation namespace is occupied');
       const derived=snapshot.filter(row=>isOwned(row.key));for(const row of derived)await tx.set(prefix(generation)+row.key,row.value);
-      const publicationCheck=await checkStore({read:callback=>callback(transaction(tx,generation))},catalog,tenant);
       await writeCatalog(tx,catalog,tenant,{generation,retired:[...current.retired,current.generation]});
+      const publicationCheck=await checkStore({read:callback=>callback(transaction(tx,generation))},catalog,tenant);
       return {generation,check:checked,publicationCheck,sourceDigest:fingerprint(original),sources:original.length,sourceBytes:witness.sourceBytes,candidateKeys:derived.length,candidateBytes,build:built.metrics,activation:tx.inspect()};
     },{beforeCommit});
     let retirement;try{retirement=await retire();}catch(error){retirement={pending:true,error:{code:error.code??'ERROR',message:error.message}};}

@@ -69,8 +69,9 @@ an operator-owned ordinary ESM entry module that imports these functions and the
 private configuration; no custom application CLI is needed. Handle SIGTERM/SIGINT
 with `await runtime.close()`. The runtime registers HTTP admission before reading
 JSON or upload bytes, then drains admitted work before maintenance. Successful commits
-signal local workers for the affected operation and state. The timer wakes for
-the next due root or the next reconciliation, by default every 60 seconds.
+signal local workers for the affected operation and state. The scheduler
+wakes for the next due root independently of background reconciliation,
+which targets a 60-second interval by default.
 The default `maxJobs: 1` admits one job. Increase it to allow independent
 queues to make progress while a provider is busy. The built-in scheduler
 permits up to four concurrent queues. Set `workerIntervalMs: 0` to disable

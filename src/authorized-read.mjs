@@ -1,6 +1,7 @@
+import { minHeap } from './min-heap.mjs';
 import { resolveRequestAuthority, permits, permitsRecord } from './authority.mjs';
 import { discloseSource } from './disclosure.mjs';
-import { createOwnerStream } from './owner-stream.mjs';
+import { createOrderedStream } from './ordered-stream.mjs';
 import { catalogKey, rootKey, incomingPrefix, incomingKey, sourceKey } from './keys.mjs';
 import { loadPathSources } from './reference-path.mjs';
 import { validateRecord, projectRecord } from './catalog.mjs';
@@ -152,7 +153,7 @@ export async function readAnchorSummaryAuthorizedInTransaction(tx, catalog, requ
 // Restrict automatic selection to equivalent one-row-per-record projections.
 // Every partition field besides the trusted owner must be bound. Remaining
 // equalities are checked on the disclosed source before applying the limit.
-async function chooseIndex(catalog, scope, model, query, meter) {
+async function chooseIndex(catalog, scope, model, query, meter, pinned) {
   const { where = {}, orderBy, bounds = {} } = query;
   // A complete occurrence cut names a slot owned by one particular index.
   if (query.range?.lower?.sourceId !== undefined || query.range?.upper?.sourceId !== undefined) invalid();
@@ -184,6 +185,7 @@ async function chooseIndex(catalog, scope, model, query, meter) {
     const { view } = binding,
       plan = model.ownerPlans[view];
     if (
+      (pinned && pinned!==view) ||
       !plan ||
       binding.when ||
       binding.onMissing !== 'reject' ||
@@ -293,7 +295,7 @@ export async function mergeAuthorized(tx, catalog, requestContext, requestQuery,
   const last = page && await page.start(scope);
   const model = resource(catalog, scope, query.model);
   if (own(query,'index') && (own(query,'where') || own(query,'orderBy') || own(query,'bounds'))) invalid();
-  const chosen=own(query,'index')?query:await chooseIndex(catalog,scope,model,query,meter);
+  const chosen=own(query,'index')?query:await chooseIndex(catalog,scope,model,query,meter,page?.pinned);
   const { view, contract } = resolveIndex(catalog, chosen.index);
   const plan = model.ownerPlans[view];
   if (!plan) invalid();
@@ -303,32 +305,10 @@ export async function mergeAuthorized(tx, catalog, requestContext, requestQuery,
   if (own(query, 'range') && query.range === undefined) invalid();
   const range = own(query, 'range') ? normalizeRange(contract.order, query.range) : {};
   if (last) range.lower={value:last.order,sourceId:last.sourceId,slot:last.slot,inclusive:false};
-  const records = [], heap = [];
+  const records = [];
   if (page) {page.view=view;page.revisions=[];}
   const compare = (a, b) => compareKey(contract.order, a.head, b.head);
-  function push(item) {
-    let index = heap.length; heap.push(item);
-    while (index > 0) {
-      const parent = (index - 1) >> 1;
-      if (compare(heap[parent], item) <= 0) break;
-      heap[index] = heap[parent]; index = parent;
-    }
-    heap[index] = item;
-  }
-  function pop() {
-    const first = heap[0], last = heap.pop();
-    if (heap.length) {
-      let index = 0;
-      while (index * 2 + 1 < heap.length) {
-        let child = index * 2 + 1;
-        if (child + 1 < heap.length && compare(heap[child + 1], heap[child]) < 0) child++;
-        if (compare(last, heap[child]) <= 0) break;
-        heap[index] = heap[child]; index = child;
-      }
-      heap[index] = last;
-    }
-    return first;
-  }
+  const heap=minHeap(compare), {push,pop}=heap;
   async function advance(item, refill) {
     if (refill) meter.charge('refills');
     for (;;) {
@@ -363,8 +343,8 @@ export async function mergeAuthorized(tx, catalog, requestContext, requestQuery,
       meter.charge('discovery', owners.length); meter.charge('streams', owners.length);
       const heads = await Promise.allSettled(owners.map(async (owner,i) => {
         const streamPartition = [...partition]; streamPartition[plan.ownerPartition] = owner;
-        const stream = await createOwnerStream(catalog, { tenant: scope.tenant, view: plan.view, partition: streamPartition }, range, chosen.fetch??meter.fetch, chosen.components);
-        if (page) page.revisions[start+i]=stream.revision;
+        const stream = await createOrderedStream(catalog, { tenant: scope.tenant, view: plan.view, partition: streamPartition }, range, chosen.fetch??meter.fetch, chosen.components);
+        if (page && !page.live) page.revisions[start+i]=stream.revision;
         await advance({ stream, partition: streamPartition }, false);
       }));
       const failure = heads.find(head => head.status === 'rejected');
@@ -405,7 +385,7 @@ export async function readIncomingAuthorized(store, catalog, context, query, opt
     if (query.limit > 0 && spec.reverseSlot) {
       const view = model.memberships.find(m => m.slot === spec.reverseSlot).view, partition = [target.id];
       meter.charge('streams');
-      const stream = await createOwnerStream(catalog, { tenant:scope.tenant, view, partition }, {}, meter.fetch);
+      const stream = await createOrderedStream(catalog, { tenant:scope.tenant, view, partition }, {}, meter.fetch);
       for (let node; (node = await stream.next());) {
         meter.charge('discovery'); meter.charge('candidates');
         if (node.slot !== spec.reverseSlot) corrupt();
