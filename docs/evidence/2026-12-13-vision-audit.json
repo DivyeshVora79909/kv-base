@@ -43,7 +43,7 @@
     "node test/helpers/verified-environment.mjs",
     "git diff --cached --check"
   ],
-  "environment": "KV_BASE_FDB_SERVER and KV_BASE_FDB_CLI selected FoundationDB 7.3.81 with its native client library. The runner packed the release, installed the locked dependencies, checked the package manifest and ran npm test against a temporary isolated database.",
+  "environment": "KV_BASE_FDB_SERVER and KV_BASE_FDB_CLI selected FoundationDB 7.3.81 with its native client library. The runner packed the release, installed the locked dependencies, checked the manifest and ran npm test in the checkout with KV_BASE_RELEASE_PACKAGE pointing to the installed release and an isolated database.",
   "regressions": [
     "A failed prefix count backed off while a healthy tenant dispatched with one worker. The failed queue ran again at the retry boundary.",
     "Memory, SQLite and FoundationDB retained a changed backing byte outside the visible typed range in an Error cause.",
@@ -105,5 +105,58 @@
     "Finite local checks do not prove all possible declarations, schedules or histories.",
     "Provider tests use local transports. No live delivery, payment, object provider, multi-host failover or million-tenant benchmark was performed.",
     "No new storage format or changes to physical transaction limits, graph representation, history retention, range folding or maintenance policy."
-  ]
+  ],
+  "crashTestRecheck": {
+    "date": "2026-12-14",
+    "revision": "4237f2907fe4ed0ca59837d87ac3c990d198fc2f",
+    "repeatRun": {
+      "passed": 744,
+      "failed": 1,
+      "skipped": 0,
+      "cancelled": 0
+    },
+    "failure": "The SQLite child exited before SIGKILL. With a 50 ms delay after the readiness message, all three before-commit and all three after-commit trials exited with Node code 13.",
+    "change": "A shared crash fixture listens for parent disconnect before sending the readiness message. This keeps the IPC handle referenced until the parent kills the child.",
+    "delayedRun": {
+      "delayMs": 50,
+      "phaseBefore": 20,
+      "phaseAfter": 20,
+      "signal": "SIGKILL",
+      "mismatches": 0
+    },
+    "scriptSha256": {
+      "crash.mjs": "f1ff7dd16da5b4287896a9fff09080e1b660b79d3ff2b6d5e7e599f3d65bf6c8"
+    },
+    "candidateTree": "fee201f7662853da2a9a081e7d2314e1bc084564",
+    "gitTrees": {
+      "src": "6aae3f1f94c207486e5b1927cd3470b53291a423",
+      "test": "230bc40b8dd84bad8038689a4fc95cb24a05d3ce",
+      "examples": "0405edea7da0bd9a207755d85ec918af7524f029"
+    },
+    "sourceIdentity": {
+      "revision": "4237f2907fe4ed0ca59837d87ac3c990d198fc2f+verified-worktree",
+      "sourceHash": "fee0dd239d70190a5d84d1c87679a4df863dada33b6d5c77471261013a27ac96",
+      "lockHash": "d12b9b2e3c0f04faf380c321a41c8e10a189f1f1fe8411d4c7bb92899cce4599",
+      "catalogIdentity": "e7e678f4e1f0c30d385d32a6a7dd853a52b0ab82c0c53efbb5e3c0b65d2f6551"
+    },
+    "tests": {
+      "total": 745,
+      "passed": 745,
+      "failed": 0,
+      "skipped": 0,
+      "cancelled": 0
+    },
+    "command": "node test/helpers/verified-environment.mjs",
+    "installedPackage": {
+      "method": "Copy the checked installed release to a temporary folder. Add only the checkout test directory. Verify the release manifest before and after running the whole suite from this folder against another isolated FoundationDB server. KV_BASE_RELEASE_PACKAGE points to this copy. All six external checks also passed here.",
+      "command": "npm test -- --test-reporter=spec",
+      "tests": {
+        "total": 745,
+        "passed": 745,
+        "failed": 0,
+        "skipped": 0,
+        "cancelled": 0
+      }
+    }
+  }
 }

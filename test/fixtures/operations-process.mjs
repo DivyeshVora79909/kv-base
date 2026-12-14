@@ -1,3 +1,4 @@
+import { waitForKill } from './wait-for-kill.mjs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -9,7 +10,7 @@ const host = { catalog, keyringFile: configuration.keyringFile, logins: configur
   providers: { email: api.createFakeEmailClient({ protocol: 'resend', baseUrl: configuration.emailUrl }), sms: api.createFakeSmsClient({ protocol: 'brevo', baseUrl: configuration.smsUrl }) }, clock: () => configuration.time,
   passwordPolicy: { N: 1024, sessionMs: 1000000 }, proofPolicy: { expiryMs: 1000 }, objectLimits: { grantMs: 1000, uploadMs: 500 }, workerLimits: { leaseMs: 1000 } };
 const previous = await api.openSelfHosted({ ...host, deploymentFile: configuration.deploymentFile });
-async function hold(phase, details) { process.send?.({ type: 'phase', phase, ...details }); await new Promise(() => {}); }
+function hold(phase, details) { return waitForKill({ type: 'phase', phase, ...details }); }
 if (configuration.mode === 'backup') {
   await api.writeBackup({ runtime: previous, objectRoot: selected.objectRoot, directory: configuration.backupDirectory, keyring: previous.keyring, incarnation: selected.incarnation, sourceIdentity: configuration.sourceIdentity,
     quiesce: callback => previous.quiesce(callback), after: ({ phase, directory }) => phase === 'staged' ? hold('backup:staged', { directory }) : undefined });

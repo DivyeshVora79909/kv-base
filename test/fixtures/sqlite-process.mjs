@@ -1,3 +1,4 @@
+import { waitForKill } from './wait-for-kill.mjs';
 import { openSqliteStore } from '../../src/sqlite.mjs';
 const [filename,mode]=process.argv.slice(2);
 let store;
@@ -15,7 +16,7 @@ try{
       await tx.set('counter',(await tx.get('counter'))+1n);
     });send({event:'done'});
   }else{
-    const wait=async()=>{send({event:'ready'});await new Promise(()=>{});};
+    const wait = () => waitForKill({ event: 'ready' });
     await store.transact(async tx=>{await tx.set('counter',(await tx.get('counter'))+1n);await tx.set('new',{value:9n});return {value:1n};},{receipt:{id:'original-operation',digest:'request-one'},...(mode==='before'?{beforeCommit:wait}:{afterCommit:wait})});
   }
   await store.close();process.exit(0);

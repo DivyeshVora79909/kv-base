@@ -2,7 +2,7 @@
 
 ## Design review and failure recovery
 
-**Verified locally on 2026-12-13.** The installed package passed **745 tests**
+**Verified locally on 2026-12-13 and 2026-12-14.** The installed package passed **745 tests**
 with zero failures, cancellations or skips. The unmodified checkout passed
 738 on the same setup. See the [test environment, hashes and additional
 checks](evidence/2026-12-13-vision-audit.json). These checks use the
@@ -22,6 +22,13 @@ checks](evidence/2026-12-13-vision-audit.json). These checks use the
 - The storage comparison could lose edits to bytes outside a typed view
   inside an error's non-enumerable cause. All three adapters now preserve
   this change. The stored format is unchanged.
+
+A repeat run on `4237f29` caught a race in the SQLite crash test. Node could
+exit with code 13 before the parent sent `SIGKILL`. The child fixtures now
+keep their parent connection open while waiting. With the parent deliberately
+delayed by 50 ms, all 20 pre-commit and 20 post-commit trials ended by
+`SIGKILL` and recovered the expected counter and receipt. This follow-up
+changed only tests and evidence.
 
 ### Coverage by design requirement
 
