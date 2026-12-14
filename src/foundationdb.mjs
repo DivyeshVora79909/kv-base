@@ -1,7 +1,7 @@
 import { resolve } from 'node:path';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { copyKvData as copy, checkKvKey, WriteOverlay } from './kv-data.mjs';
-import { kvFormat as format, encodeKvData, decodeKvData, sameKvData } from './values.mjs';
+import { kvFormat as format, prepareKvWrite, decodeKvData, sameKvData } from './values.mjs';
 
 const context = new AsyncLocalStorage(), apiVersion = 720;
 const error = (code, message, cause) => Object.assign(new Error(message, cause ? { cause } : undefined), { code });
@@ -74,7 +74,7 @@ export async function openFoundationDbStore(options = {}) {
   const location=Object.freeze({adapter:'foundationdb',clusterFile:resolve(clusterFile),prefix});
   const capabilities = Object.freeze({ adapter: 'foundationdb', volatile: false, durable: true, serialized: false, serializable: true, readOnly, format, apiVersion, keyBytes: 10_000, valueBytes: 100_000, transactionBytes, timeoutMs, scans: 'native ordered range batches plus touched overlay merge', guards: 'native non-snapshot point/absence reads and explicit full requested read conflict ranges', callbackRetries: 0 });
   const key = (name, namespace = dataPrefix) => { const value = Buffer.concat([namespace, Buffer.from(checkKvKey(name))]); if (value.length > 10_000) throw error('STORAGE_LIMIT', 'Physical key exceeds 10000 bytes'); return value; };
-  const encode = value => { const bytes = encodeKvData(value); if (bytes.length > 100_000) throw error('STORAGE_LIMIT', 'Encoded value exceeds 100000 bytes'); return bytes; };
+  const prepare = value => { const entry = prepareKvWrite(value); if (entry.bytes.length > 100_000) throw error('STORAGE_LIMIT', 'Encoded value exceeds 100000 bytes'); return entry; };
   function run(callback, options, readonly, receiptOnly) {
     if (context.getStore()?.has(identity)) return Promise.reject(error('NESTED_TRANSACTION', 'Same-store nested transactions are unsupported'));
     if (closing || closed) return Promise.reject(error('STORAGE_CLOSED', 'Store is closing or closed'));
@@ -104,7 +104,7 @@ export async function openFoundationDbStore(options = {}) {
       function facade(forceReadonly = false) { return Object.freeze({
         async get(name) { assertOpen(); metrics.gets++; const value = await read(name); assertOpen(); return value; },
         async getMany(names) { assertOpen(); if (!Array.isArray(names)) throw error('INVALID_KEYS', 'Expected keys'); names.forEach(checkKvKey); metrics.getMany++; const values = await Promise.all(names.map(read)); assertOpen(); return values; },
-        async set(name, value) { assertOpen(); if (readonly || forceReadonly) throw error('READ_ONLY', 'Cannot write in a read transaction'); if (value === undefined) throw error('INVALID_VALUE', 'Undefined denotes absence'); const detached = copy(value); key(name); encode(detached); await load(name); assertOpen(); overlay.set(name, { exists: true, value: detached }); metrics.stagedWrites++; },
+        async set(name, value) { assertOpen(); if (readonly || forceReadonly) throw error('READ_ONLY', 'Cannot write in a read transaction'); if (value === undefined) throw error('INVALID_VALUE', 'Undefined denotes absence'); key(name); const entry = prepare(value); await load(name); assertOpen(); overlay.set(name, entry); metrics.stagedWrites++; },
         async delete(name) { assertOpen(); if (readonly || forceReadonly) throw error('READ_ONLY', 'Cannot write in a read transaction'); await load(name); assertOpen(); overlay.set(name, { exists: false }); metrics.stagedWrites++; },
         async scan(options = {}) {
           assertOpen(); const r = range(options); ranges.push({ type: 'range', ...r }); metrics.scans++;
@@ -141,9 +141,9 @@ export async function openFoundationDbStore(options = {}) {
         }
         const result = await callback(facade()), changes = [];
         for (const [name, entry] of overlay) { const previous = await load(name); if (entry.exists) { if (!previous.exists || !sameKvData(previous.value, entry.value)) changes.push({ type: 'set', key: name, value: entry.value }); } else if (previous.exists) changes.push({ type: 'delete', key: name }); }
-        const receipt = fixed.receipt ? { ...fixed.receipt, result: copy(result) } : undefined, receiptBytes = receipt ? encode(receipt) : undefined;
+        const receipt = fixed.receipt ? { ...fixed.receipt, result: copy(result) } : undefined, receiptBytes = receipt ? prepare(receipt).bytes : undefined;
         open = false;
-        for (const change of changes) { const physical = key(change.key); if (change.type === 'set') { const bytes = encode(change.value); tn.set(physical, bytes); metrics.nativeWriteBytes += physical.length + bytes.length; } else { tn.clear(physical); metrics.nativeWriteBytes += physical.length; } metrics.nativeWrites++; }
+        for (const change of changes) { const physical = key(change.key); if (change.type === 'set') { const bytes = overlay.get(change.key).bytes; tn.set(physical, bytes); metrics.nativeWriteBytes += physical.length + bytes.length; } else { tn.clear(physical); metrics.nativeWriteBytes += physical.length; } metrics.nativeWrites++; }
         if (receipt) { const physical = key(receipt.id, receiptPrefix); tn.set(physical, receiptBytes); metrics.nativeWriteBytes += physical.length + receiptBytes.length; metrics.nativeWrites++; }
         if (fixed.beforeCommit) await fixed.beforeCommit({ changes: copy(changes), metrics: copy(metrics) });
         attempted = true; await tn.rawCommit(); committed = true;

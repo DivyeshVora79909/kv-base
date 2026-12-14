@@ -1,0 +1,334 @@
+{
+  "checkpoint": "Embedded SurrealKV, common local transaction semantics and scheduler capacity",
+  "date": "2026-12-14",
+  "baseRevision": "4bb02e96da5f3ec4e36b515dfd5bb6da60a25013",
+  "baselineTests": {
+    "total": 745,
+    "passed": 745,
+    "failed": 0,
+    "skipped": 0,
+    "cancelled": 0
+  },
+  "runtime": {
+    "node": "v24.22.1",
+    "npm": "11.9.0",
+    "platform": "linux",
+    "arch": "x64",
+    "sqlite": "3.53.4",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "surrealkv": "1.4.0",
+    "napi": "3.17.0",
+    "nodeApiTarget": 8
+  },
+  "sourceIdentity": {
+    "revision": "4bb02e96da5f3ec4e36b515dfd5bb6da60a25013+verified-worktree",
+    "sourceHash": "5294efaea2448f046f0173fed01fcbf6ed596802f46ddb3655ca7f29bc9eab99",
+    "lockHash": "d12b9b2e3c0f04faf380c321a41c8e10a189f1f1fe8411d4c7bb92899cce4599",
+    "catalogIdentity": "e7e678f4e1f0c30d385d32a6a7dd853a52b0ab82c0c53efbb5e3c0b65d2f6551"
+  },
+  "candidateTree": "b87730f35ce09e5af41208203aab3e0aacb13d10",
+  "gitTrees": {
+    "src": "0f4fcf461db7d2ab7aeafb7ad46cc107327d1d1b",
+    "test": "61a888a7974c9efe42fb26a7110817c46f776632",
+    "examples": "0405edea7da0bd9a207755d85ec918af7524f029"
+  },
+  "cargoLockSha256": "c9eefdbd2fc91049e0dcbd9c17b2fdd2152f1cfba2176f3164594ca9b48356d0",
+  "candidateArchiveSha256": "14872685e2ef4d6ce04d31f458df49c35051bc0c1cacc9c970a24405fcf63eda",
+  "identityScope": "The candidate was staged before writing this checkpoint and evidence. The manifest source hash covers src and examples. The checked source archive includes the Cargo lock and Rust sources. The local binding is built separately.",
+  "native": {
+    "server": "FoundationDB 7.3 (v7.3.81)\nsource version d40f65d20e4ac102c788e9bdec4160c1c1306dd3\nprotocol fdb00b073000000",
+    "cli": "FoundationDB CLI 7.3 (v7.3.81)\nsource version d40f65d20e4ac102c788e9bdec4160c1c1306dd3\nprotocol fdb00b073000000"
+  },
+  "tests": {
+    "total": 797,
+    "passed": 797,
+    "failed": 0,
+    "skipped": 0,
+    "cancelled": 0
+  },
+  "installedTests": {
+    "total": 797,
+    "passed": 797,
+    "failed": 0,
+    "skipped": 0,
+    "cancelled": 0
+  },
+  "surrealkv": {
+    "total": 51,
+    "passed": 51,
+    "failed": 0,
+    "skipped": 0,
+    "cancelled": 0
+  },
+  "commands": [
+    "npm ci --ignore-scripts",
+    "npm run test:surrealkv",
+    "cargo fmt --manifest-path src/surrealkv/Cargo.toml --check",
+    "cargo clippy --manifest-path src/surrealkv/Cargo.toml --locked --release -- -D warnings",
+    "node test/helpers/verified-environment.mjs",
+    "git diff --cached --check"
+  ],
+  "environment": "Linux x64 with the Rust toolchain and a local Cargo target directory outside src. KV_BASE_FDB_SERVER, KV_BASE_FDB_CLI and LD_LIBRARY_PATH selected FoundationDB 7.3.81. The verification runner created its own cluster, checked a locked npm install from the archive and ran the checkout tests. A second isolated cluster ran the complete suite from the extracted package with the test directory copied in, after the opt-in error check and npm run build:surrealkv. The second run reused a Cargo cache. A separate earlier 796-test run built in an empty target directory.",
+  "regressions": [
+    "The two-tenant scheduling case returned an empty list before the fix and dispatched tenant b after the fix. Overlapping work still respects partial worker targets and reservations.",
+    "A SurrealKV handle excludes a second opener in the same or another process. Queued work drains before close. Foreign directories and missing or mismatched format markers reject.",
+    "Data, original receipts and format information have separate byte spaces. Checks include mixed deletes, large duplicate point batches, bounded scans, receipt replay, lost acknowledgement and process termination on both sides of commit."
+  ],
+  "independentChecks": {
+    "scope": "Standalone Node scripts run outside the repository. Counts are additional cases, separate from the Node test count.",
+    "authority": {
+      "accepted": 100,
+      "rejected": 1948,
+      "checks": 300
+    },
+    "reactive": {
+      "acyclic": 75,
+      "rejected": 1461
+    },
+    "referencesAndIndexes": {
+      "accepted": 32,
+      "denied": 76
+    },
+    "authorizedRead": {
+      "queries": 4107,
+      "pages": 500,
+      "intersections": 48,
+      "records": 213,
+      "owners": 23
+    },
+    "byteBounds": {
+      "sqlite": 25344,
+      "surrealkv": 25344,
+      "keys": 110,
+      "phases": 4
+    },
+    "rollback": {
+      "stagedSets": 38,
+      "stagedDeletes": 5,
+      "precommitAbort": true,
+      "successfulRetryAmount": "-45"
+    },
+    "processKill": {
+      "beforeCommit": 20,
+      "afterCommit": 20,
+      "termination": "SIGKILL"
+    },
+    "scriptSha256": {
+      "authority.mjs": "43f8e7d5e1b656931002db60b14a9e0e9d8a2cd435f95869ae07fd59686a9993",
+      "avl.mjs": "b3c90a66a7f45840623cfd7bd56334d88cbcd5d11f671933585f151e83b61d4c",
+      "bounds.mjs": "41e402aba0e9a94b3dcc9b2764479c768f39dbdbd74c98c7670467c5ca2d46d5",
+      "causal.mjs": "758cbeca8193ad81b161859000d6d463c5c195e252c5bddf9ac67f1e54fe0f48",
+      "crash.mjs": "d4b71fc6069bce0f2fa30e139bf6e7452ba07580db0695c068fbd7538d4e48a6",
+      "links.mjs": "ade073b77d5e7e40dace9833865545a644c791e307af932d3756bc7e60fcb91e",
+      "owner.mjs": "4aee5962491be23bca6111109ebd1a409e4e9f7077650309b575579553c0da12",
+      "recovery.mjs": "44e72fcfe262bb2f32952bc722c19f6ba8bf58bee63aee384e13ece2340b698f"
+    }
+  },
+  "avl": {
+    "command": "KV_BASE_BENCH_SIZE=10000000 node --input-type=module < \"$review/avl.mjs\"",
+    "method": "Adapted test/benchmarks/avl.mjs for SurrealKV. One partition grew from each prior size in 10000-entry commits. Each size was closed, measured recursively and reopened. For each batch the evenly spaced contribution changes were timed once, checked against size, sum and four ranks, then reversed. The restored root size and sum were checked after another reopen. buildMs measures only growth from the previous size. peakKiB is process-wide peak RSS. nativeReads counts logical keys requested. Staged writes and touched entries are overlay counts. Timings include commit and exclude validation of the result. This shared host also ran other checks.",
+    "measurements": [
+      {
+        "size": 100000,
+        "from": 0,
+        "buildMs": 3130,
+        "bytes": 13153359,
+        "peakKiB": 681224,
+        "results": [
+          {
+            "count": 1,
+            "height": 18,
+            "ms": 3.3,
+            "updatesPerSecond": 303,
+            "checkMs": 3.24,
+            "gets": 2,
+            "getMany": 16,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 17,
+            "nativeReads": 33,
+            "touchedEntries": 17
+          },
+          {
+            "count": 100,
+            "height": 18,
+            "ms": 59.9,
+            "updatesPerSecond": 1669,
+            "checkMs": 2.09,
+            "gets": 2,
+            "getMany": 25,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 921,
+            "nativeReads": 1761,
+            "touchedEntries": 921
+          },
+          {
+            "count": 1000,
+            "height": 18,
+            "ms": 393.28,
+            "updatesPerSecond": 2543,
+            "checkMs": 2.2,
+            "gets": 2,
+            "getMany": 103,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 6531,
+            "nativeReads": 11961,
+            "touchedEntries": 6531
+          },
+          {
+            "count": 10000,
+            "height": 18,
+            "ms": 2166.14,
+            "updatesPerSecond": 4617,
+            "checkMs": 2.65,
+            "gets": 2,
+            "getMany": 448,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 33821,
+            "nativeReads": 56511,
+            "touchedEntries": 33821
+          }
+        ]
+      },
+      {
+        "size": 1000000,
+        "from": 100000,
+        "buildMs": 22047,
+        "bytes": 133605082,
+        "peakKiB": 1135204,
+        "results": [
+          {
+            "count": 1,
+            "height": 21,
+            "ms": 3.16,
+            "updatesPerSecond": 317,
+            "checkMs": 2.78,
+            "gets": 2,
+            "getMany": 20,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 21,
+            "nativeReads": 41,
+            "touchedEntries": 21
+          },
+          {
+            "count": 100,
+            "height": 21,
+            "ms": 104.49,
+            "updatesPerSecond": 957,
+            "checkMs": 3.1,
+            "gets": 2,
+            "getMany": 32,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 1301,
+            "nativeReads": 2601,
+            "touchedEntries": 1301
+          },
+          {
+            "count": 1000,
+            "height": 21,
+            "ms": 779.74,
+            "updatesPerSecond": 1282,
+            "checkMs": 5.01,
+            "gets": 2,
+            "getMany": 150,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 9201,
+            "nativeReads": 17601,
+            "touchedEntries": 9201
+          },
+          {
+            "count": 10000,
+            "height": 21,
+            "ms": 4633.37,
+            "updatesPerSecond": 2158,
+            "checkMs": 5.32,
+            "gets": 2,
+            "getMany": 943,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 65301,
+            "nativeReads": 119601,
+            "touchedEntries": 65301
+          }
+        ]
+      },
+      {
+        "size": 10000000,
+        "from": 1000000,
+        "buildMs": 282865,
+        "bytes": 1356161294,
+        "peakKiB": 1575796,
+        "results": [
+          {
+            "count": 1,
+            "height": 24,
+            "ms": 7.62,
+            "updatesPerSecond": 131,
+            "checkMs": 4.64,
+            "gets": 2,
+            "getMany": 23,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 24,
+            "nativeReads": 47,
+            "touchedEntries": 24
+          },
+          {
+            "count": 100,
+            "height": 24,
+            "ms": 152.7,
+            "updatesPerSecond": 655,
+            "checkMs": 9.65,
+            "gets": 2,
+            "getMany": 38,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 1626,
+            "nativeReads": 3251,
+            "touchedEntries": 1626
+          },
+          {
+            "count": 1000,
+            "height": 24,
+            "ms": 1405.63,
+            "updatesPerSecond": 711,
+            "checkMs": 3.5,
+            "gets": 2,
+            "getMany": 214,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 13001,
+            "nativeReads": 26001,
+            "touchedEntries": 13001
+          },
+          {
+            "count": 10000,
+            "height": 24,
+            "ms": 8909.42,
+            "updatesPerSecond": 1122,
+            "checkMs": 4.77,
+            "gets": 2,
+            "getMany": 1384,
+            "scans": 0,
+            "scannedKeys": 0,
+            "stagedWrites": 92001,
+            "nativeReads": 176001,
+            "touchedEntries": 92001
+          }
+        ]
+      }
+    ]
+  },
+  "limits": [
+    "A synthetic physical AVL workload excludes application records, permission checks, reactive calculations and business validation. It does not bound general transaction cost.",
+    "The direct adapter holds one exclusive local handle and serializes callbacks. Native point reads and iterators are synchronous. Only Linux x64 was exercised.",
+    "Process termination does not test power loss, media failure, replication or multi-host writes. The signed service backup path remains FoundationDB-specific. No live provider calls were made."
+  ]
+}

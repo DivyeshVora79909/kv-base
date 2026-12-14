@@ -1,5 +1,42 @@
 # Checkpoints and acceptance gates
 
+## Embedded SurrealKV and worker allocation
+
+**2026-12-14**. The [adapter](api.md#embedded-surrealkv) uses SurrealKV 1.4.0
+through Node-API. The Linux x64 checkout passed **797 tests** including **51
+SurrealKV tests**, with zero skips, cancellations or failures. The baseline
+passed 745. See [commands, source hashes and measurements](evidence/2026-12-14-surrealkv.json).
+
+SQLite and SurrealKV now share the callback queue, guard checks, ordered
+overlay and receipts. The three durable stores reuse the validated encoding of
+a staged value when publishing it. SurrealKV holds its directory lock across
+callbacks and commits with immediate durability. Independent checks interrupted
+each of 43 staged writes and killed 40 child processes around commit. Reopened
+data and receipts agreed in every case.
+
+The review also reproduced a scheduling error. With one job per worker and
+two worker slots, a busy tenant could hold up the next tenant despite a free
+slot. Selected counts already exclude active roots. Only the unused portion
+of a running worker's target now offsets new demand.
+
+### Local index measurements
+
+A single AVL partition grew in batches of 10,000. After each reopen, a batch
+changed evenly spaced contributions and then restored them. All twelve measured
+updates used zero scans. The checks verified size, sum and four ranks at each
+batch size, then verified the restored root on disk.
+
+| Entries | Height | Keys touched for one edit | Keys touched for 10,000 edits | Time for 10,000 edits |
+| ---: | ---: | ---: | ---: | ---: |
+| 100,000 | 18 | 17 | 33,821 | 2.17 s |
+| 1,000,000 | 21 | 21 | 65,301 | 4.63 s |
+| 10,000,000 | 24 | 24 | 92,001 | 8.91 s |
+
+These are single observations of physical index work on a shared host.
+They exclude source validation, reactive fan-out and permission checks.
+Process termination tests do not establish power-loss resilience. FoundationDB
+remains the verified service and backup target.
+
 ## Design review and failure recovery
 
 **Verified locally on 2026-12-13 and 2026-12-14.** The installed package passed **745 tests**

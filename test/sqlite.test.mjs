@@ -11,7 +11,7 @@ async function filename(t){const dir=await mkdtemp(join(tmpdir(),'kv-base-sqlite
 const snapshot=store=>store.read(tx=>tx.scan());
 const binary=(a,b)=>Buffer.compare(Buffer.from(a),Buffer.from(b));
 function child(filename,mode){
-  const process=fork(fileURLToPath(new URL('./fixtures/sqlite-process.mjs',import.meta.url)),[filename,mode],{stdio:['ignore','pipe','pipe','ipc']});
+  const process=fork(fileURLToPath(new URL('./fixtures/local-process.mjs',import.meta.url)),[filename,mode],{stdio:['ignore','pipe','pipe','ipc']});
   const messages=[],waiters=[];let stderr='';process.stderr.on('data',data=>{stderr+=data;});process.on('message',value=>{if(waiters.length)waiters.shift()(value);else messages.push(value);});
   const exited=new Promise((resolve,reject)=>{process.on('error',reject);process.on('exit',(code,signal)=>resolve({code,signal,stderr}));});
   return {process,exited,message:()=>messages.length?Promise.resolve(messages.shift()):new Promise(resolve=>waiters.push(resolve))};

@@ -154,6 +154,11 @@ class ValueDeserializer extends Deserializer {
 /** V8 keeps object identities; view hooks retain the actual backing reference
  * instead of V8 DefaultSerializer's separately copied byte slices. */
 export function encodeKvData(value) {
+  return prepareKvWrite(value).bytes;
+}
+// Keep the detached graph and its validated encoding together in the overlay.
+// Reads and hooks receive copies, so the final write can reuse these bytes.
+export function prepareKvWrite(value) {
   let recursive = false;
   const detached = copyKvData(value, () => {
     recursive = true;
@@ -166,7 +171,7 @@ export function encodeKvData(value) {
   // after V8 optimizes the call site. A mapped array can acquire hole
   // markers and make the same graph serialize differently after warmup.
   serializer.writeValue(tag ? Object.values(detached) : detached);
-  return Buffer.concat([valueHeader, serializer.releaseBuffer()]);
+  return { exists: true, value: detached, bytes: Buffer.concat([valueHeader, serializer.releaseBuffer()]) };
 }
 export function decodeKvData(bytes) {
   if (!(bytes instanceof Uint8Array)) fail('INVALID_VALUE', 'Expected encoded bytes');

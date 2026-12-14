@@ -126,7 +126,7 @@ The compiler and independent inspectors use generated contracts internally.
 ### Adding a model or operation
 
 Keep the catalog name and version fixed when extending the same application.
-Start with an empty format 6 namespace. SQLite and FoundationDB check the
+Start with an empty format 6 namespace. All persistent adapters check the
 shared value format on open and reject an older store. There is no in-place
 conversion. The first write installs the catalog. For an existing format 6
 tenant, prepare the complete next declaration, then run
@@ -744,6 +744,8 @@ Reentry into the same store and transaction use after closure reject.
 This memory adapter supplies no crash durability. Direct adapter calls are trusted
 internal operations, not authorized RPCs.
 
+### Embedded SQLite
+
 `openSqliteStore(filename, {readOnly: false})` supplies persistent transactions
 through Node's built-in SQLite binding. Writable handles use WAL, FULL synchronization,
 zero busy timeout and `BEGIN IMMEDIATE` before both read and write callbacks. Callbacks
@@ -752,7 +754,55 @@ when the writer reservation is held. Reads, absent points and empty ranges stay
 protected across awaits. UTF-8 BLOB keys support embedded NUL and exact binary bounds;
 scans use SQLite bounds and merge the touched overlay. Values use a versioned V8
 codec preserving BigInts, cycles, bytes and view backing identities.
-Both durable adapters keep one staged value per key. On demand they order
+
+### Embedded SurrealKV
+
+`await openSurrealKvStore(directory, { readOnly: false })` opens a local
+[SurrealKV 1.4.0](https://docs.rs/surrealkv/1.4.0/surrealkv/) tree directly.
+No SurrealDB server, query language or separate schema is involved. Use Node 24,
+a current stable Rust toolchain with Cargo and a native linker. The verified
+platform is Linux x64. From the repository root run `npm ci` and
+`npm run test:surrealkv`. This builds the locked Node-API binding and runs
+the storage, engine, identity and recovery tests. `npm run build:surrealkv`
+builds alone. The ordinary test suite runs the native cases when the binding
+exists and checks the opt-in error otherwise.
+
+```js
+import { openSurrealKvStore } from './src/index.mjs';
+
+const store = await openSurrealKvStore('./.local/ledger');
+try {
+  await store.transact(async tx => {
+    await tx.set('entry/a', 5n);
+    await tx.set('entry/b', 8n);
+  });
+  console.log(await store.read(tx => tx.scan({ prefix: 'entry/' })));
+} finally {
+  await store.close();
+}
+```
+
+Use the same `store` in `createEngine({ store, catalog, tenant })` for business
+records. Give the adapter a new or empty directory or reopen its own directory.
+It creates a dedicated `kv-base-surrealkv-v1` child and checks a private format
+key. An unrecognized layout or missing format key fails closed. Opening a
+locked tree returns `STORAGE_CONFLICT`. One handle holds the native lock
+until close. Callbacks on that handle queue across awaits. `readOnly: true`
+disables transaction writes at the API boundary. Native recovery, locking
+and flushing still require a writable filesystem and exclusive access.
+
+Point reads and bounded iterators are synchronous native calls. Large reads
+can occupy the Node thread. Opening, committing with `Durability::Immediate`
+and closing are asynchronous. A single native transaction includes all final
+changes and the optional receipt. `inspect()` counts logical point keys and
+range requests as `nativeReads`, independent of physical disk operations.
+The source package includes the Cargo lock and binding sources. Build the
+local `.local/surrealkv.node` on the target machine. Only the FoundationDB
+deployment currently provides the signed checkpoint and restore workflow.
+
+### Durable transaction behavior
+
+All persistent adapters keep one staged value per key. On demand they order
 new key names into sorted runs in memory. Each range scan seeks into those
 runs and merges only relevant edits. Matching removals can require fetching
 extra committed rows to fill a page. `scannedKeys` counts committed candidates
@@ -760,7 +810,7 @@ read and eligible staged entries inspected. It excludes sorting and binary
 search comparisons. The complete requested range remains protected even
 for an empty or limited result.
 
-Both durable adapters require tagged values and receipts. Untagged bytes
+All persistent adapters require tagged values and receipts. Untagged bytes
 fail with `CORRUPT_STATE`, including during FoundationDB checkpoint validation. `readOnly: true` supplies coherent inspection
 snapshots with `serialized: false` and cannot back the engine facade.
 
@@ -773,8 +823,10 @@ runs `verifyReplay(tx, receipt)` with a readonly snapshot before disclosure.
 Receipts are privileged and may contain secrets unless the caller encrypts them.
 The engine forwards receipt options and maps replay checking to the active generation;
 `engine.getReceipt(id)` is privileged original-receipt access. `store.close()` drains
-queued operations. Process-kill witnesses prove local SQLite recovery, not power-loss,
-distributed concurrency, storage-device guarantees or automatic retries.
+queued operations. Process-kill tests cover local SQLite and SurrealKV recovery.
+They establish no guarantee about power loss, replicated storage or automatic retries.
+
+### FoundationDB
 
 `openFoundationDbStore({clusterFile, prefix, timeoutMs: 4500,
 transactionBytes: 10000000, readOnly: false})` is the primary durable target. An
@@ -799,7 +851,7 @@ write and conflict-range overhead. Engine budgets remain additional limits.
 
 Fresh D1F verification uses the Node `foundationdb` 2.0.1 N-API binding, compatible
 API720, and native client/server7.3.81. The host supplies `libfdb_c.so` and an explicit
-cluster file; the SDK loads lazily, so memory/SQLite need no installed native library.
+cluster file; the SDK loads lazily, so other adapters need no installed FoundationDB library.
 `close()` drains active callbacks and closes that database handle. Tests select an
 owned target with `KV_BASE_FDB_CLUSTER_FILE` and library search configuration.
 Without a selected cluster, the real-target witnesses report skipped acceptance.
@@ -1606,8 +1658,10 @@ count finds the number due at the current clock including ties. This costs
 O(log n) node reads per group and reads no task bodies. `selectedDue` sums
 these counts as a bigint. `selectedGroups` includes the `unorderedGroups`
 whose custom minimum permits only a conservative one-job offer each.
-With `jobsPerWorker`, divide selected due work plus one per unordered group
-by the positive target, round up and account for active workers. Group
+With `jobsPerWorker`, start with selected due work plus one per unordered group.
+Selected counts exclude active roots. Subtract only the unfilled portion of each
+active worker's target in scope, then divide positive remaining demand by the
+target and round up. Job reservations and concurrency still cap dispatch. Group
 shares are capped at the respective count. These observations can come
 from different snapshots. Workers still validate membership, leases,
 credentials and quotas. No global due count is inferred.

@@ -78,8 +78,11 @@ anchor publication, owner queries and mutations are implemented. The importable
 `createEngine` lifecycle supplies volatile continuations and checked generation
 rebuilds; population, inspection and seeded workloads use the same prepared catalog.
 FoundationDB is the durable primary behind the same ordered transactional adapter.
-One Node service accepts writes through concurrent serializable transactions;
-SQLite remains an optional serialized adapter. Encrypted identity sessions,
+One Node service accepts writes through concurrent serializable transactions.
+SQLite and [SurrealKV](docs/api.md#embedded-surrealkv) each serialize local
+transactions. For SurrealKV, install stable Rust with Cargo and run
+`npm run test:surrealkv` to build and test the embedded engine. Other adapters
+need no Rust toolchain. Encrypted identity sessions,
 privately delivered email/phone proofs and durable provider effects compose the
 same catalog and owner policy. The memory adapter remains volatile.
 
@@ -102,8 +105,9 @@ Absent a selected cluster, real-target tests skip and do not establish acceptanc
 The installed release smoke also requires `KV_BASE_RELEASE_PACKAGE` pointing to
 a checked extracted package after its locked `npm ci`; see
 [Linux deployment](docs/deployment.md) for release and custody setup.
-Hosted CI additionally runs `node test/helpers/verified-environment.mjs`, creating
-its own native cluster and locked installed release and rejecting skipped tests.
+The release CI job first runs `npm run build:surrealkv`. It runs
+`node test/helpers/verified-environment.mjs` with a temporary native cluster
+and locked installed release, rejecting skipped tests.
 Run that same helper locally with absolute `KV_BASE_FDB_SERVER` and
 `KV_BASE_FDB_CLI` paths to the verified 7.3.81 artifacts and its native library path.
 MIT licensed; see [LICENSE](LICENSE).

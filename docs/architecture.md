@@ -87,7 +87,7 @@ terminators inside the shared UTF-8 key contract. Fixed-width digests retain
 all bits in base64url. Index signatures use the JSON encoding of the
 validated string arrays. Numeric ordering remains an AVL comparison. The
 key codec needs equality and exact prefix boundaries for these components.
-Both durable adapters use one versioned V8 codec. It stores the ordered fields
+All durable adapters use one versioned V8 codec. It stores the ordered fields
 of ordinary tree nodes and headers positionally. Other shapes and objects
 that refer back to their root keep the general graph encoding.
 
@@ -517,8 +517,8 @@ domain transition and processed marker together. See the [API](api.md#scheduling
 Adapter obligations: coherent point/batch reads, protected absence/ranges used by
 invariants, staged put/delete, one atomic commit, rollback and an explicit commit
 outcome. A generic KV `get/put` interface without these semantics is insufficient.
-Async Node functions await native adapter operations; no Surreal dependency or Rust
-host required for the prototype. Snapshot isolation alone does not prevent write
+Node owns the engine. The optional SurrealKV adapter uses a Rust binding for
+native storage operations only. Snapshot isolation alone does not prevent write
 skew. Later adapters must prove read/write invariant protection or explicit guards.
 
 Memory baseline may serialize writers and use an attempt overlay over a stable base;
@@ -536,6 +536,21 @@ adapter has process-kill/reopen evidence with WAL/FULL; neither synchronous sett
 nor these witnesses certify power-loss or multi-host storage. Readonly inspection
 handles provide snapshots without claiming writer exclusion. Codec identity rejects
 unknown persisted formats; source/catalog evolution requires separate acceptance.
+
+SQLite and SurrealKV share one [local transaction implementation](../src/local-store.mjs).
+It queues callbacks through completion, protects base reads and absences, merges
+staged edits into bounded scans and commits the original receipt alongside changes.
+Both drivers receive the same half-open byte bounds. Appending NUL advances past
+one exact key. Incrementing the final non-255 byte and truncating after it skips a
+whole prefix. All persistent adapters retain the detached value and its encoding
+together until commit so a final write can reuse validated bytes.
+
+SurrealKV uses one exclusive native lock per directory for the handle lifetime.
+The Rust bridge passes batched reads to `get_many` and walks an ordered range
+only to the compensated page limit. One native write set contains the final
+overlay and receipt, followed by one immediate-durability commit. Physical
+prefixes 00, 01 and 02 separate format, data and receipts. The application
+never sees the metadata or receipt spaces through a range scan.
 
 D1F selects FoundationDB as the durable primary. One writable Node service means
 one service owns write ingress; it does not mean one globally serialized transaction.
@@ -752,9 +767,9 @@ nor higher budgets establishes unlimited restart capacity. Hosted CI now selects
 the real native backend and locked extracted release and rejects skipped tests.
 
 FoundationDB is the selected primary persistent adapter after fresh D1F Node/native
-conformance. SQLite is optional and serialized. Existing Rust adapters are references,
-not ready Node APIs. The accepted topology is one writable Node service with concurrent
-native serializable transactions; replicated failure and power loss remain unverified.
+conformance. SQLite and SurrealKV provide optional serialized local stores.
+The FoundationDB topology uses one writable Node service with concurrent
+native serializable transactions. Replicated failure and power loss remain unverified.
 TiKV, B/B+ page rewrites, canonical exact-median trees and native-rank-skip assumptions
 are not selected. No promise JIT matches Rust CPU/memory behavior. Model/system
 metadata should remain opaque typed data so measured hotspots can later move behind
@@ -774,5 +789,5 @@ retained guarantees and missing behaviors; omission from the prototype is not de
 | Exact JSON Schema subset, codecs and supported Node/Ajv versions | JS-P1 compatibility/dependency check; explicit integer/string order baseline above |
 | Reverse-interval reporter and its actual adversarial bound | JS-P3 algorithm witness; never substitute rank-window enumeration or claim a proof from AVL balance |
 | Reuse of current population/workload code versus replacement | R5 demonstrate equivalent constraints with the same prepared catalog; compare maintenance surface |
-| Native Node persistent client and concurrency mapping | D1F accepted FoundationDB binding2.0.1/API720/native7.3.81; optional SQLite D1; local limits in fresh evidence |
+| Native Node persistent client and concurrency mapping | D1F accepted FoundationDB binding2.0.1/API720/native7.3.81; optional SQLite D1 and SurrealKV 1.4.0 with dedicated local tests |
 | Online migration, custom floating/variable-size algebras, reactive rank windows | Outside initial acceptance; require explicit semantics and cost evidence before adding |

@@ -1,10 +1,11 @@
 import { waitForKill } from './wait-for-kill.mjs';
 import { openSqliteStore } from '../../src/sqlite.mjs';
-const [filename,mode]=process.argv.slice(2);
+import { openSurrealKvStore } from '../../src/surrealkv.mjs';
+const [filename,mode,adapter]=process.argv.slice(2);
 let store;
 const send=message=>process.send?.(message);
 try{
-  store=openSqliteStore(filename);
+  store=adapter==='surrealkv'?await openSurrealKvStore(filename):openSqliteStore(filename);
   if(mode==='attempt'){
     let called=false;
     try{await store.transact(async tx=>{called=true;await tx.set('phantom/new','bad');});send({event:'attempt',called,accepted:true});}

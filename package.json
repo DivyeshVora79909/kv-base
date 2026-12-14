@@ -8,7 +8,9 @@
   },
   "exports": "./src/index.mjs",
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "build:surrealkv": "node src/surrealkv/build.mjs",
+    "test:surrealkv": "npm run build:surrealkv && node --test test/surrealkv.test.mjs"
   },
   "dependencies": {
     "ajv": "8.20.0",

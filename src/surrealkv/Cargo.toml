@@ -1,0 +1,18 @@
+[package]
+name = "kv-base-surrealkv"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[lib]
+path = "lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+napi = { version = "3", default-features = false, features = ["napi8", "tokio_rt"] }
+napi-derive = "3"
+surrealkv = { version = "=1.4.0", default-features = false }
+
+[build-dependencies]
+napi-build = "2"

@@ -43,5 +43,7 @@ jobs:
           echo "LD_LIBRARY_PATH=$native_root/native/usr/lib" >> "$GITHUB_ENV"
           echo "KV_BASE_FDB_SERVER=$native_root/native/usr/sbin/fdbserver" >> "$GITHUB_ENV"
           echo "KV_BASE_FDB_CLI=$native_root/native/usr/bin/fdbcli" >> "$GITHUB_ENV"
-      - name: Verify full suite with real FoundationDB and installed release, zero skips
+      - name: Build the locked SurrealKV adapter
+        run: npm run build:surrealkv
+      - name: Verify full suite with FoundationDB, SurrealKV and installed release, zero skips
         run: node test/helpers/verified-environment.mjs

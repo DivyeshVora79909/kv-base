@@ -451,6 +451,25 @@ test('overlapping dispatches count active workers toward the adaptive target',as
   assert.equal((await first).length,1);
 });
 
+test('a fully occupied worker cannot consume the next tenant’s exact due count', async t => {
+  const now={time:10}, a=await fixture('a',now), b=await fixture('b',now);
+  await a.accept('blocked');
+  const entered=Promise.withResolvers(), release=Promise.withResolvers();
+  const slow={drain:async()=>{entered.resolve(); await release.promise; return {outcomes:[]};}};
+  const scheduler=createRootScheduler({clock:a.clock,concurrency:2,jobsPerWorker:1,
+    subscriptions:[...effectSubscriptions(a.engine,slow),...effectSubscriptions(b.engine,b.worker)]});
+  t.after(async()=>{release.resolve();await scheduler.stop();});
+  const first=scheduler.dispatch({maxJobs:2});
+  await entered.promise;
+  await b.accept('later');
+  // The active worker already has its one job. Both remaining budgets allow B.
+  const work=await scheduler.dispatch({maxJobs:2,resource:'email.send'});
+  assert.deepEqual(work.map(result=>result.tenant),['b']);
+  assert.deepEqual(b.sent,['later']);
+  release.resolve();
+  await first;
+});
+
 test('a new durable operation uses the same credential, lease and queue machinery as messaging',async t=>{
   const tenant='t',context={tenant,actor:'user'},operation='report.render',clock=()=>100;
   const models=effectModels({[operation]:{type:'object',properties:{format:{const:'pdf'}},required:['format'],additionalProperties:false}});

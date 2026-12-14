@@ -83,6 +83,6 @@ Credential execution also verifies request proofs, expiry and quotas.
 
 ## Performance and adapter boundary
 
-The memory adapter enumerates the store for a prefix scan, then sorts matching keys. Even an incoming scan with `limit: 1` currently performs O(store size) enumeration; this is not an indexed O(log n) reverse lookup. Its declared scan cost includes overlay enumeration and sorting matching results. SQLite and FoundationDB support ordered bounds and protect point, absence and range reads.
+The memory adapter enumerates the store for a prefix scan, then sorts matching keys. Even an incoming scan with `limit: 1` currently performs O(store size) enumeration; this is not an indexed O(log n) reverse lookup. Its declared scan cost includes overlay enumeration and sorting matching results. SQLite, SurrealKV and FoundationDB support ordered bounds and protect point, absence and range reads.
 
 The KV adapter harness directly exercises the custom AVL nodes, sources, incoming entries and claims inside the same transaction. A SurrealDB prototype would require another consistency integration and duplicate this harness without being necessary to establish these semantics. Reconsider a backend only when its transaction and scan contract can be tested against the adapter obligations. Future primitives should remain pure compositions of existing operations; trivial filesystem loops do not need wrappers presented as new engine abstractions.

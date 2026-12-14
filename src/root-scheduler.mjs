@@ -461,7 +461,7 @@ export function createRootScheduler({
           ? stop()
           : serialize(async () => {
               await remove(added);
-              return added.map(group => active.get(group.id)).filter(Boolean);
+              return added.map(group => active.get(group.id)?.task).filter(Boolean);
             })
               .then(tasks => Promise.allSettled(tasks))
               .then(() => {}));
@@ -499,7 +499,7 @@ export function createRootScheduler({
         if (current) mark(current);
         else wake();
       });
-    active.set(group.id, task);
+    active.set(group.id, { task, jobs, resource: group.resource });
     return task;
   }
   // Count only selected queues. Unrelated future backlog never sets the
@@ -571,12 +571,15 @@ export function createRootScheduler({
     let limit = Math.min(concurrency - active.size, available);
     if (jobsPerWorker) {
       const target = BigInt(jobsPerWorker);
-      const lanes = Number((due + BigInt(unordered) + target - 1n) / target);
-      const running = resource
-        ? [...active.keys()].filter(id => groups.get(id)?.resource === resource).length
-        : active.size;
-      limit = Math.min(limit, lanes - running);
-      if (limit <= 0) return [];
+      // selected excludes active roots. Only the unused part of an active
+      // worker's target can offset demand from these other groups.
+      let remaining = due + BigInt(unordered);
+      for (const running of active.values()) {
+        if (resource && resource !== running.resource) continue;
+        if (running.jobs < jobsPerWorker) remaining -= target - BigInt(running.jobs);
+      }
+      if (remaining <= 0n) return [];
+      limit = Math.min(limit, Number((remaining + target - 1n) / target));
     }
     if (closed) return [];
     const ready = selected
@@ -643,7 +646,7 @@ export function createRootScheduler({
     clearTimeout(timer);
     return (stopping = Promise.all([chain, maintenance.stop()]).then(async () => {
       for (const group of groups.values()) detach(group);
-      await Promise.allSettled([...active.values()]);
+      await Promise.allSettled([...active.values()].map(worker => worker.task));
       notices.clear();
       indexes.close();
     }));

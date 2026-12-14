@@ -17,3 +17,5 @@ coverage/
 *.redb-*
 *.sqlite
 *.sqlite-*
+kv-base-surrealkv-v1/
+src/surrealkv/target/
