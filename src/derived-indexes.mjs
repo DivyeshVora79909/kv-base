@@ -101,12 +101,18 @@ export function createDerivedRuntime({
   validators = {},
   clock = Date.now,
   namespace = 'derived/v1',
+  maxEstimatorPartitions = 1024,
+  maxPendingPerPartition = 1024,
   onChange,
 }) {
   if (!store || typeof store.read !== 'function' || typeof store.transact !== 'function')
     invalid('Store with read/transact is required');
   if (!catalog?.indexes) invalid('Prepared source catalog is required');
   if (!Array.isArray(definitions) || !definitions.length) invalid('Expected nonempty derived index definitions');
+  if (!Number.isSafeInteger(maxEstimatorPartitions) || maxEstimatorPartitions < 1)
+    invalid('maxEstimatorPartitions must be a positive integer');
+  if (!Number.isSafeInteger(maxPendingPerPartition) || maxPendingPerPartition < 1)
+    invalid('maxPendingPerPartition must be a positive integer');
 
   const byId = new Map();
   const models = Object.create(null);
@@ -349,25 +355,48 @@ export function createDerivedRuntime({
   }
 
   // Auto-compiled bounded RAM estimators per (derivedId, partitionKey) for all
-  // eventual derived indexes — no manual estimator wiring or onChange glue needed.
+  // eventual derived indexes — strictly capped by maxEstimatorPartitions (LRU).
   const autoEstimators = new Map(); // derivedId -> Map<partitionKey, estimator>
   for (const [id, spec] of byId) {
     if (spec.consistency === 'eventual') autoEstimators.set(id, new Map());
   }
-  function getPartitionEstimator(derivedId, partition = []) {
+  function getPartitionEstimator(derivedId, partition = [], create = true) {
     const byPart = autoEstimators.get(derivedId);
     if (!byPart) return undefined;
     const pKey = canonical(partition);
     let est = byPart.get(pKey);
-    if (!est) {
-      const spec = byId.get(derivedId);
-      est = createRamEstimator({
-        aggregates: spec.contract.aggregates,
-        monoids,
-      });
+    if (est) {
+      // Refresh LRU position
+      byPart.delete(pKey);
       byPart.set(pKey, est);
+      return est;
     }
+    if (!create) return undefined;
+    if (byPart.size >= maxEstimatorPartitions) {
+      // Evict oldest clean partition first; otherwise evict oldest entry
+      let evictedKey = null;
+      for (const [k, candidate] of byPart) {
+        if (candidate.estimate().pendingCount === 0) {
+          evictedKey = k;
+          break;
+        }
+      }
+      byPart.delete(evictedKey ?? byPart.keys().next().value);
+    }
+    const spec = byId.get(derivedId);
+    est = createRamEstimator({
+      aggregates: spec.contract.aggregates,
+      monoids,
+      maxPendingEntries: maxPendingPerPartition,
+    });
+    byPart.set(pKey, est);
     return est;
+  }
+
+  function estimatorStats(derivedId) {
+    const byPart = autoEstimators.get(derivedId);
+    if (!byPart) return null;
+    return { trackedPartitions: byPart.size, maxEstimatorPartitions };
   }
 
   function observeForAutoEstimators(observed) {
@@ -725,6 +754,7 @@ export function createDerivedRuntime({
     startReconciler,
     stopReconciler,
     estimate,
+    estimatorStats,
     readSummary,
     readRange,
     selectRank,

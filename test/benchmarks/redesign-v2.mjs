@@ -6,7 +6,7 @@ import {
   prepareCatalog,
   createEngine,
   createDerivedRuntime,
-  createRamEstimator,
+  createReconciliationController,
   standardMonoids,
 } from '../../src/index.mjs';
 import { allRootsPrefix, allNodesPrefix } from '../../src/keys.mjs';
@@ -110,24 +110,15 @@ async function runDerivedCoalescing() {
   const catalog = prepareCatalog(makeDef(false));
   const tenant = 'T';
   const effIdx = ['Invoice', ['invoice'], ['effectiveAt']];
-  const estimator = createRamEstimator({ aggregates: { grand: 'sum' }, monoids: standardMonoids });
   const derived = createDerivedRuntime({
     store,
     catalog,
-    onChange: items => {
-      for (const item of items) {
-        estimator.observe(item.srcKey, {
-          oldContrib: item.beforeHeader ? { grand: item.beforeHeader.aggregates.balance } : null,
-          newContrib: item.afterHeader ? { grand: item.afterHeader.aggregates.balance } : null,
-        });
-      }
-    },
+    maxEstimatorPartitions: 64,
     definitions: [
       {
         id: 'totals',
         consistency: 'eventual',
         source: { kind: 'index', index: effIdx },
-        subscribeFields: ['balance'],
         partitionFields: [],
         orderFields: ['balance'],
         roles: { balance: 'integer' },
@@ -135,18 +126,36 @@ async function runDerivedCoalescing() {
         aggregates: { grand: { monoid: 'sum', input: 'balance' } },
         project: ({ aggregates }) => ({ partition: [], order: [aggregates.balance], inputs: { balance: aggregates.balance } }),
       },
+      {
+        id: 'by_invoice',
+        consistency: 'eventual',
+        source: { kind: 'index', index: effIdx },
+        partitionFields: ['invoice'],
+        orderFields: ['balance'],
+        roles: { invoice: 'id', balance: 'integer' },
+        inputs: { balance: 'integer' },
+        aggregates: { total: { monoid: 'sum', input: 'balance' } },
+        project: ({ partition, aggregates }) => ({
+          partition: [partition[0]],
+          order: [aggregates.balance],
+          inputs: { balance: aggregates.balance },
+        }),
+      },
     ],
   });
   const engine = createEngine({ store, catalog, tenant, derived });
-  const groups = 20;
-  const writesPerGroup = 10;
+  const groups = 200;
+  const writesPerGroup = 5;
   const t0 = performance.now();
+  const invRecords = [];
   for (let g = 0; g < groups; g++) {
-    await engine.mutate([put({ id: `inv${g}`, tenant, owner: 'u1', model: 'Invoice', createdAt: '0', data: {} })]);
+    invRecords.push(put({ id: `inv${g}`, tenant, owner: 'u1', model: 'Invoice', createdAt: '0', data: {} }));
   }
+  await engine.mutate(invRecords);
   for (let w = 0; w < writesPerGroup; w++) {
+    const batch = [];
     for (let g = 0; g < groups; g++) {
-      await engine.mutate([
+      batch.push(
         put({
           id: `l_${g}_${w}`,
           tenant,
@@ -155,14 +164,22 @@ async function runDerivedCoalescing() {
           createdAt: String(w + 1),
           data: { invoiceId: `inv${g}`, effectiveAt: String(w + 1), amount: '10' },
         }),
-      ]);
+      );
     }
+    await engine.mutate(batch);
   }
   const writeMs = performance.now() - t0;
   const dirtyBefore = (await derived.discoverDirty('totals', { limit: 1000 })).length;
-  const ramEst = estimator.estimate().estimated.aggregates.grand;
+  const ramEst = derived.estimate('totals').estimated.aggregates.grand;
+  const estimatorCapStats = derived.estimatorStats('by_invoice');
+  const controller = createReconciliationController({ initialBudgetMs: 40 });
   const t1 = performance.now();
-  const rec = await derived.reconcileAll();
+  let steps = 0;
+  for (;;) {
+    const step = await derived.reconcileStep({ controller });
+    if (!step.reconciled) break;
+    steps++;
+  }
   const reconcileMs = performance.now() - t1;
   const finalTotal = (await derived.readSummary('totals')).aggregates.grand;
 
@@ -174,7 +191,8 @@ async function runDerivedCoalescing() {
     coalescedDirtyMarkers: dirtyBefore,
     ramEstimatedTotal: ramEst.toString(),
     reconciledTotal: finalTotal.toString(),
-    reconciledItems: rec.processed,
+    adaptiveSteps: steps,
+    boundedRamPartitions: estimatorCapStats,
     writeMs: Math.round(writeMs * 10) / 10,
     reconcileMs: Math.round(reconcileMs * 10) / 10,
   };

@@ -4,6 +4,7 @@ import { createMemoryStore } from './memory.mjs';
 import { backfillGeneration, installCatalog, writeCatalog, validGeneration } from './catalog-storage.mjs';
 import { rebuilding } from './constraints.mjs';
 import { stagedRoots, derivedHook } from './stage.mjs';
+import { createDerivedRuntime } from './derived-indexes.mjs';
 import { mutate } from './mutate.mjs';
 import { mutateAuthorized } from './authorized-mutate.mjs';
 import { readAuthorized, readDistinctAuthorized, mergeAuthorized, ownerQueryFields } from './authorized-read.mjs';
@@ -41,7 +42,10 @@ const text=(a,b)=>Buffer.compare(Buffer.from(a),Buffer.from(b));
  */
 export function createEngine(configuration){
   fields(configuration,['store','catalog','tenant','limits','derived'],['store','catalog','tenant']);
-  const {store,catalog,tenant,limits:configured={},derived}=configuration;
+  const {store,catalog,tenant,limits:configured={},derived:derivedOpt}=configuration;
+  const derived = derivedOpt === true
+    ? (catalog?.derivedDefinitions?.length ? createDerivedRuntime({ store, catalog }) : undefined)
+    : derivedOpt;
   if(derived!==undefined&&typeof derived?.recordSourceTransitions!=='function')fail('INVALID_ENGINE','Invalid derived runtime');
   if(!(store?.capabilities?.serialized||store?.capabilities?.serializable)||typeof store.read!=='function'||typeof store.transact!=='function'||!catalog?.models)fail('INVALID_ENGINE','A serializable transactional store and prepared catalog are required');
   decodeDomain('id',tenant);const caps=limits(configured),tag=canonical(tenant);
@@ -373,6 +377,7 @@ export function createEngine(configuration){
   return Object.freeze({
     catalog,
     tenant,
+    ...(derived ? { derived } : {}),
     subscribeIndex,
     store: activeStore,
     read: activeStore.read,

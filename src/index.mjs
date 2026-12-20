@@ -29,7 +29,7 @@ export { createDerivedRuntime, computeChangedMask } from './derived-indexes.mjs'
 export { createRamEstimator } from './ram-estimator.mjs';
 export { createReconciliationController, createExecutionController, createReactiveTriggers } from './feedback-controller.mjs';
 export { defineStateMachine } from './state-resources.mjs';
-export { effectModels, messagingOperations, effectRevisionId, effectSubscriptions, EFFECT_QUEUE, EFFECT_STARTS, EFFECT_OWNER_STARTS, createCredentialCustody, acceptEffectInTransaction, createEffectWorker } from './effects.mjs';
+export { effectModels, effectMonoids, effectValidators, EFFECT_STATE_HISTORY, messagingOperations, effectRevisionId, effectSubscriptions, EFFECT_QUEUE, EFFECT_STARTS, EFFECT_OWNER_STARTS, createCredentialCustody, acceptEffectInTransaction, createEffectWorker } from './effects.mjs';
 export { createEmailProvider, createSmsProvider, createFakeEmailClient, createFakeSmsClient, createFakeProviderServer } from './providers.mjs';
 export { createIdentityProofs } from './identity-proofs.mjs';
 export { fileStorage } from './file-storage.mjs';

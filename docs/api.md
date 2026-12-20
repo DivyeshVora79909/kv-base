@@ -2117,7 +2117,10 @@ are measured local observations, not a general capacity or heap guarantee.
 - **Declarative server-controlled state resources (`defineStateMachine`)**:
   Compiles either a single state-event model (`mode: 'single'`) or separate per-state participant
   models (`mode: 'per-state'`) onto a shared chronological AVL with transition validation,
-  frequency analytics, optional `maxAttempts` and rolling `rateLimit` windows.
+  frequency analytics, optional `maxAttempts` and rolling `rateLimit` windows. Passing
+  `{ stateHistory: true }` to `effectModels` (with `effectMonoids()` and `effectValidators()`)
+  records authoritative `EffectStateEvent` history atomically on every `Effect` transition
+  under `EFFECT_STATE_HISTORY`.
 - **Indexed authentication channel (`createAuthChannel`)**:
   Stores decoupled `AuthIdentity` (`email`/`phone` with unique claims), externally provisioned
   `AuthPasskey` credentials and `AuthLoginEvent` records in an isolated private auth namespace
