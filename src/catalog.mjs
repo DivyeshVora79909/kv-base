@@ -1,4 +1,4 @@
-import { catalogManifest, representationVersion } from './catalog-storage.mjs';
+import { assignPhysicalIds, catalogManifest, representationVersion } from './catalog-storage.mjs';
 import { validatePath, selectPath } from './reference-path.mjs';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { canonical, cloneData, freezeDeep, fingerprint, decodeDomain, assertJson, selectValue } from './values.mjs';
@@ -41,10 +41,25 @@ function selector(model, value, expected, modelDefinitions, allowsType) {
 }
 
 /** Compile immutable declarations and trusted implementation references once. */
-export function prepareCatalog(definition, { monoids = standardMonoids, validators = {}, calculations = {} } = {}) {
+export function prepareCatalog(
+  definition,
+  { monoids = standardMonoids, validators = {}, calculations = {}, previous, compactIds } = {},
+) {
   assertJson(definition);
   const { declaration, indexes } = lowerIndexes(definition);
-  keysOnly(declaration, ['name','version','contracts','views','models','calculations','dependencies'], 'Catalog'); name(declaration.name, 'Catalog name'); name(declaration.version, 'Catalog version');
+  keysOnly(
+    declaration,
+    ['name', 'version', 'contracts', 'views', 'models', 'calculations', 'dependencies', 'autoReverse', 'derivedIndexes'],
+    'Catalog',
+  );
+  name(declaration.name, 'Catalog name');
+  name(declaration.version, 'Catalog version');
+  if (declaration.autoReverse !== undefined && typeof declaration.autoReverse !== 'boolean')
+    fail('autoReverse must be a boolean');
+  if (compactIds !== undefined && typeof compactIds !== 'boolean') fail('compactIds must be a boolean');
+  const useCompactIds = compactIds ?? (previous?.compactIds === true);
+  if (previous !== undefined && (!previous?.physicalIds || !previous?.manifest))
+    fail('previous must be a prepared catalog');
   for (const key of ['calculations', 'dependencies']) if (!emptyDeferred(declaration[key])) fail(`${key} are unsupported in JS-P1`);
   const contracts = Object.create(null), views = Object.create(null), models = Object.create(null), usedMonoids = Object.create(null), usedValidators = Object.create(null), usedCalculations = Object.create(null);
   const declared = {...declaration, models:Object.fromEntries(Object.entries(object(declaration.models,'Models'))
@@ -158,7 +173,8 @@ export function prepareCatalog(definition, { monoids = standardMonoids, validato
     views[id] = { ...spec, contract: contracts[spec.contract], contractId: spec.contract };
   }
   for (const [id, spec] of Object.entries(object(declaration.models, 'Models'))) {
-    keysOnly(spec, ['schema','references','uniqueness','memberships','managed','calculations','dependencies','access','indexes','transitions','http','variants'], 'Model');
+    keysOnly(spec, ['schema','references','uniqueness','memberships','managed','calculations','dependencies','access','indexes','transitions','http','variants','autoReverse'], 'Model');
+    if (spec.autoReverse !== undefined && typeof spec.autoReverse !== 'boolean') fail('Model autoReverse must be a boolean');
     if (!emptyDeferred(spec.dependencies)) fail('dependencies are unsupported in JS-P3b.1');
     if (spec.managed !== undefined && typeof spec.managed !== 'boolean') fail('Model managed must be a boolean');
     if (own(spec, 'access') && spec.access !== true) fail('Use access: true to enable authorized operations');
@@ -272,20 +288,85 @@ export function prepareCatalog(definition, { monoids = standardMonoids, validato
   }
   for (const model of Object.values(models)) for (const binding of model.windows)
     if (viewBindings.get(binding.view)?.length!==1) fail('Admission windows require a dedicated charge index');
+  // Validate packed ordering groups: all orderings in a packed class must share
+  // identical participants, partition projections, conditions and missing policy.
+  const packGroups = Object.create(null);
+  for (const index of Object.values(indexes)) {
+    if (index.packKey === undefined) continue;
+    (packGroups[index.packKey] ??= []).push(index.view);
+  }
+  for (const [packKey, packViews] of Object.entries(packGroups)) {
+    packViews.sort();
+    for (const [modelId, model] of Object.entries(models)) {
+      const groupBindings = model.memberships.filter(b => packViews.includes(b.view));
+      if (!groupBindings.length) continue;
+      if (groupBindings.length !== packViews.length || new Set(groupBindings.map(b => b.view)).size !== packViews.length)
+        fail(`Model ${modelId} must contribute exactly once to every ordering in packed group ${packKey}`);
+      const first = groupBindings[0];
+      const baseSig = canonical([first.partition, first.when ?? null, first.onMissing]);
+      for (const b of groupBindings.slice(1)) {
+        if (canonical([b.partition, b.when ?? null, b.onMissing]) !== baseSig)
+          fail(`Packed ordering group ${packKey} requires identical partition, when and onMissing across orderings`);
+      }
+    }
+    for (const view of packViews) indexes[view].packViews = packViews;
+  }
   // Only a complete, dedicated scalar dimension proves exactly the incoming
   // relation. Shared/opening rows, path aliases and skipped projections cannot.
-  const reverseViews = Object.create(null), incomingModels = new Set();
-  for (const model of Object.values(models)) for (const ref of model.references) {
-    if (ref.reverseSlot === undefined) {
-      for (const target of ref.targets) incomingModels.add(target);
-      continue;
+  // With reverseSlot:'auto' or autoReverse:true, the compiler derives coverage automatically.
+  const reverseViews = Object.create(null),
+    incomingModels = new Set(),
+    referentialCoverage = Object.create(null);
+  const eligibleReverse = (binding, ref) =>
+    !ref.many &&
+    !!binding &&
+    !binding.when &&
+    binding.onMissing === 'reject' &&
+    !!indexes[binding.view] &&
+    !indexes[binding.view].packKey &&
+    binding.partition.length === 1 &&
+    binding.partition[0].field === ref.field &&
+    !binding.partition[0].path &&
+    views[binding.view].contract.partition[0] === 'id' &&
+    viewBindings.get(binding.view)?.length === 1;
+  for (const [modelId, model] of Object.entries(models)) {
+    const modelAuto = model.autoReverse ?? declaration.autoReverse ?? false;
+    const coverage = Object.create(null);
+    for (const ref of model.references) {
+      const eligible = model.memberships
+        .filter(binding => eligibleReverse(binding, ref))
+        .map(binding => binding.slot)
+        .sort();
+      let resolved;
+      if (ref.reverseSlot === 'auto') {
+        if (!eligible.length)
+          fail(`Auto reverseSlot on ${modelId}.${ref.slot} requires a dedicated, complete scalar reference partition`);
+        resolved = eligible[0];
+      } else if (ref.reverseSlot !== undefined) {
+        const binding = model.memberships.find(m => m.slot === ref.reverseSlot);
+        if (!eligibleReverse(binding, ref))
+          fail('Reverse slot requires a dedicated, complete scalar reference partition');
+        resolved = ref.reverseSlot;
+      } else if (modelAuto && eligible.length) {
+        resolved = eligible[0];
+      }
+      if (resolved !== undefined) {
+        ref.resolvedReverseSlot = resolved;
+        const view = model.memberships.find(m => m.slot === resolved).view;
+        for (const target of ref.targets) (reverseViews[target] ??= []).push(view);
+        coverage[ref.slot] = { mode: 'indexed', slot: resolved, view, autoEligible: true, eligibleSlots: eligible };
+      } else {
+        for (const target of ref.targets) incomingModels.add(target);
+        coverage[ref.slot] = {
+          mode: 'incoming',
+          slot: null,
+          view: null,
+          autoEligible: eligible.length > 0,
+          eligibleSlots: eligible,
+        };
+      }
     }
-    const binding = model.memberships.find(m => m.slot === ref.reverseSlot);
-    if (ref.many || !binding || binding.when || binding.onMissing !== 'reject' || !indexes[binding.view]
-      || binding.partition.length !== 1 || binding.partition[0].field !== ref.field || binding.partition[0].path
-      || views[binding.view].contract.partition[0] !== 'id' || viewBindings.get(binding.view)?.length !== 1)
-      fail('Reverse slot requires a dedicated, complete scalar reference partition');
-    for (const target of ref.targets) (reverseViews[target] ??= []).push(binding.view);
+    referentialCoverage[modelId] = coverage;
   }
   // A tenant-wide summary on an accessible resource inherits that resource's
   // read permission. Never infer disclosure from private or indirect inputs.
@@ -297,7 +378,13 @@ export function prepareCatalog(definition, { monoids = standardMonoids, validato
     }
   }
   const hasReferencePaths = Object.values(models).some(model => model.paths.length);
-  const manifest = catalogManifest(declared,indexes,{monoids:usedMonoids,validators:usedValidators,calculations:usedCalculations});
+  const physicalIds = assignPhysicalIds(declared, indexes, previous);
+  const manifest = catalogManifest(
+    declared,
+    indexes,
+    { monoids: usedMonoids, validators: usedValidators, calculations: usedCalculations },
+    { compactIds: useCompactIds, physicalIds },
+  );
   const identity = fingerprint(manifest);
   for (const [id,view] of Object.entries(views)) view.identity = indexes[id].identity;
   for (const index of Object.values(indexes)) {
@@ -315,7 +402,25 @@ export function prepareCatalog(definition, { monoids = standardMonoids, validato
       viewBindings.get(index.view)?.every(b=>canonical(b.order[0])===canonical(b.inputs[agg.input])))
       .map(([name])=>name);
   }
-  return freezeDeep({ identity, manifest, storageId:manifest.storageId, representationVersion, definition: cloneData(definition), compiled: declaration, contracts, views, models, indexes, hasReferencePaths, reverseViews, incomingModels:[...incomingModels] });
+  return freezeDeep({
+    identity,
+    manifest,
+    storageId: manifest.storageId,
+    representationVersion,
+    compactIds: useCompactIds,
+    physicalIds,
+    packGroups,
+    referentialCoverage,
+    definition: cloneData(definition),
+    compiled: declaration,
+    contracts,
+    views,
+    models,
+    indexes,
+    hasReferencePaths,
+    reverseViews,
+    incomingModels: [...incomingModels],
+  });
 }
 
 export function validateRecord(prepared, record) {

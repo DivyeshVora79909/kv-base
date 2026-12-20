@@ -5,6 +5,8 @@ import { canonical, decodeDomain, fail } from './values.mjs';
 import { compareKey, normalizeRange, belowRange, aboveRange } from './range.mjs';
 import { rootKey, nodeKey, occurrenceToken } from './keys.mjs';
 import { normalizeScope } from './index-declaration.mjs';
+import { createPackedOverlay, packedReadTx } from './packed-storage.mjs';
+import { packedRootKey } from './keys.mjs';
 
 function enter(seen, token) {
   if (seen.has(token)) fail('CORRUPT_STATE', 'Cyclic tree traversal');
@@ -15,6 +17,7 @@ function context(tx, catalog, scope, writes) {
   scope = normalizeScope(catalog, scope);
   const view = catalog.views[scope.view];
   if (!view) fail('INVALID_VIEW', 'Unknown view');
+  if (!writes && catalog.indexes?.[scope.view]?.packKey) tx = packedReadTx(tx, catalog, scope);
   const contract = view.contract;
   // One edit owns the nodes on its search path. Rotations and summary updates
   // can reuse them, including freshly saved children. Never share across edits.
@@ -78,6 +81,8 @@ function context(tx, catalog, scope, writes) {
   return {get,key,children,identity,combine,compare,save,balance,contract};
 }
 export async function readRoot(tx,catalog,scope) {
+  scope = normalizeScope(catalog, scope);
+  if (catalog.indexes?.[scope.view]?.packKey) tx = packedReadTx(tx, catalog, scope);
   const header = await tx.get(rootKey(catalog,scope));
   if (header === undefined) return undefined;
   if (!header || typeof header.head !== 'string') fail('CORRUPT_STATE', 'Invalid root header');
@@ -86,6 +91,8 @@ export async function readRoot(tx,catalog,scope) {
 // Persistent roots carry the complete fold. Pointer-only trees (including
 // the volatile forest) still keep that information in the first node.
 async function fullSummary(tx, catalog, scope, c) {
+  scope = normalizeScope(catalog, scope);
+  if (catalog.indexes?.[scope.view]?.packKey) tx = packedReadTx(tx, catalog, scope);
   const key = rootKey(catalog, scope),
     header = await tx.get(key);
   if (header === undefined) return c.identity();
@@ -123,9 +130,27 @@ async function setHead(tx,catalog,scope,before,after) {
 // Group projected occurrences without losing repeated membership slots.
 export function partitionEdits(catalog, originalRevisions) {
   const partitions = new Map();
+  const packed = new Map();
   function collect(rows, side, changed) {
     for (const row of rows) {
       const { tenant, view, partition } = row;
+      const packKey = catalog.indexes?.[view]?.packKey;
+      if (packKey !== undefined) {
+        const pKey = packedRootKey(catalog, tenant, packKey, partition);
+        let group = packed.get(pKey);
+        if (!group) {
+          group = { tenant, packKey, partition, views: new Map() };
+          packed.set(pKey, group);
+        }
+        let item = group.views.get(view);
+        if (!item) {
+          item = { scope: { tenant, view, partition }, before: [], after: [] };
+          group.views.set(view, item);
+        }
+        item[side].push(row);
+        if (changed) item.changed = true;
+        continue;
+      }
       const key = rootKey(catalog, row);
       if (!partitions.has(key))
         partitions.set(key, { scope: { tenant, view, partition }, before: [], after: [] });
@@ -144,8 +169,19 @@ export function partitionEdits(catalog, originalRevisions) {
       // transaction, draining the entire batch before validation or rollback.
       const edit = ({ scope, before, after, changed }) =>
         editPartition(tx, catalog, scope, before, after, originalRevisions, changed);
-      if (partitions.size === 1) return edit(partitions.values().next().value);
-      await forBatches(partitions.values(), 8, edit);
+      const editPacked = async ({ tenant, packKey, partition, views }) => {
+        const overlay = createPackedOverlay(tx, catalog, tenant, packKey, partition);
+        for (const { scope, before, after, changed } of views.values()) {
+          await editPartition(overlay.viewTx(scope), catalog, scope, before, after, originalRevisions, changed);
+        }
+        await overlay.flush();
+      };
+      const tasks = [
+        ...[...partitions.values()].map(item => () => edit(item)),
+        ...[...packed.values()].map(item => () => editPacked(item)),
+      ];
+      if (tasks.length === 1) return tasks[0]();
+      await forBatches(tasks, 8, fn => fn());
     },
   };
 }

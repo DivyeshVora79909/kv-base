@@ -1,6 +1,6 @@
 import { normalizeScope } from './index-declaration.mjs';
 import { decodeDomain, fail } from './values.mjs';
-import { rootKey, nodeKey, occurrenceToken } from './keys.mjs';
+import { rootKey, nodeKey, occurrenceToken, packedRootKey, packedNodeKey } from './keys.mjs';
 import { compareKey, belowRange, aboveRange, containsRange } from './range.mjs';
 
 const corrupt = () => fail('CORRUPT_STATE', 'Invalid ordered stream tree');
@@ -12,14 +12,24 @@ const corrupt = () => fail('CORRUPT_STATE', 'Invalid ordered stream tree');
  */
 export async function createOrderedStream(catalog, scope, range, fetch, components) {
   scope = normalizeScope(catalog, scope);
-  const headerKey = rootKey(catalog, scope);
+  const packKey = catalog.indexes?.[scope.view]?.packKey;
+  const headerKey = packKey
+    ? packedRootKey(catalog, scope.tenant, packKey, scope.partition)
+    : rootKey(catalog, scope);
   const fixedScope = structuredClone(scope),
     cuts = structuredClone(range);
   const domain = catalog.views[scope.view].contract.order;
   const compare = (a, b) => compareKey(domain, a, b);
   const headers = await fetch([headerKey], false);
   if (!Array.isArray(headers) || headers.length !== 1) corrupt();
-  const header = headers[0];
+  const rawHeader = headers[0];
+  const header = packKey
+    ? rawHeader === undefined
+      ? undefined
+      : rawHeader && typeof rawHeader === 'object' && Object.hasOwn(rawHeader, scope.view)
+        ? rawHeader[scope.view]
+        : undefined
+    : rawHeader;
   if (
     header !== undefined &&
     (!header || typeof header.head !== 'string' || typeof header.revision !== 'string')
@@ -33,9 +43,17 @@ export async function createOrderedStream(catalog, scope, range, fetch, componen
 
   async function load(item) {
     let node;
-    const values = await fetch([nodeKey(catalog, fixedScope, item.token)], true);
+    const key = packKey
+      ? packedNodeKey(catalog, fixedScope.tenant, packKey, fixedScope.partition, item.token)
+      : nodeKey(catalog, fixedScope, item.token);
+    const values = await fetch([key], true);
     if (!Array.isArray(values) || values.length !== 1) corrupt();
-    node = values[0];
+    const rawNode = values[0];
+    node = packKey
+      ? rawNode && typeof rawNode === 'object' && Object.hasOwn(rawNode, fixedScope.view)
+        ? rawNode[fixedScope.view]
+        : undefined
+      : rawNode;
     try {
       if (
         !node ||

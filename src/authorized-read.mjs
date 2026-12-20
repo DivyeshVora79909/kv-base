@@ -570,13 +570,14 @@ export async function readIncomingAuthorized(store, catalog, context, query, opt
     } catch { corrupt(); }
     if (!spec.targets.includes(target.model)) invalid();
     const records = new Map();
-    if (query.limit > 0 && spec.reverseSlot) {
-      const view = model.memberships.find(m => m.slot === spec.reverseSlot).view, partition = [target.id];
+    const reverseSlot = spec.resolvedReverseSlot ?? spec.reverseSlot;
+    if (query.limit > 0 && reverseSlot) {
+      const view = model.memberships.find(m => m.slot === reverseSlot).view, partition = [target.id];
       meter.charge('streams');
       const stream = await createOrderedStream(catalog, { tenant:scope.tenant, view, partition }, {}, meter.fetch);
       for (let node; (node = await stream.next());) {
         meter.charge('discovery'); meter.charge('candidates');
-        if (node.slot !== spec.reverseSlot) corrupt();
+        if (node.slot !== reverseSlot) corrupt();
         const reference = { tenant:scope.tenant, sourceId:node.sourceId, slot:spec.slot, targetId:target.id, targets:spec.targets, position:0 };
         const record = await discloseSource(catalog, scope, node.sourceId, meter.fetch,
           { model:query.model, occurrence:{ ...node, view, partition }, reference });

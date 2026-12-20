@@ -1,5 +1,42 @@
 # Checkpoints and acceptance gates
 
+## Phases 1–6 architectural redesign (`redesign/v2`)
+
+**Verified locally on 2026-12-20** on branch `redesign/v2` (branched from `1a2b871`).
+Node `v26.12.0` ran `npm test` with **516 passing tests, 0 failures, 0 cancellations**
+(166 FoundationDB-only tests skipped because no local `fdbserver` binary is installed
+in this environment). Includes 19 new independent tests across Phases 1–6:
+
+- **Phase 1 (`test/phase1-schema-identity.test.mjs`)**: origin vs. non-origin index
+  declarations, participant allow-lists, 4th-element structural qualifiers, automatic
+  referential integrity coverage (`autoReverse` / `reverseSlot: 'auto'`), and compact
+  sequential physical IDs preserved across incremental catalog extensions.
+- **Phase 2 (`test/phase2-monoids-and-packing.test.mjs`, `test/monoids.test.mjs`)**:
+  exact BigInt `variance`, `moments`, `mode`/`stringMode`, `createFrequencyMonoid`,
+  `createStateMachineMonoid` (exhaustive 3-way associativity witnesses), and physically
+  packed multi-order AVL classes (`packed: true`: 1 root key and `N` node keys across
+  independent orderings, verified by `checkStore`).
+- **Phase 3 (`test/phase3-derived-indexes.test.mjs`)**: declarative derived indexes
+  over index summaries (`eventual` and `transactional`), acyclic graph enforcement,
+  field-level bitset subscriptions, coalesced durable dirty markers preserving
+  `firstDirtyAt`, oldest-first prefix discovery, partial batch reconciliation, deletion
+  handling, and multi-level propagation.
+- **Phase 4 (`test/phase4-estimators-and-controllers.test.mjs`)**: bounded two-buffer
+  RAM summary estimators with partial-reconciliation preservation and overflow bounds,
+  AIMD reconciliation controller with starvation protection, adaptive execution worker
+  controller, and condition-based reactive triggers (`when` over time/CPU/memory/backlog).
+- **Phase 5 (`test/phase5-state-resources.test.mjs`)**: `defineStateMachine` compiling
+  both `single` state-event and `per-state` participant resources with `O(1)` root
+  transition validation, attempt caps, and rolling rate-limit windows.
+- **Phase 6 (`test/phase6-auth-channel.test.mjs`)**: `createAuthChannel` over SQLite
+  with indexed `email`/`phone` identities, unique claims, mandatory verified contact
+  enforcement, one-time Ed25519 passkey challenge-response login, rolling tenant/owner
+  abuse limits, and index-based login analytics.
+
+Limits: FoundationDB-specific and SurrealKV native build tests were not executed in
+this environment. Deferred developer tools (incremental maintainer, constraint-aware
+faker, cloner, neural-network scheduler) remain outside scope.
+
 ## Embedded SurrealKV and worker allocation
 
 **2026-12-14**. The [adapter](api.md#embedded-surrealkv) uses SurrealKV 1.4.0

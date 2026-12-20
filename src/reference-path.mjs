@@ -141,15 +141,16 @@ export async function affectedPathContributors(tx, catalog, tenant, changes, sta
   async function reverse(targetId, sourceModel, hop, final) {
     const model = catalog.models[sourceModel], reference = model.references.find(entry => entry.slot === hop.reference);
     const ids = new Set();
-    if (reference.reverseSlot) {
-      const view = model.memberships.find(m => m.slot === reference.reverseSlot).view;
+    const reverseSlot = reference.resolvedReverseSlot ?? reference.reverseSlot;
+    if (reverseSlot) {
+      const view = model.memberships.find(m => m.slot === reverseSlot).view;
       const key = canonical([view,targetId]);
       if (!dimensions.has(key)) {
         const stream = await createOrderedStream(catalog, {tenant,view,partition:[targetId]}, {}, keys => tx.getMany(keys));
         const children = [];
         for (let node; (node = await stream.next());) {
           metrics.reverseVisits = (metrics.reverseVisits ?? 0) + 1;
-          if (node.slot !== reference.reverseSlot) fail('CORRUPT_STATE','Unexpected reverse slot');
+          if (node.slot !== reverseSlot) fail('CORRUPT_STATE','Unexpected reverse slot');
           children.push(node.sourceId);
         }
         dimensions.set(key,children);
@@ -160,7 +161,7 @@ export async function affectedPathContributors(tx, catalog, tenant, changes, sta
       incoming.set(targetId, await tx.scan({ prefix: incomingPrefix(catalog, tenant, targetId) }));
       metrics.scannedKeys = (metrics.scannedKeys ?? 0) + tx.inspect().metrics.scannedKeys - before;
     }
-    if (!reference.reverseSlot) for (const { key, value } of incoming.get(targetId)) {
+    if (!reverseSlot) for (const { key, value } of incoming.get(targetId)) {
       metrics.reverseVisits = (metrics.reverseVisits ?? 0) + 1;
       try {
         const names = ['tenant','sourceId','slot','position','targetId','targets'];

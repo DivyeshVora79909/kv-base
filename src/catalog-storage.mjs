@@ -5,10 +5,39 @@ import { activeGenerationKey, catalogKey, definitionsKey, initialGeneration } fr
 export const representationVersion = 6;
 const mismatch = () => fail('CATALOG_MISMATCH', 'Installed definitions require validation or rebuilding');
 
+// Deterministically allocate compact sequential numeric IDs for models and
+// indexes. When extending a previous catalog, preserve all existing IDs and
+// allocate next sequential IDs for new declarations without renumbering.
+export function assignPhysicalIds(declaration, indexes, previous) {
+  function allocate(names, priorMap = {}) {
+    const map = Object.create(null);
+    let next = 1;
+    for (const value of Object.values(priorMap)) {
+      if (Number.isSafeInteger(value) && value >= next) next = value + 1;
+    }
+    const sorted = [...names].sort();
+    for (const key of sorted) {
+      if (Object.hasOwn(priorMap, key) && Number.isSafeInteger(priorMap[key]) && priorMap[key] >= 1) {
+        map[key] = priorMap[key];
+      }
+    }
+    for (const key of sorted) {
+      if (!Object.hasOwn(map, key)) map[key] = next++;
+    }
+    return map;
+  }
+  return {
+    models: allocate(Object.keys(declaration.models ?? {}), previous?.physicalIds?.models),
+    indexes: allocate(Object.keys(indexes ?? {}), previous?.physicalIds?.indexes),
+  };
+}
+
 // Compare independently hashed declarations. An additional contributor changes
 // what a shared tree means, even if its original declaration has not changed.
-export function catalogManifest(declaration, indexes, versions) {
-  const storageId = fingerprint([representationVersion, declaration.name, declaration.version]);
+export function catalogManifest(declaration, indexes, versions, { compactIds = false, physicalIds } = {}) {
+  const storageId = compactIds
+    ? fingerprint([representationVersion, 'compact-ids-v1', declaration.name, declaration.version])
+    : fingerprint([representationVersion, declaration.name, declaration.version]);
   const entries = {},
     participants = new Map();
   function add(kind, id, definition) {
@@ -40,7 +69,14 @@ export function catalogManifest(declaration, indexes, versions) {
       monoids,
       validators,
       contributors: [...(participants.get(id) ?? [])].sort(),
+      ...(spec.participants ? { participants: spec.participants } : {}),
+      ...(spec.packKey !== undefined ? { packKey: spec.packKey } : {}),
+      ...(compactIds && physicalIds ? { physicalId: physicalIds.indexes[id] } : {}),
     });
+  }
+  if (compactIds && physicalIds) {
+    for (const [id, pid] of Object.entries(physicalIds.models)) add('physical-model', id, pid);
+    for (const [id, pid] of Object.entries(physicalIds.indexes)) add('physical-index', id, pid);
   }
   for (const [kind, registry] of Object.entries(versions)) {
     for (const [id, value] of Object.entries(registry)) add(kind, id, value);

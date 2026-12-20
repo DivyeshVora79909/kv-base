@@ -44,10 +44,17 @@ function scopeParts(catalog, scope) {
   decodeDomain('id', scope.tenant);
   return [scope.view, decodeDomain(view.contract.partition, scope.partition)];
 }
+function viewPart(catalog, view) {
+  if (catalog.compactIds && catalog.physicalIds?.indexes?.[view] !== undefined) {
+    return part(BigInt(catalog.physicalIds.indexes[view]));
+  }
+  return part(view);
+}
+
 // Group roots eligible for scheduling without writing a second directory.
 export const timedRootsPrefix = (catalog, tenant) => allRootsPrefix(catalog, tenant) + 'timed/';
 export const indexRootsPrefix = (catalog, tenant, view) =>
-  (catalog.indexes?.[view]?.timed ? timedRootsPrefix : allRootsPrefix)(catalog, tenant) + part(view) + '/';
+  (catalog.indexes?.[view]?.timed ? timedRootsPrefix : allRootsPrefix)(catalog, tenant) + viewPart(catalog, view) + '/';
 
 // Place the common owner dimension last in root keys only. The public
 // partition tuple and the AVL comparison order always stay as declared.
@@ -62,7 +69,29 @@ export function rootKey(catalog, scope) {
   return indexRootsPrefix(catalog, scope.tenant, view) + tuple(partition);
 }
 export const occurrenceToken = occurrence => part(occurrence.sourceId) + part(occurrence.slot);
-export const indexNodesPrefix = (catalog, tenant, view) => allNodesPrefix(catalog, tenant) + part(view) + '/';
+export function sourcePartFromToken(token) {
+  if (typeof token !== 'string' || !token.length) fail('CORRUPT_STATE', 'Invalid occurrence token');
+  const tag = token[0];
+  if (tag === '\x02' || tag === '\x03' || tag === '\x04') return token.slice(0, 44);
+  if (tag === '\x01') {
+    for (let i = 1; i < token.length; i++) {
+      if (token[i] === '\0') {
+        if (token[i + 1] === '\0') return token.slice(0, i + 2);
+        if (token[i + 1] === '\x01') {
+          i++;
+          continue;
+        }
+        fail('CORRUPT_STATE', 'Malformed occurrence token');
+      }
+    }
+  }
+  fail('CORRUPT_STATE', 'Unsupported occurrence token');
+}
+export const packedRootKey = (catalog, tenant, packKey, partition) =>
+  `${allRootsPrefix(catalog, tenant)}pack/${part(packKey)}/${tuple(partition)}`;
+export const packedNodeKey = (catalog, tenant, packKey, partition, token) =>
+  `${allNodesPrefix(catalog, tenant)}pack/${part(packKey)}/${tuple(partition)}/${sourcePartFromToken(token)}`;
+export const indexNodesPrefix = (catalog, tenant, view) => allNodesPrefix(catalog, tenant) + viewPart(catalog, view) + '/';
 export function nodeKey(catalog, scope, token) {
   const [view, partition] = scopeParts(catalog, scope);
   return indexNodesPrefix(catalog, scope.tenant, view) + tuple(partition) + '/' + token;

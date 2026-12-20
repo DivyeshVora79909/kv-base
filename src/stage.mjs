@@ -21,7 +21,7 @@ function relations(catalog, record) {
     if (spec.many && !Array.isArray(value)) fail('INVALID_REFERENCE', 'Expected reference array');
     (spec.many ? value : [value]).forEach((id, position) => {
       decodeDomain('id', id);
-      (spec.reverseSlot ? indexed : references).push({ tenant: record.tenant, sourceId: record.id, slot: spec.slot, position, targetId: id, targets: [...spec.targets] });
+      (spec.resolvedReverseSlot ?? spec.reverseSlot ? indexed : references).push({ tenant: record.tenant, sourceId: record.id, slot: spec.slot, position, targetId: id, targets: [...spec.targets] });
     });
   }
   for (const spec of model.uniqueness) {

@@ -2082,3 +2082,44 @@ native read/attempted/committed write bytes separately from logical staged/chang
 bytes and page scan counts. These native counters include namespace/V8 encoding,
 but exclude network framing, disk amplification and replication. RSS/CPU and latency
 are measured local observations, not a general capacity or heap guarantee.
+
+## Phases 1–6 redesign primitives (`redesign/v2`)
+
+- **Origin/non-origin declarations, participants, qualifiers and compact physical IDs**:
+  Index declarations accept optional `origin` (boolean), `participants` (allowed contributing
+  models), `qualifier` (4th signature element `[declaringModel, partitionFields[], orderFields[], qualifier]`)
+  and `packed: true` on multi-ordering groups. `prepareCatalog(def, { previous, compactIds })`
+  deterministically allocates compact sequential numeric IDs (`catalog.physicalIds`), preserving
+  prior IDs when `previous` is supplied. `reverseSlot: 'auto'` or `autoReverse: true` lets the
+  compiler automatically bind complete single-dimension `id` indexes for referential integrity
+  (`catalog.referentialCoverage`), falling back to `incoming/` entries whenever coverage is incomplete.
+- **Statistical, state-machine monoids and packed multi-order AVLs**:
+  `standardMonoids` adds exact BigInt `variance`, `moments`, `mode` and `stringMode` alongside
+  `sum`, `prefix`, `min`, `max` (with optional `remove`/`estimate`/`bounds` hooks).
+  `createFrequencyMonoid(states)` maintains exact frequency vectors and modes;
+  `createStateMachineMonoid({ states, initial, allow })` validates chronological transition
+  histories associatively in `O(1)` at the root. Ordering groups with `packed: true` store all
+  compatible orderings under one physical root key and one physical node key per record.
+- **Incremental derived indexes and durable dirty markers (`createDerivedRuntime`)**:
+  Declares `eventual` or `transactional` derived indexes over source index summaries or other
+  derived indexes, enforcing acyclicity at compilation. Automatic field-level bitset masks
+  (`computeChangedMask`) coalesce dirty markers (`dirty/pending` + oldest-first `dirty/ready`)
+  in the foreground transaction; `discoverDirty` (read-only) and `reconcileBatch`/`reconcileAll`
+  (serializable bulk AVL update + atomic marker deletion) propagate changes across levels.
+- **RAM estimators, adaptive controllers and reactive triggers**:
+  `createRamEstimator` maintains bounded `activeBuffer` and `processingBuffer` overlays with
+  constant-time estimates and guaranteed bounds across partial reconciliation.
+  `createReconciliationController` (AIMD budget, urgency priority, cost EMA) and
+  `createExecutionController` (adaptive worker sizing bounded by CPU/memory/failure rate)
+  provide deterministic mathematical feedback loops. `createReactiveTriggers` evaluates
+  declarative `when` conditions against RAM summaries and system metrics.
+- **Declarative server-controlled state resources (`defineStateMachine`)**:
+  Compiles either a single state-event model (`mode: 'single'`) or separate per-state participant
+  models (`mode: 'per-state'`) onto a shared chronological AVL with transition validation,
+  frequency analytics, optional `maxAttempts` and rolling `rateLimit` windows.
+- **Indexed authentication channel (`createAuthChannel`)**:
+  Stores decoupled `AuthIdentity` (`email`/`phone` with unique claims), externally provisioned
+  `AuthPasskey` public keys (`ed25519`/`ecdsa-p256`) and `AuthLoginEvent` records in an isolated
+  private auth namespace above `createIdentity`. Enforces at least one verified email/phone
+  before password or passkey login, one-time cryptographic challenge verification, rolling
+  tenant/owner rate limits and index-based login analytics.

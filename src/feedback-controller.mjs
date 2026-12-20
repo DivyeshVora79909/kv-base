@@ -1,0 +1,233 @@
+import { fail } from './values.mjs';
+
+const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+const invalid = msg => fail('INVALID_CONTROLLER', msg);
+
+/** AIMD + urgency-priority mathematical feedback controller for background
+ * reconciliation of eventually consistent derived indexes.
+ */
+export function createReconciliationController({
+  initialBudgetMs = 40,
+  minBudgetMs = 5,
+  maxBudgetMs = 250,
+  additiveStepMs = 5,
+  decreaseFactor = 0.5,
+  targetForegroundLatencyMs = 20,
+  maxConflictRate = 0.1,
+  minCpuAvailable = 0.2,
+  minMemoryAvailable = 0.15,
+  emaAlpha = 0.2,
+  ageWeight = 0.6,
+  sizeWeight = 0.4,
+  minReservedBudgetMs = 5,
+} = {}) {
+  if (initialBudgetMs < minBudgetMs || maxBudgetMs < initialBudgetMs || decreaseFactor <= 0 || decreaseFactor >= 1)
+    invalid('Invalid reconciliation controller parameters');
+
+  let budgetMs = initialBudgetMs;
+  let averageCostPerItemMs = 0.2;
+  let foregroundLatencyEmaMs = 0;
+  let conflictRateEma = 0;
+
+  function observeSystem({
+    foregroundLatencyMs = 0,
+    conflictRate = 0,
+    cpuAvailable = 1,
+    memoryAvailable = 1,
+  } = {}) {
+    foregroundLatencyEmaMs =
+      foregroundLatencyEmaMs === 0
+        ? foregroundLatencyMs
+        : (1 - emaAlpha) * foregroundLatencyEmaMs + emaAlpha * foregroundLatencyMs;
+    conflictRateEma =
+      conflictRateEma === 0 ? conflictRate : (1 - emaAlpha) * conflictRateEma + emaAlpha * conflictRate;
+
+    const overloaded =
+      foregroundLatencyEmaMs > targetForegroundLatencyMs ||
+      conflictRateEma > maxConflictRate ||
+      cpuAvailable < minCpuAvailable ||
+      memoryAvailable < minMemoryAvailable;
+
+    if (overloaded) {
+      budgetMs = Math.max(minReservedBudgetMs, Math.floor(budgetMs * decreaseFactor));
+    } else {
+      budgetMs = Math.min(maxBudgetMs, budgetMs + additiveStepMs);
+    }
+    return { budgetMs, overloaded, foregroundLatencyEmaMs, conflictRateEma };
+  }
+
+  function recordBatch({ itemsProcessed, durationMs }) {
+    if (itemsProcessed > 0 && durationMs >= 0) {
+      const cost = Math.max(0.01, durationMs / itemsProcessed);
+      averageCostPerItemMs = (1 - emaAlpha) * averageCostPerItemMs + emaAlpha * cost;
+    }
+    return { averageCostPerItemMs };
+  }
+
+  /** Score and rank candidate derived indexes, giving overdue work strict precedence. */
+  function selectNext(candidates, now = Date.now()) {
+    const scored = [];
+    for (const c of candidates) {
+      const pending = c.pending ?? 0;
+      if (pending <= 0) continue;
+      const minAgeMs = c.minAgeMs ?? 1000;
+      const maxAgeMs = Math.max(minAgeMs + 1, c.maxAgeMs ?? 60000);
+      const minBatch = c.minBatch ?? 10;
+      const maxBatch = Math.max(minBatch + 1, c.maxBatch ?? 500);
+      const ageMs = c.oldestPendingAt !== null && c.oldestPendingAt !== undefined ? Math.max(0, now - c.oldestPendingAt) : 0;
+
+      const overdue = ageMs >= maxAgeMs;
+      const ageScore = clamp((ageMs - minAgeMs) / (maxAgeMs - minAgeMs), 0, 1);
+      const sizeScore = clamp((pending - minBatch) / (maxBatch - minBatch), 0, 1);
+      const priority = (overdue ? 2 : 0) + ageWeight * ageScore + sizeWeight * sizeScore;
+      const rawBatch = Math.floor(budgetMs / Math.max(0.01, averageCostPerItemMs));
+      const batchSize = clamp(rawBatch, Math.min(pending, minBatch), Math.min(pending, maxBatch));
+      scored.push({ id: c.id, overdue, ageMs, pending, priority, batchSize: Math.max(1, batchSize) });
+    }
+    scored.sort((a, b) => b.priority - a.priority || b.ageMs - a.ageMs || b.pending - a.pending);
+    return scored;
+  }
+
+  function state() {
+    return { budgetMs, averageCostPerItemMs, foregroundLatencyEmaMs, conflictRateEma };
+  }
+
+  return { observeSystem, recordBatch, selectNext, state };
+}
+
+/** Adaptive worker concurrency controller for asynchronous task execution:
+ * C = ceil(((arrivalRate + backlog / clearanceHorizonSec) * avgDurationSec) / targetUtilization)
+ * bounded by host CPU/memory and configured worker limits.
+ */
+export function createExecutionController({
+  minWorkers = 1,
+  maxWorkers = 32,
+  clearanceHorizonSec = 30,
+  targetUtilization = 0.8,
+  initialDurationSec = 1,
+  emaAlpha = 0.2,
+  minCpuAvailable = 0.15,
+  minMemoryAvailable = 0.15,
+} = {}) {
+  if (
+    !Number.isSafeInteger(minWorkers) ||
+    !Number.isSafeInteger(maxWorkers) ||
+    minWorkers < 0 ||
+    maxWorkers < minWorkers ||
+    clearanceHorizonSec <= 0 ||
+    targetUtilization <= 0 ||
+    targetUtilization > 1
+  )
+    invalid('Invalid execution controller parameters');
+
+  let avgDurationSec = initialDurationSec;
+  let arrivalRatePerSec = 0;
+  let failureRateEma = 0;
+
+  function recordOutcome({ durationMs, failed = false }) {
+    if (typeof durationMs === 'number' && durationMs >= 0) {
+      const sec = Math.max(0.001, durationMs / 1000);
+      avgDurationSec = (1 - emaAlpha) * avgDurationSec + emaAlpha * sec;
+    }
+    failureRateEma = (1 - emaAlpha) * failureRateEma + emaAlpha * (failed ? 1 : 0);
+    return { avgDurationSec, failureRateEma };
+  }
+
+  function observeArrivalRate(ratePerSec) {
+    if (typeof ratePerSec === 'number' && ratePerSec >= 0) {
+      arrivalRatePerSec =
+        arrivalRatePerSec === 0 ? ratePerSec : (1 - emaAlpha) * arrivalRatePerSec + emaAlpha * ratePerSec;
+    }
+    return { arrivalRatePerSec };
+  }
+
+  function targetWorkers({
+    backlog = 0,
+    arrivalRate = arrivalRatePerSec,
+    activeWorkers = 0,
+    cpuAvailable = 1,
+    memoryAvailable = 1,
+  } = {}) {
+    if (backlog <= 0 && arrivalRate <= 0) return { desired: 0, admit: 0 };
+    const raw = Math.ceil(((arrivalRate + backlog / clearanceHorizonSec) * avgDurationSec) / targetUtilization);
+    let cap = maxWorkers;
+    if (cpuAvailable < minCpuAvailable || memoryAvailable < minMemoryAvailable) {
+      cap = Math.min(cap, Math.max(minWorkers, 1));
+    } else if (cpuAvailable < 0.5 || memoryAvailable < 0.3) {
+      cap = Math.min(cap, Math.max(minWorkers, Math.floor(maxWorkers * 0.5)));
+    }
+    // Back off slightly if external provider failure rate is high
+    if (failureRateEma > 0.5) {
+      cap = Math.min(cap, Math.max(minWorkers, Math.floor(cap * 0.5)));
+    }
+    const desired = clamp(raw, minWorkers, cap);
+    const admit = Math.max(0, desired - activeWorkers);
+    return { desired, admit, cap, avgDurationSec, failureRateEma };
+  }
+
+  return { recordOutcome, observeArrivalRate, targetWorkers };
+}
+
+function compareMetric(actual, expected) {
+  if (typeof actual === 'bigint' && typeof expected === 'number') return actual - BigInt(expected);
+  if (typeof actual === 'number' && typeof expected === 'bigint') return BigInt(Math.trunc(actual)) - expected;
+  return actual < expected ? -1 : actual > expected ? 1 : 0;
+}
+
+function matchesCondition(actual, cond, now) {
+  if (actual === null || actual === undefined) return false;
+  if (cond === null || typeof cond !== 'object') {
+    const target = cond === 'now' ? now : cond;
+    return compareMetric(actual, target) === 0;
+  }
+  for (const [op, raw] of Object.entries(cond)) {
+    const target = raw === 'now' ? now : raw;
+    const cmp = compareMetric(actual, target);
+    if (op === 'gt' && !(cmp > 0)) return false;
+    else if (op === 'gte' && !(cmp >= 0)) return false;
+    else if (op === 'lt' && !(cmp < 0)) return false;
+    else if (op === 'lte' && !(cmp <= 0)) return false;
+    else if (op === 'eq' && !(cmp === 0)) return false;
+    else if (op === 'neq' && !(cmp !== 0)) return false;
+    else if (!['gt', 'gte', 'lt', 'lte', 'eq', 'neq'].includes(op))
+      invalid(`Unsupported trigger operator ${op}`);
+  }
+  return true;
+}
+
+/** Condition-based reactive trigger registry.
+ * Evaluates declarative `when` clauses against RAM summary metrics and system
+ * observations (time, CPU, memory) without spawning per-subscription threads.
+ */
+export function createReactiveTriggers({ triggers = [], clock = Date.now, sampleSystem = () => ({ cpuAvailable: 1, memoryAvailable: 1 }) } = {}) {
+  const registered = triggers.map((t, i) => {
+    if (!t || typeof t !== 'object' || !t.when || typeof t.when !== 'object' || typeof t.handler !== 'function')
+      invalid('Trigger requires when object and handler function');
+    return { id: t.id ?? `trigger-${i}`, when: t.when, handler: t.handler, cooldownMs: t.cooldownMs ?? 0, lastFiredAt: -Infinity };
+  });
+
+  async function evaluate(metrics = {}) {
+    const now = Number(clock());
+    const sys = sampleSystem() ?? {};
+    const context = { ...sys, ...metrics, now };
+    const fired = [];
+    for (const trigger of registered) {
+      if (trigger.cooldownMs > 0 && now - trigger.lastFiredAt < trigger.cooldownMs) continue;
+      let ok = true;
+      for (const [field, cond] of Object.entries(trigger.when)) {
+        if (!matchesCondition(context[field], cond, now)) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        trigger.lastFiredAt = now;
+        const result = await trigger.handler({ triggerId: trigger.id, now, context });
+        fired.push({ id: trigger.id, result });
+      }
+    }
+    return fired;
+  }
+
+  return { evaluate, triggers: registered.map(t => t.id) };
+}

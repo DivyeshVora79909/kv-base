@@ -1,0 +1,171 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  createRamEstimator,
+  createReconciliationController,
+  createExecutionController,
+  createReactiveTriggers,
+  standardMonoids,
+} from '../src/index.mjs';
+
+test('Phase 4: RAM estimator tracks incremental sums/counts, partial reconciliation buffers and overflow bounds', () => {
+  const est = createRamEstimator({
+    aggregates: { total: 'sum', stats: 'variance' },
+    monoids: standardMonoids,
+    maxPendingEntries: 3,
+    initialPersisted: {
+      size: 10,
+      aggregates: {
+        total: 1000n,
+        stats: { n: 10n, sum: 1000n, sumSquares: 100000n },
+      },
+    },
+  });
+
+  // Observe 3 changes (2 inserts, 1 update)
+  est.observe('k1', { oldContrib: null, newContrib: { total: 50n, stats: standardMonoids.variance.lift(50n) }, at: 100 });
+  est.observe('k2', { oldContrib: null, newContrib: { total: 150n, stats: standardMonoids.variance.lift(150n) }, at: 200 });
+  est.observe('k3', {
+    oldContrib: { total: 100n, stats: standardMonoids.variance.lift(100n) },
+    newContrib: { total: 200n, stats: standardMonoids.variance.lift(200n) },
+    at: 300,
+  });
+
+  // 4th distinct key overflows bounded RAM buffer -> tracked in overflowCount & guaranteed bounds
+  const ov = est.observe('k4', { oldContrib: null, newContrib: { total: 99n }, at: 400 });
+  assert.equal(ov.overflowed, true);
+
+  const snap1 = est.estimate();
+  assert.equal(snap1.estimated.size, 12); // 10 + 2 inserts
+  assert.equal(snap1.estimated.aggregates.total, 1300n); // 1000 + 50 + 150 + (200 - 100)
+  assert.deepEqual(snap1.bounds.size, { lower: 11, upper: 13 }); // +-1 overflow
+  assert.equal(snap1.oldestPendingAt, 100);
+
+  // Partial reconciliation of k1 and k2 while k3 stays in activeBuffer and a new k5 arrives concurrently!
+  assert.equal(est.beginReconcile(['k1', 'k2']), 2);
+  est.observe('k5', { oldContrib: null, newContrib: { total: 25n, stats: standardMonoids.variance.lift(25n) }, at: 500 });
+
+  // Commit partial batch (persisted now includes k1 and k2 -> size 12, total 1200)
+  est.commitReconcile({
+    size: 12,
+    aggregates: {
+      total: 1200n,
+      stats: { n: 12n, sum: 1200n, sumSquares: 125000n },
+    },
+  }, { clearedOverflow: 1 });
+
+  const snap2 = est.estimate();
+  // Persisted 12 + active k3 (update: +0 size, +100 sum) + active k5 (insert: +1 size, +25 sum)
+  assert.equal(snap2.estimated.size, 13);
+  assert.equal(snap2.estimated.aggregates.total, 1325n);
+  assert.equal(snap2.activeCount, 2);
+  assert.equal(snap2.processingCount, 0);
+  assert.equal(snap2.overflowCount, 0);
+
+  // Aborting a reconciliation batch preserves newer concurrent updates to the same key
+  est.beginReconcile(['k5']);
+  est.observe('k5', { oldContrib: null, newContrib: { total: 40n, stats: standardMonoids.variance.lift(40n) }, at: 600 });
+  est.abortReconcile();
+  const snap3 = est.estimate();
+  assert.equal(snap3.estimated.aggregates.total, 1340n);
+  assert.equal(snap3.oldestPendingAt, 300);
+
+  // Disposable crash reset
+  est.reset({ size: 20, aggregates: { total: 2000n, stats: { n: 20n, sum: 2000n, sumSquares: 200000n } } });
+  const snap4 = est.estimate();
+  assert.equal(snap4.pendingCount, 0);
+  assert.equal(snap4.estimated.size, 20);
+  assert.equal(snap4.estimated.aggregates.total, 2000n);
+});
+
+test('Phase 4: reconciliation AIMD controller adapts budget, ranks urgency and protects overdue work', () => {
+  const ctrl = createReconciliationController({
+    initialBudgetMs: 40,
+    minBudgetMs: 5,
+    maxBudgetMs: 200,
+    additiveStepMs: 10,
+    decreaseFactor: 0.5,
+    targetForegroundLatencyMs: 20,
+    minReservedBudgetMs: 5,
+  });
+
+  // Healthy system increases budget additively
+  assert.equal(ctrl.observeSystem({ foregroundLatencyMs: 5, conflictRate: 0, cpuAvailable: 0.9 }).budgetMs, 50);
+  assert.equal(ctrl.observeSystem({ foregroundLatencyMs: 6, conflictRate: 0, cpuAvailable: 0.9 }).budgetMs, 60);
+
+  // Sudden overload cuts budget multiplicatively
+  const over = ctrl.observeSystem({ foregroundLatencyMs: 150, conflictRate: 0.3, cpuAvailable: 0.1 });
+  assert.equal(over.overloaded, true);
+  assert.equal(over.budgetMs, 30);
+
+  // Cost EMA updates batch sizing
+  ctrl.recordBatch({ itemsProcessed: 100, durationMs: 50 }); // 0.5ms/item
+
+  const now = 20000;
+  const ranked = ctrl.selectNext(
+    [
+      { id: 'fresh-small', pending: 20, oldestPendingAt: now - 2000, minAgeMs: 1000, maxAgeMs: 15000, minBatch: 10, maxBatch: 500 },
+      { id: 'large-warm', pending: 400, oldestPendingAt: now - 10000, minAgeMs: 1000, maxAgeMs: 15000, minBatch: 10, maxBatch: 500 },
+      { id: 'overdue', pending: 15, oldestPendingAt: now - 16000, minAgeMs: 1000, maxAgeMs: 15000, minBatch: 10, maxBatch: 500 },
+    ],
+    now,
+  );
+  assert.equal(ranked[0].id, 'overdue');
+  assert.equal(ranked[0].overdue, true);
+  assert.equal(ranked[1].id, 'large-warm');
+  assert.equal(ranked[2].id, 'fresh-small');
+});
+
+test('Phase 4: execution controller sizes worker concurrency and reactive triggers evaluate time/CPU/memory conditions', async () => {
+  const exec = createExecutionController({
+    minWorkers: 1,
+    maxWorkers: 16,
+    clearanceHorizonSec: 10,
+    targetUtilization: 0.8,
+    initialDurationSec: 2,
+  });
+
+  // 40 backlog / 10s = 4/s; * 2s / 0.8 = 10 workers
+  const d1 = exec.targetWorkers({ backlog: 40, arrivalRate: 0, activeWorkers: 2, cpuAvailable: 0.9, memoryAvailable: 0.8 });
+  assert.equal(d1.desired, 10);
+  assert.equal(d1.admit, 8);
+
+  // Low CPU caps concurrency
+  const d2 = exec.targetWorkers({ backlog: 40, arrivalRate: 0, activeWorkers: 0, cpuAvailable: 0.1, memoryAvailable: 0.8 });
+  assert.equal(d2.desired, 1);
+
+  // Condition-based reactive triggers
+  let now = 5000;
+  let sys = { cpuAvailable: 0.5, memoryAvailable: 0.8 };
+  const calls = [];
+  const triggers = createReactiveTriggers({
+    clock: () => now,
+    sampleSystem: () => sys,
+    triggers: [
+      {
+        id: 'email-dispatch',
+        when: { pending: { gt: 0 }, nextDue: { lte: 'now' }, cpuAvailable: { gte: 0.7 } },
+        handler: ctx => {
+          calls.push(ctx.triggerId);
+          return 'dispatched';
+        },
+      },
+      {
+        id: 'urgent-drain',
+        when: { pending: { gte: 100 }, memoryAvailable: { gte: 0.2 } },
+        handler: ctx => {
+          calls.push(ctx.triggerId);
+          return 'drained';
+        },
+      },
+    ],
+  });
+
+  // CPU is 0.5 < 0.7 and pending is 10 < 100 -> neither fires
+  assert.deepEqual(await triggers.evaluate({ pending: 10, nextDue: 4000 }), []);
+  // CPU rises to 0.8 -> email-dispatch fires
+  sys = { cpuAvailable: 0.8, memoryAvailable: 0.8 };
+  const fired = await triggers.evaluate({ pending: 10, nextDue: 4000 });
+  assert.deepEqual(fired, [{ id: 'email-dispatch', result: 'dispatched' }]);
+  assert.deepEqual(calls, ['email-dispatch']);
+});

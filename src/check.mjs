@@ -2,7 +2,7 @@ import { readManifest } from './catalog-storage.mjs';
 import { sourceOracle } from './oracle.mjs';
 import { checkReactive } from './check-reactive.mjs';
 import { canonical, decodeDomain, fail } from './values.mjs';
-import { definitionsKey, ownerKey, ownersPrefix, catalogKey, sourcePrefix, sourceKey, rootKey, nodeKey, occurrenceToken, allRootsPrefix, allNodesPrefix, allIncomingPrefix, allClaimsPrefix, incomingKey, claimKey } from './keys.mjs';
+import { definitionsKey, ownerKey, ownersPrefix, catalogKey, sourcePrefix, sourceKey, rootKey, nodeKey, packedRootKey, packedNodeKey, occurrenceToken, allRootsPrefix, allNodesPrefix, allIncomingPrefix, allClaimsPrefix, incomingKey, claimKey } from './keys.mjs';
 
 const ensure = (condition, message) => { if (!condition) fail('INTEGRITY', message); };
 const same = (a, b) => canonical(a) === canonical(b);
@@ -66,9 +66,11 @@ export async function checkStore(store, catalog, tenant) {
     const nodes = await load(allNodesPrefix(catalog, tenant));
     const incoming = await load(allIncomingPrefix(catalog, tenant));
     const claims = await load(allClaimsPrefix(catalog, tenant));
-    const sourceModels = new Map(sources.map(({value}) => [value.id, catalog.compiled.models[value.model]]));
-    const physical = expected.references.filter(ref => !sourceModels.get(ref.sourceId).references
-      .find(spec => spec.slot === ref.slot).reverseSlot);
+    const sourceModels = new Map(sources.map(({value}) => [value.id, catalog.models[value.model]]));
+    const physical = expected.references.filter(ref => {
+      const spec = sourceModels.get(ref.sourceId).references.find(spec => spec.slot === ref.slot);
+      return !(spec.resolvedReverseSlot ?? spec.reverseSlot);
+    });
     inventory(incoming, new Map(physical.map(ref => [incomingKey(catalog, tenant, ref.targetId, ref), ref])), 'Incoming');
     inventory(claims, new Map(expected.claims.map(claim => [claimKey(catalog, tenant, claim.model, claim.slot, claim.values), claim])), 'Unique');
     checkTrees(catalog, sources, expected.trees, roots, nodes);
@@ -78,7 +80,35 @@ export async function checkStore(store, catalog, tenant) {
 }
 
 export function checkTrees(catalog,sources,trees,roots,nodes){
-  ensure(roots.size===trees.length, "Root inventory size");
+  const unpackedRoots = new Map(), unpackedNodes = new Map();
+  let logicalRootsCount = 0, logicalNodesCount = 0;
+  for (const [k, v] of roots) {
+    if (k.includes('/pack/')) {
+      ensure(v && typeof v === 'object' && !Array.isArray(v), 'Packed root container');
+      for (const [view, header] of Object.entries(v)) {
+        ensure(catalog.indexes?.[view]?.packKey !== undefined, 'Unexpected packed root view');
+        unpackedRoots.set(canonical([k, view]), header);
+        logicalRootsCount++;
+      }
+    } else {
+      unpackedRoots.set(k, v);
+      logicalRootsCount++;
+    }
+  }
+  for (const [k, v] of nodes) {
+    if (k.includes('/pack/')) {
+      ensure(v && typeof v === 'object' && !Array.isArray(v), 'Packed node container');
+      for (const [view, node] of Object.entries(v)) {
+        ensure(catalog.indexes?.[view]?.packKey !== undefined, 'Unexpected packed node view');
+        unpackedNodes.set(canonical([k, view]), node);
+        logicalNodesCount++;
+      }
+    } else {
+      unpackedNodes.set(k, v);
+      logicalNodesCount++;
+    }
+  }
+  ensure(logicalRootsCount===trees.length, "Root inventory size");
   const budgets = new Map();
   for (const model of Object.values(catalog.models))
     for (const binding of model.windows) budgets.set(binding.view, binding.window);
@@ -86,7 +116,10 @@ export function checkTrees(catalog,sources,trees,roots,nodes){
   const visited = new Set();
   for (const tree of trees) {
     if (budgets.has(tree.view)) checkCharges(tree.members, records, budgets.get(tree.view));
-    const header = roots.get(rootKey(catalog, tree));
+    const packKey = catalog.indexes?.[tree.view]?.packKey;
+    const header = packKey !== undefined
+      ? unpackedRoots.get(canonical([packedRootKey(catalog, tree.tenant, packKey, tree.partition), tree.view]))
+      : unpackedRoots.get(rootKey(catalog, tree));
     ensure(header && typeof header.head === 'string' && Object.keys(header).length === 5 &&
       typeof header.revision === 'string' && /^[a-f0-9]{32}$/.test(header.revision) &&
       same(header.partition,tree.partition) && header.size===tree.count && same(header.aggregates,tree.aggregates),
@@ -98,7 +131,10 @@ export function checkTrees(catalog,sources,trees,roots,nodes){
     function walk(token) {
       if (token === null) return { height: 0, size: 0, aggregates: empty() };
       ensure(typeof token === 'string', 'Child token');
-      const key = nodeKey(catalog, tree, token), node = nodes.get(key), member = byToken.get(token);
+      const key = packKey !== undefined
+        ? canonical([packedNodeKey(catalog, tree.tenant, packKey, tree.partition, token), tree.view])
+        : nodeKey(catalog, tree, token);
+      const node = unpackedNodes.get(key), member = byToken.get(token);
       ensure(!visited.has(key), 'Cycle or shared child'); visited.add(key);
       ensure(node && member, 'Missing or extraneous membership');
       const names = ['sourceId', 'slot', 'order', 'contributions', 'left', 'right', 'height', 'size', 'aggregates'];
@@ -120,7 +156,7 @@ export function checkTrees(catalog,sources,trees,roots,nodes){
     ensure(full.size === tree.count && same(full.aggregates, tree.aggregates), 'Root summary');
     checkValidators(contract,tree,full.aggregates);
   }
-  ensure(visited.size === nodes.size, 'Orphan node inventory');
+  ensure(visited.size === logicalNodesCount, 'Orphan node inventory');
 }
 
 export function checkValidators(contract,tree,aggregates){

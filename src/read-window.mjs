@@ -3,6 +3,7 @@ import { canonical, compareDomain, decodeDomain, fail } from './values.mjs';
 import { rootKey, nodeKey, occurrenceToken } from './keys.mjs';
 import { normalizeRange, compareKey, belowRange, aboveRange } from './range.mjs';
 import { normalizeScope } from './index-declaration.mjs';
+import { packedReadTx } from './packed-storage.mjs';
 
 const invalid = () => fail('INVALID_READ', 'Invalid read window options');
 const corrupt = () => fail('CORRUPT_STATE', 'Invalid read window tree');
@@ -126,6 +127,7 @@ export function treeReadWindow(tx, catalog, scope, options) {
 // lookahead. Neither the lookahead nor its bytes count as disclosed output.
 export function readWindow(tx, catalog, scope, options, page, inspect) {
   scope = normalizeScope(catalog, scope);
+  if (catalog.indexes?.[scope.view]?.packKey) tx = packedReadTx(tx, catalog, scope);
   fields(options, ['ranks', 'range', 'limits']);
   fields(options.limits, ['maxNodes', 'maxBatches', 'maxBytes', 'maxOutput', 'batchKeys']);
   const limits = { ...options.limits };

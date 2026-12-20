@@ -6,6 +6,34 @@ import { standardMonoids } from '../src/monoids.mjs';
 function expected(name, values) {
   if (name === 'min') return values.length ? values.reduce((a, b) => a < b ? a : b) : null;
   if (name === 'max') return values.length ? values.reduce((a, b) => a > b ? a : b) : null;
+  if (name === 'variance') {
+    let sum = 0n, sumSquares = 0n;
+    for (const v of values) { sum += v; sumSquares += v * v; }
+    return { n: BigInt(values.length), sum, sumSquares };
+  }
+  if (name === 'moments') {
+    let m1 = 0n, m2 = 0n, m3 = 0n, m4 = 0n;
+    for (const v of values) { const v2 = v * v; m1 += v; m2 += v2; m3 += v2 * v; m4 += v2 * v2; }
+    return { n: BigInt(values.length), m1, m2, m3, m4 };
+  }
+  if (name === 'mode' || name === 'stringMode') {
+    const items = name === 'stringMode' ? values.map(v => v.toString()) : values;
+    if (!items.length) return { size: 0n, firstValue: null, firstRun: 0n, lastValue: null, lastRun: 0n, modeValue: null, modeFreq: 0n };
+    let firstRun = 0n;
+    while (firstRun < BigInt(items.length) && items[Number(firstRun)] === items[0]) firstRun++;
+    let lastRun = 0n;
+    while (lastRun < BigInt(items.length) && items[items.length - 1 - Number(lastRun)] === items.at(-1)) lastRun++;
+    let modeValue = null, modeFreq = 0n;
+    for (let i = 0; i < items.length;) {
+      let j = i;
+      while (j < items.length && items[j] === items[i]) j++;
+      const freq = BigInt(j - i), val = items[i];
+      const smaller = name === 'stringMode' ? Buffer.compare(Buffer.from(val), Buffer.from(modeValue ?? '')) < 0 : val < modeValue;
+      if (freq > modeFreq || (freq === modeFreq && smaller)) { modeValue = val; modeFreq = freq; }
+      i = j;
+    }
+    return { size: BigInt(items.length), firstValue: items[0], firstRun, lastValue: items.at(-1), lastRun, modeValue, modeFreq };
+  }
   let sum = 0n, minPrefix = 0n;
   for (const value of values) { sum += value; if (sum < minPrefix) minPrefix = sum; }
   return name === 'sum' ? sum : { sum, minPrefix };
