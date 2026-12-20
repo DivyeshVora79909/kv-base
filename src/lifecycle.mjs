@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { createMemoryStore } from './memory.mjs';
 import { backfillGeneration, installCatalog, writeCatalog, validGeneration } from './catalog-storage.mjs';
 import { rebuilding } from './constraints.mjs';
-import { stagedRoots } from './stage.mjs';
+import { stagedRoots, derivedHook } from './stage.mjs';
 import { mutate } from './mutate.mjs';
 import { mutateAuthorized } from './authorized-mutate.mjs';
 import { readAuthorized, readDistinctAuthorized, mergeAuthorized, ownerQueryFields } from './authorized-read.mjs';
@@ -40,8 +40,9 @@ const text=(a,b)=>Buffer.compare(Buffer.from(a),Buffer.from(b));
  * are generation-specific. Raw writes bypassing this boundary can break integrity.
  */
 export function createEngine(configuration){
-  fields(configuration,['store','catalog','tenant','limits'],['store','catalog','tenant']);
-  const {store,catalog,tenant,limits:configured={}}=configuration;
+  fields(configuration,['store','catalog','tenant','limits','derived'],['store','catalog','tenant']);
+  const {store,catalog,tenant,limits:configured={},derived}=configuration;
+  if(derived!==undefined&&typeof derived?.recordSourceTransitions!=='function')fail('INVALID_ENGINE','Invalid derived runtime');
   if(!(store?.capabilities?.serialized||store?.capabilities?.serializable)||typeof store.read!=='function'||typeof store.transact!=='function'||!catalog?.models)fail('INVALID_ENGINE','A serializable transactional store and prepared catalog are required');
   decodeDomain('id',tenant);const caps=limits(configured),tag=canonical(tenant);
   const {storageId}=catalog;
@@ -117,15 +118,25 @@ export function createEngine(configuration){
   }
   async function transact(callback, options = {}) {
     const touched = subscribers.size ? new Map() : undefined;
+    const derivedState = derived ? { recordSourceTransitions: derived.recordSourceTransitions, observed: [] } : undefined;
     const result = await store.transact(async tx => {
       const current = await state(tx,true);
       const mapped = transaction(tx, current.generation);
-      return callback(touched ? Object.freeze({ ...mapped, [stagedRoots]: touched }) : mapped,
-        { generation:current.generation, catalog, tenant });
+      const txHandle = touched || derivedState
+        ? Object.freeze({
+            ...mapped,
+            ...(touched ? { [stagedRoots]: touched } : {}),
+            ...(derivedState ? { [derivedHook]: derivedState } : {}),
+          })
+        : mapped;
+      return callback(txHandle, { generation:current.generation, catalog, tenant });
     }, { ...options, ...(options.verifyReplay ? {verifyReplay:async(tx, receipt) => {
       const current = await state(tx);
       return options.verifyReplay(transaction(tx, current.generation), receipt);
     }} : {}) });
+    if (derivedState?.observed.length && typeof derived.notifyCommitted === 'function') {
+      try { await derived.notifyCommitted(derivedState.observed); } catch {}
+    }
     // Post-commit invalidations only. Observers re-read the committed roots, so
     // duplicate and out-of-order notifications carry no stale summary values.
     if (touched) for (const {view, partition} of touched.values()) {

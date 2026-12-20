@@ -2119,7 +2119,16 @@ are measured local observations, not a general capacity or heap guarantee.
   frequency analytics, optional `maxAttempts` and rolling `rateLimit` windows.
 - **Indexed authentication channel (`createAuthChannel`)**:
   Stores decoupled `AuthIdentity` (`email`/`phone` with unique claims), externally provisioned
-  `AuthPasskey` public keys (`ed25519`/`ecdsa-p256`) and `AuthLoginEvent` records in an isolated
-  private auth namespace above `createIdentity`. Enforces at least one verified email/phone
-  before password or passkey login, one-time cryptographic challenge verification, rolling
-  tenant/owner rate limits and index-based login analytics.
+  `AuthPasskey` credentials and `AuthLoginEvent` records in an isolated private auth namespace
+  above `createIdentity`. Contacts start unverified and require `verifyIdentityWithProof`
+  (via a trusted proof/OTP `contactVerifier`). Passkey login supports signed attestations from
+  an external verifier (`externalVerifierKey` / `passkeyVerifier`) as well as standard WebAuthn
+  assertions (`authenticatorData` + `clientDataJSON` + `ecdsa-p256`/`ed25519`). Both password
+  and passkey logins enforce mandatory verified contact, rolling tenant/owner rate limits,
+  `AuthLoginEvent` recording and session issuance atomically in one transaction.
+- **Unified runtime wiring**:
+  `createEngine({ ..., derived })` automatically records derived transitions in `stage.mjs`
+  inside the source mutation transaction and notifies RAM estimators post-commit.
+  `createRootScheduler({ ..., executionController, reactiveTriggers })` integrates adaptive
+  worker admission and condition-based triggers. `createService({ ..., authChannel })` exposes
+  `/v1/auth/identifier/login`, `/v1/auth/passkey/begin`, and `/v1/auth/passkey/finish`.

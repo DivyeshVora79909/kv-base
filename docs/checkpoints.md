@@ -3,9 +3,10 @@
 ## Phases 1–6 architectural redesign (`redesign/v2`)
 
 **Verified locally on 2026-12-20** on branch `redesign/v2` (branched from `1a2b871`).
-Node `v26.12.0` ran `npm test` with **516 passing tests, 0 failures, 0 cancellations**
+Node `v26.12.0` ran `npm test` with **519 passing tests, 0 failures, 0 cancellations**
 (166 FoundationDB-only tests skipped because no local `fdbserver` binary is installed
-in this environment). Includes 19 new independent tests across Phases 1–6:
+in this environment). Includes 22 new independent tests across Phases 1–6 and unified
+end-to-end integration:
 
 - **Phase 1 (`test/phase1-schema-identity.test.mjs`)**: origin vs. non-origin index
   declarations, participant allow-lists, 4th-element structural qualifiers, automatic
@@ -15,7 +16,9 @@ in this environment). Includes 19 new independent tests across Phases 1–6:
   exact BigInt `variance`, `moments`, `mode`/`stringMode`, `createFrequencyMonoid`,
   `createStateMachineMonoid` (exhaustive 3-way associativity witnesses), and physically
   packed multi-order AVL classes (`packed: true`: 1 root key and `N` node keys across
-  independent orderings, verified by `checkStore`).
+  independent orderings, verified by `checkStore`). Packing trades fewer KV keys and
+  smaller key bytes against potential write contention when independent orderings
+  share physical containers; unpacked storage remains the default.
 - **Phase 3 (`test/phase3-derived-indexes.test.mjs`)**: declarative derived indexes
   over index summaries (`eventual` and `transactional`), acyclic graph enforcement,
   field-level bitset subscriptions, coalesced durable dirty markers preserving
@@ -29,13 +32,41 @@ in this environment). Includes 19 new independent tests across Phases 1–6:
   both `single` state-event and `per-state` participant resources with `O(1)` root
   transition validation, attempt caps, and rolling rate-limit windows.
 - **Phase 6 (`test/phase6-auth-channel.test.mjs`)**: `createAuthChannel` over SQLite
-  with indexed `email`/`phone` identities, unique claims, mandatory verified contact
-  enforcement, one-time Ed25519 passkey challenge-response login, rolling tenant/owner
-  abuse limits, and index-based login analytics.
+  with indexed `email`/`phone` identities, unique claims, proof-gated contact
+  verification (`verifyIdentityWithProof`, no unverified public shortcut), external
+  passkey verifier signed attestations (`signExternalPasskeyAttestation`) and standard
+  WebAuthn assertion verification (`authenticatorData` + `clientDataJSON` + ECDSA/Ed25519),
+  single-transaction atomic `AuthLoginEvent` + rate-limit + session issuance, and
+  index-based login analytics.
+- **Unified runtime integration (`test/phase-integration.test.mjs`)**: exercises
+  `createEngine({ ..., derived })` auto-tracking ordinary `engine.mutate` writes into
+  transactional/eventual derived indexes and RAM estimators with rollback and SQLite
+  reopen recovery; `createRootScheduler({ ..., executionController, reactiveTriggers })`
+  driving live queue dispatch; and `createService({ ..., authChannel })` serving
+  `/v1/auth/identifier/login`, `/v1/auth/passkey/begin`, and `/v1/auth/passkey/finish`
+  over HTTP end-to-end.
 
-Limits: FoundationDB-specific and SurrealKV native build tests were not executed in
-this environment. Deferred developer tools (incremental maintainer, constraint-aware
-faker, cloner, neural-network scheduler) remain outside scope.
+### Local SQLite measurements (`test/benchmarks/redesign-v2.mjs`)
+
+Single-host local SQLite run inserting 2,000 records across two orderings (`createdAt`
+and `effectiveAt`), plus 200 source writes across 20 partitions feeding an eventual
+derived index and RAM estimator:
+
+| Layout (2,000 records, 2 orderings) | Root keys | Node keys | Index key bytes | Insert time |
+| --- | ---: | ---: | ---: | ---: |
+| Unpacked, plain IDs | 2 | 4,000 | 490,006 | 606.4 ms |
+| Unpacked, `compactIds: true` | 2 | 4,000 | 309,916 | 462.4 ms |
+| Packed (`packed: true`) + `compactIds: true` | 1 | 2,000 | 174,972 | 421.4 ms |
+
+Derived coalescing: 200 source writes across 20 partitions coalesced to 20 durable
+dirty markers; RAM estimator matched `2000` before reconciliation; bulk reconciliation
+of all 20 partitions took `11.9 ms`.
+
+Limits: FoundationDB tests were skipped (no local `fdbserver` binary) and native
+SurrealKV build failed on this host's Cargo `1.83.0` (`block-buffer 0.12.2` requires
+`edition2024` / Cargo >= `1.85`). Multi-host contention, million-record scale, and
+deferred developer tools (incremental maintainer, constraint-aware faker, cloner,
+neural-network scheduler) remain outside scope.
 
 ## Embedded SurrealKV and worker allocation
 

@@ -3,13 +3,22 @@ import { rebuilding, checkTransition, checkWindows } from './constraints.mjs';
 import { readBatches } from './kv-data.mjs';
 import { validateRecord, projectRecord } from './catalog.mjs';
 import { canonical, decodeDomain, selectValue } from './values.mjs';
-import { rootKey, ownerKey, sourceKey, catalogKey, incomingPrefix, incomingKey, claimKey, activeGenerationKey, definitionsKey } from './keys.mjs';
+import { rootKey, packedRootKey, ownerKey, sourceKey, catalogKey, incomingPrefix, incomingKey, claimKey, activeGenerationKey, definitionsKey } from './keys.mjs';
 import { partitionEdits, readRoot, treeAggregate } from './tree.mjs';
 import { affectedPathContributors, loadPathSources } from './reference-path.mjs';
 
 // The engine collects scopes across composed mutations. Only the transaction
 // owner knows whether publication succeeded.
 export const stagedRoots = Symbol('staged roots');
+export const derivedHook = Symbol('derived hook');
+const readHeader = async (tx, catalog, scope) => {
+  const idx = catalog.indexes?.[scope.view];
+  if (idx?.packKey !== undefined) {
+    const container = await tx.get(packedRootKey(catalog, scope.tenant, idx.packKey, scope.partition));
+    return container?.[scope.view];
+  }
+  return tx.get(rootKey(catalog, scope));
+};
 const fail = (code, message) => { throw Object.assign(new Error(message), { code }); };
 const equal = (a, b) => canonical(a) === canonical(b);
 function relations(catalog, record) {
@@ -133,7 +142,7 @@ export async function createMutation(tx, catalog, tenant, beforeTrees) {
     if (active !== undefined || manifest !== undefined) fail('CORRUPT_STATE', 'Missing catalog for active generation');
     await writeCatalog(tx,catalog,tenant);
   } else if (identity !== catalog.identity) fail('CATALOG_MISMATCH', 'Store catalog identity differs');
-  const entries = new Map(), originalRevisions = new Map();
+  const entries = new Map(), originalRevisions = new Map(), beforeDerivedHeaders = tx[derivedHook] ? new Map() : undefined;
   let stages = 0;
   const referenceWork = { pathReads: 0, reverseVisits: 0, scannedKeys: 0 };
   let state = 'open';
@@ -209,6 +218,12 @@ export async function createMutation(tx, catalog, tenant, beforeTrees) {
       const projections = [], edits = partitionEdits(catalog,originalRevisions), changedIds = new Set(changed.map(command=>command.id));
       for (const [id, record] of finals) {
         const rows = record ? projectRecord(catalog, record, finalContext) : [];
+        if (beforeDerivedHeaders) {
+          for (const occ of [...before.get(id), ...rows]) {
+            const scope = scopeOf(occ), k = canonical(scope);
+            if (!beforeDerivedHeaders.has(k)) beforeDerivedHeaders.set(k, await readHeader(tx, catalog, scope));
+          }
+        }
         edits.add(before.get(id),rows,changedIds.has(id));
         const entry = entries.get(id);
         entry.next = record; entry.header ??= record; entry.nextOccurrences = rows;
@@ -284,6 +299,19 @@ export async function createMutation(tx, catalog, tenant, beforeTrees) {
       // Counts describe committed old-to-final differences, not transient staging work.
       const changedSources = touched.filter(entry => entry.changed).length;
       if (tx[stagedRoots]) for (const [key, scope] of scopes) tx[stagedRoots].set(key, scope);
+      if (tx[derivedHook] && scopes.size) {
+        const transitions = [];
+        for (const [key, scope] of scopes) {
+          const afterHeader = await readHeader(tx, catalog, scope);
+          transitions.push({
+            ...scope,
+            beforeHeader: beforeDerivedHeaders.get(key),
+            afterHeader,
+          });
+        }
+        const marked = await tx[derivedHook].recordSourceTransitions(tx, transitions);
+        if (marked?.length) tx[derivedHook].observed.push(...marked);
+      }
       state = 'finished';
       return { changedSources, changedMemberships, trees: [...scopes.values()], metrics: tx.inspect(), referenceWork };
     } catch (error) { state = 'failed'; throw error; }

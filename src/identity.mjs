@@ -18,8 +18,8 @@ function fields(value, allowed, required = allowed) {
   if (required.some(key => !own(value, key))) fail('INVALID_IDENTITY', 'Missing identity field');
 }
 function hooks(value) {
-  fields(value, ['beforeCommit', 'afterCommit'], []);
-  for (const name of ['beforeCommit', 'afterCommit']) if (value[name] !== undefined && typeof value[name] !== 'function') fail('INVALID_IDENTITY', 'Invalid identity commit hook');
+  fields(value, ['beforeCommit', 'afterCommit', 'onSessionInTransaction'], []);
+  for (const name of ['beforeCommit', 'afterCommit', 'onSessionInTransaction']) if (value[name] !== undefined && typeof value[name] !== 'function') fail('INVALID_IDENTITY', 'Invalid identity commit hook');
   return { ...value };
 }
 const id = value => decodeDomain('id', value);
@@ -251,6 +251,7 @@ export function createIdentity(configuration) {
         return pack({ status: 'denied' }, binding);
       }
       const issued = await issueSessionInTransaction(tx, request.actor);
+      if (options.onSessionInTransaction) await options.onSessionInTransaction(tx, request.actor, time);
       await tx.delete(failureKey(request.actor)); return pack({ status: 'ok', ...issued }, binding);
     }, { receipt: { id: operation, digest }, verifyReplay: async (tx, row) => {
       const original = unpack(row.result, binding);

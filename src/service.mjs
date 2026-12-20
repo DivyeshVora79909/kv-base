@@ -19,7 +19,7 @@ const statuses = { BAD_REQUEST: 400, INVALID_READ: 400, INVALID_MUTATION: 400, I
   COMMIT_UNKNOWN: 503, SERVICE_CLOSED: 503, RESTORE_FENCED: 401, AUTH_CHANGED: 409, REQUEST_LIMIT: 413 };
 Object.assign(statuses, { INVALID_TRANSITION: 409, RATE_LIMIT: 429, STORAGE_LIMIT: 429, INVALID_OBJECT: 400, INVALID_OBJECT_GRANT: 403,
   DELETE_RESTRICTED: 409, OBJECT_EXISTS: 409, OBJECT_BUSY: 409, OBJECT_SIZE: 413, OBJECT_DIGEST: 400,
-  OBJECT_TIMEOUT: 408, OBJECT_NOT_READY: 409, INVALID_CURSOR: 400, STALE_CURSOR: 409 });
+  OBJECT_TIMEOUT: 408, OBJECT_NOT_READY: 409, INVALID_CURSOR: 400, STALE_CURSOR: 409, INVALID_AUTH: 400 });
 
 /** Fixed host routes. Caller input never supplies context, policy providers,
  * transport callbacks, secret keys or diagnostic APIs. TLS belongs to the host. */
@@ -27,10 +27,11 @@ export function createService(options) {
   return httpListener(serviceHandler(options), options.requestTimeoutMs);
 }
 
-export function serviceHandler({ engine, identity, logins, operations = {}, objects, inbox,
+export function serviceHandler({ engine, identity, logins, authChannel, operations = {}, objects, inbox,
   maxBodyBytes = 262144, maxResponseBytes = 4194304, maxActive = 32, maxPageSize = 100,
   requestTimeoutMs = 30000, maxUploadBytes = 16777216, maxDownloadBytes = maxUploadBytes, clock = Date.now, onError = () => {}, getHealth = () => ({ status: 'ok' }), admitRequest = callback => callback(), ...unknown }) {
   if (Object.keys(unknown).length || !engine?.catalog || !identity || identity.tenant !== engine.tenant || !logins
+    || (authChannel !== undefined && typeof authChannel?.loginWithIdentifier !== 'function')
     || typeof clock !== 'function' || typeof getHealth !== 'function' || typeof admitRequest !== 'function' || ![maxBodyBytes, maxResponseBytes, maxActive, maxPageSize, requestTimeoutMs, maxUploadBytes, maxDownloadBytes].every(finite)) fail('INVALID_SERVICE', 'Invalid service configuration');
   if (objects && (objects.tenant !== engine.tenant || !engine.catalog.models[objects.model]?.access)) fail('INVALID_SERVICE', 'Objects must use the fixed service tenant and catalog');
   if (requestTimeoutMs > 2147483647) fail('INVALID_SERVICE', 'Request timeout exceeds native timer range');
@@ -170,8 +171,9 @@ export function serviceHandler({ engine, identity, logins, operations = {}, obje
         return;
       }
       const objectMethod = objects && { '/v1/objects/begin': 'begin', '/v1/objects/finalize': 'finalize', '/v1/objects/remove': 'remove', '/v1/objects/transfer': 'transfer' }[url.pathname];
-      if (!['/v1/login', '/v1/logout', '/v1/password', '/v1/mutate', '/v1/query'].includes(url.pathname) && !extras.has(url.pathname) && !objectMethod) { send(response, 404, { error: 'NOT_FOUND' }); return; }
-      const anonymous = url.pathname === '/v1/login' || extras.get(url.pathname)?.authenticated === false;
+      const authRoutes = authChannel ? ['/v1/auth/identifier/login', '/v1/auth/passkey/begin', '/v1/auth/passkey/finish'] : [];
+      if (!['/v1/login', '/v1/logout', '/v1/password', '/v1/mutate', '/v1/query', ...authRoutes].includes(url.pathname) && !extras.has(url.pathname) && !objectMethod) { send(response, 404, { error: 'NOT_FOUND' }); return; }
+      const anonymous = url.pathname === '/v1/login' || authRoutes.includes(url.pathname) || extras.get(url.pathname)?.authenticated === false;
       const bearer = anonymous ? undefined : token(request), input = await json(request);
       if (extras.has(url.pathname) && !anonymous) await identity.read(bearer, () => null);
       let result;
@@ -182,6 +184,18 @@ export function serviceHandler({ engine, identity, logins, operations = {}, obje
           // A fixed unknown identity still runs the password KDF without creating
           // attacker-selected principal/failure namespaces.
           result = await identity.login({ actor: actor ?? unknownActor, password: input.password, operationId: input.operationId }); break;
+        }
+        case '/v1/auth/identifier/login': {
+          fields(input, ['kind', 'identifier', 'password', 'operationId']);
+          result = await authChannel.loginWithIdentifier(input); break;
+        }
+        case '/v1/auth/passkey/begin': {
+          fields(input, ['credentialId']);
+          result = await authChannel.beginPasskeyLogin(input); break;
+        }
+        case '/v1/auth/passkey/finish': {
+          fields(input, ['challengeId', 'attestation', 'webauthn'], ['challengeId']);
+          result = await authChannel.finishPasskeyLogin(input); break;
         }
         case '/v1/logout': result = await identity.logout(bearer, input); break;
         case '/v1/password': result = await identity.changePassword(bearer, input); break;

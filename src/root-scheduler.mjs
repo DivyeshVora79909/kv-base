@@ -77,6 +77,9 @@ export function createRootScheduler({
   onError = () => {},
   capacity,
   jobsPerWorker,
+  executionController,
+  reactiveTriggers,
+  sampleSystem,
 } = {}) {
   if (
     !Array.isArray(subscriptions) ||
@@ -87,7 +90,10 @@ export function createRootScheduler({
     typeof onError !== 'function' ||
     (capacity !== undefined && typeof capacity !== 'function') ||
     (discover !== undefined && typeof discover !== 'function') ||
-    (jobsPerWorker !== undefined && !positive(jobsPerWorker))
+    (jobsPerWorker !== undefined && !positive(jobsPerWorker)) ||
+    (executionController !== undefined && typeof executionController?.targetWorkers !== 'function') ||
+    (reactiveTriggers !== undefined && typeof reactiveTriggers?.evaluate !== 'function') ||
+    (sampleSystem !== undefined && typeof sampleSystem !== 'function')
   )
     invalid();
   const capacityQuery = projection?.capacityQuery;
@@ -476,17 +482,20 @@ export function createRootScheduler({
   function launch(group, jobs) {
     reserved += jobs;
     const outcome = { tenant: group.engine.tenant, resource: group.resource };
+    const startedAt = performance.now();
     const task = Promise.resolve()
       .then(() => (group.sparse ? group.run({ maxJobs: jobs }, group) : group.run({ maxJobs: jobs })))
       .then(
         result => {
           group.failures = 0;
           group.retryAt = result?.outcomes?.length ? 0n : now() + BigInt(retryMs);
+          executionController?.recordOutcome?.({ durationMs: performance.now() - startedAt, failed: false });
           return { ...outcome, result };
         },
         error => {
           backoff(group);
           const code = error?.code ?? 'WORKER_ERROR';
+          executionController?.recordOutcome?.({ durationMs: performance.now() - startedAt, failed: true });
           report({ code });
           return { ...outcome, error: code };
         },
@@ -569,6 +578,29 @@ export function createRootScheduler({
     const available = budget - reserved;
     if (available <= 0) return [];
     let limit = Math.min(concurrency - active.size, available);
+    if (executionController) {
+      const sys = sampleSystem ? sampleSystem() : {};
+      const decision = executionController.targetWorkers({
+        backlog: Number(due + BigInt(unordered)),
+        activeWorkers: active.size,
+        ...sys,
+      });
+      limit = Math.min(limit, decision.admit);
+      if (limit <= 0) return [];
+    }
+    if (reactiveTriggers) {
+      try {
+        await reactiveTriggers.evaluate({
+          pending: Number(info.count),
+          due: Number(due),
+          readyGroups: selected.length,
+          nextDue: info.nextDue === null ? null : Number(info.nextDue),
+          resource,
+        });
+      } catch (error) {
+        report(error);
+      }
+    }
     if (jobsPerWorker) {
       const target = BigInt(jobsPerWorker);
       // selected excludes active roots. Only the unused part of an active

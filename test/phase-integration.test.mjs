@@ -1,0 +1,349 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  openSqliteStore,
+  prepareCatalog,
+  createEngine,
+  createDerivedRuntime,
+  createRamEstimator,
+  createExecutionController,
+  createReactiveTriggers,
+  createRootScheduler,
+  defineQueue,
+  createKeyring,
+  createIdentity,
+  createAuthChannel,
+  signExternalPasskeyAttestation,
+  createService,
+  standardMonoids,
+} from '../src/index.mjs';
+
+const put = record => ({ type: 'put', record });
+
+test('Unified integration: engine.mutate auto-tracks derived indexes + RAM estimator + rollback + SQLite reopen', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kv-base-integ-'));
+  const dbPath = join(dir, 'integ.sqlite');
+  let store = openSqliteStore(dbPath);
+  const tenant = 'T1';
+  const invoiceIdx = ['Invoice', ['group'], ['effectiveAt']];
+
+  const catalog = prepareCatalog({
+    name: 'unified-integ',
+    version: '1',
+    models: {
+      Invoice: {
+        schema: {
+          type: 'object',
+          properties: { group: { type: 'string' }, effectiveAt: { type: 'string' }, amount: { type: 'string' } },
+          required: ['group', 'effectiveAt', 'amount'],
+          additionalProperties: false,
+        },
+        indexes: [
+          {
+            version: '1',
+            partitionFields: ['group'],
+            orderFields: ['effectiveAt'],
+            roles: { group: 'id', effectiveAt: 'integer' },
+            inputs: { amount: 'integer' },
+            aggregates: { balance: { monoid: 'sum', input: 'amount' } },
+          },
+        ],
+        memberships: [
+          {
+            slot: 'main',
+            index: invoiceIdx,
+            partition: [{ field: 'group' }],
+            order: [{ field: 'effectiveAt' }],
+            inputs: { amount: { field: 'amount' } },
+            onMissing: 'reject',
+          },
+        ],
+      },
+    },
+  });
+
+  const estimator = createRamEstimator({
+    aggregates: { grandTotal: 'sum' },
+    monoids: standardMonoids,
+  });
+
+  const makeDerived = targetStore =>
+    createDerivedRuntime({
+      store: targetStore,
+      catalog,
+      onChange: observed => {
+        for (const item of observed) {
+          if (item.derivedId !== 'global_eventual') continue;
+          estimator.observe(item.srcKey, {
+            oldContrib: item.beforeHeader ? { grandTotal: item.beforeHeader.aggregates.balance } : null,
+            newContrib: item.afterHeader ? { grandTotal: item.afterHeader.aggregates.balance } : null,
+          });
+        }
+      },
+      definitions: [
+        {
+          id: 'global_eventual',
+          consistency: 'eventual',
+          source: { kind: 'index', index: invoiceIdx },
+          subscribeFields: ['balance'],
+          partitionFields: [],
+          orderFields: ['balance'],
+          roles: { balance: 'integer' },
+          inputs: { balance: 'integer' },
+          aggregates: { grandTotal: { monoid: 'sum', input: 'balance' } },
+          project: ({ aggregates }) => ({
+            partition: [],
+            order: [aggregates.balance],
+            inputs: { balance: aggregates.balance },
+          }),
+        },
+        {
+          id: 'global_tx',
+          consistency: 'transactional',
+          source: { kind: 'index', index: invoiceIdx },
+          subscribeFields: ['balance'],
+          partitionFields: [],
+          orderFields: ['balance'],
+          roles: { balance: 'integer' },
+          inputs: { balance: 'integer' },
+          aggregates: { liveTotal: { monoid: 'sum', input: 'balance' } },
+          project: ({ aggregates }) => ({
+            partition: [],
+            order: [aggregates.balance],
+            inputs: { balance: aggregates.balance },
+          }),
+        },
+      ],
+    });
+
+  try {
+    let derived = makeDerived(store);
+    let engine = createEngine({ store, catalog, tenant, derived });
+
+    // Ordinary engine.mutate automatically updates transactional derived index,
+    // writes durable dirty markers for eventual derived index, and updates RAM estimator!
+    await engine.mutate([
+      put({ id: 'i1', tenant, owner: 'u1', model: 'Invoice', createdAt: '1', data: { group: 'g1', effectiveAt: '10', amount: '100' } }),
+      put({ id: 'i2', tenant, owner: 'u1', model: 'Invoice', createdAt: '2', data: { group: 'g2', effectiveAt: '20', amount: '250' } }),
+    ]);
+
+    assert.equal((await derived.readSummary('global_tx')).aggregates.liveTotal, 350n);
+    assert.equal((await derived.discoverDirty('global_eventual')).length, 2);
+    assert.equal(estimator.estimate().estimated.aggregates.grandTotal, 350n);
+
+    // Rolled-back mutation leaves transactional derived index, dirty markers and RAM estimator untouched!
+    await assert.rejects(
+      engine.mutate(
+        [put({ id: 'i3', tenant, owner: 'u1', model: 'Invoice', createdAt: '3', data: { group: 'g3', effectiveAt: '30', amount: '999' } })],
+        { beforeCommit() { throw Error('abort-tx'); } },
+      ),
+      /abort-tx/,
+    );
+    assert.equal((await derived.readSummary('global_tx')).aggregates.liveTotal, 350n);
+    assert.equal((await derived.discoverDirty('global_eventual')).length, 2);
+    assert.equal(estimator.estimate().estimated.aggregates.grandTotal, 350n);
+
+    // Close and reopen SQLite -> durable dirty markers survive restart and reconcile cleanly!
+    await store.close();
+    store = openSqliteStore(dbPath);
+    derived = makeDerived(store);
+    engine = createEngine({ store, catalog, tenant, derived });
+
+    assert.equal((await derived.discoverDirty('global_eventual')).length, 2);
+    await derived.reconcileAll();
+    assert.equal((await derived.readSummary('global_eventual')).aggregates.grandTotal, 350n);
+    assert.equal((await derived.discoverDirty('global_eventual')).length, 0);
+    await engine.check();
+  } finally {
+    await store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Unified integration: root scheduler uses executionController and reactiveTriggers during live dispatch', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kv-base-sched-'));
+  const store = openSqliteStore(join(dir, 'sched.sqlite'));
+  const tenant = 'T_SCHED';
+  const q = defineQueue({ model: 'Task', group: 'kind', states: ['pending'] });
+  const catalog = prepareCatalog({
+    name: 'sched-integ',
+    version: '1',
+    models: {
+      Task: {
+        schema: {
+          type: 'object',
+          properties: { kind: { type: 'string' }, state: { type: 'string', enum: ['pending', 'done'] }, dueAt: { type: 'string' } },
+          required: ['kind', 'state', 'dueAt'],
+          additionalProperties: false,
+        },
+        ...q.declaration,
+      },
+    },
+  });
+
+  try {
+    const engine = createEngine({ store, catalog, tenant });
+    await engine.mutate([
+      put({ id: 't1', tenant, owner: 'u1', model: 'Task', createdAt: '1', data: { kind: 'email', state: 'pending', dueAt: '100' } }),
+      put({ id: 't2', tenant, owner: 'u1', model: 'Task', createdAt: '2', data: { kind: 'email', state: 'pending', dueAt: '200' } }),
+    ]);
+
+    const triggered = [];
+    const execCtrl = createExecutionController({ minWorkers: 1, maxWorkers: 4, initialDurationSec: 0.5 });
+    const triggers = createReactiveTriggers({
+      clock: () => 500,
+      sampleSystem: () => ({ cpuAvailable: 0.9, memoryAvailable: 0.9 }),
+      triggers: [
+        {
+          id: 'due-work',
+          when: { pending: { gt: 0 }, nextDue: { lte: 'now' }, cpuAvailable: { gte: 0.7 } },
+          handler: ctx => triggered.push(ctx.context.pending),
+        },
+      ],
+    });
+
+    const processed = [];
+    const worker = q.worker({
+      engine,
+      groups: ['email'],
+      clock: () => 500,
+      process: async record => {
+        processed.push(record.id);
+        return { data: { ...record.data, state: 'done' }, outcome: 'done' };
+      },
+    });
+
+    const scheduler = createRootScheduler({
+      subscriptions: worker.subscriptions(),
+      clock: () => 500,
+      executionController: execCtrl,
+      reactiveTriggers: triggers,
+      sampleSystem: () => ({ cpuAvailable: 0.9, memoryAvailable: 0.9 }),
+    });
+
+    await scheduler.dispatch();
+    assert.deepEqual(processed, ['t1', 't2']);
+    assert.deepEqual(triggered, [2]);
+    await scheduler.stop();
+    await engine.check();
+  } finally {
+    await store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Unified integration: HTTP service serves authChannel identifier and passkey login routes end-to-end', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kv-base-http-'));
+  const store = openSqliteStore(join(dir, 'http.sqlite'));
+  const tenant = 'T_HTTP';
+  const verifierKey = randomBytes(32);
+
+  const catalog = prepareCatalog({
+    name: 'http-auth-integ',
+    version: '1',
+    models: {
+      Note: {
+        access: true,
+        http: 'write',
+        schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false },
+      },
+    },
+  });
+  const engine = createEngine({ store, catalog, tenant });
+  const keyring = createKeyring({ activeKey: 'k1', keys: { k1: randomBytes(32) } });
+  let now = 50000;
+  const identity = createIdentity({
+    engine,
+    keyring,
+    getRestoreFence: () => 'fence-http',
+    clock: () => now,
+    passwordPolicy: { N: 1024, maxN: 1024 },
+  });
+  const authChannel = createAuthChannel({
+    store,
+    tenant,
+    identity,
+    clock: () => now,
+    externalVerifierKey: verifierKey,
+    contactVerifier: ({ proof }) => proof === 'verified-otp',
+  });
+
+  const service = createService({
+    engine,
+    identity,
+    logins: { alice: 'alice' },
+    authChannel,
+    clock: () => now,
+  });
+
+  try {
+    await identity.initialize({
+      policy: {
+        tenant,
+        principals: [
+          { id: tenant, kind: 'tenant', parents: [], active: true, grants: { resources: {}, admin: false } },
+          { id: 'alice', kind: 'user', parents: [tenant], active: true, grants: { resources: { Note: ['read', 'create'] }, admin: true } },
+        ],
+      },
+      credentials: [{ actor: 'alice', password: 'correct-horse-battery' }],
+    });
+    await authChannel.registerIdentity({ actor: 'alice', kind: 'email', identifier: 'alice@example.com' });
+    await authChannel.verifyIdentityWithProof({ kind: 'email', identifier: 'alice@example.com', proof: 'verified-otp' });
+    await authChannel.attachPasskey({ actor: 'alice', credentialId: 'pk-http-1', algorithm: 'external' });
+
+    const addr = await service.listen({ host: '127.0.0.1', port: 0 });
+    const base = `http://${addr.host}:${addr.port}`;
+    const post = async (path, body, bearer) => {
+      const res = await fetch(base + path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...(bearer ? { authorization: `Bearer ${bearer}` } : {}) },
+        body: JSON.stringify(body),
+      });
+      return { status: res.status, json: await res.json() };
+    };
+
+    // Passkey login over HTTP using external verifier attestation
+    const begin = await post('/v1/auth/passkey/begin', { credentialId: 'pk-http-1' });
+    assert.equal(begin.status, 200);
+    const attestation = signExternalPasskeyAttestation(verifierKey, {
+      tenant,
+      actor: 'alice',
+      credentialId: 'pk-http-1',
+      challenge: begin.json.challenge,
+      verified: true,
+    });
+    const finish = await post('/v1/auth/passkey/finish', { challengeId: begin.json.challengeId, attestation });
+    assert.equal(finish.status, 200);
+    assert.ok(finish.json.token);
+
+    // Use issued bearer session to mutate and query a Note over HTTP
+    const mut = await post(
+      '/v1/mutate',
+      { operationId: 'op-note-1', changes: [{ type: 'put', record: { id: 'n1', model: 'Note', data: { text: 'hello' } } }] },
+      finish.json.token,
+    );
+    assert.equal(mut.status, 200);
+
+    const qry = await post('/v1/query', { kind: 'point', model: 'Note', query: { id: 'n1' } }, finish.json.token);
+    assert.equal(qry.status, 200);
+    assert.equal(qry.json.records[0].data.text, 'hello');
+
+    // Identifier + password login over HTTP
+    const idLogin = await post('/v1/auth/identifier/login', {
+      kind: 'email',
+      identifier: 'alice@example.com',
+      password: 'correct-horse-battery',
+      operationId: 'op-id-login',
+    });
+    assert.equal(idLogin.status, 200);
+    assert.ok(idLogin.json.token);
+  } finally {
+    await service.close();
+    await store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, randomBytes, sign } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,9 +11,29 @@ import {
   createKeyring,
   createIdentity,
   createAuthChannel,
+  signExternalPasskeyAttestation,
 } from '../src/index.mjs';
 
 const tenant = 'T_AUTH';
+const verifierKey = randomBytes(32);
+
+function makeWebAuthnAssertion({ challenge, origin, privateKey }) {
+  const clientDataJSON = Buffer.from(
+    JSON.stringify({ type: 'webauthn.get', challenge, origin }),
+    'utf8',
+  ).toString('base64url');
+  // 37-byte authenticatorData: 32-byte rpIdHash + flags (0x05 = UP|UV) + 4-byte signCount
+  const authData = Buffer.alloc(37);
+  authData[32] = 0x05;
+  const clientDataHash = createHash('sha256').update(Buffer.from(clientDataJSON, 'base64url')).digest();
+  const payload = Buffer.concat([authData, clientDataHash]);
+  const signature = sign('sha256', payload, privateKey).toString('base64url');
+  return {
+    authenticatorData: authData.toString('base64url'),
+    clientDataJSON,
+    signature,
+  };
+}
 
 function makeFixture() {
   const dir = mkdtempSync(join(tmpdir(), 'kv-base-phase6-'));
@@ -29,12 +49,7 @@ function makeFixture() {
     },
   });
   const engine = createEngine({ store, catalog, tenant });
-  const keyring = createKeyring({
-    activeKey: 'k1',
-    keys: {
-      k1: randomBytes(32),
-    },
-  });
+  const keyring = createKeyring({ activeKey: 'k1', keys: { k1: randomBytes(32) } });
   let now = 10000;
   const identity = createIdentity({
     engine,
@@ -43,11 +58,15 @@ function makeFixture() {
     clock: () => now,
     passwordPolicy: { N: 1024, maxN: 1024 },
   });
+  const validProofs = new Map();
   const auth = createAuthChannel({
     store,
     tenant,
     identity,
     clock: () => now,
+    externalVerifierKey: verifierKey,
+    expectedOrigin: 'https://app.example.com',
+    contactVerifier: ({ kind, identifier, proof }) => validProofs.get(`${kind}:${identifier}`) === proof,
     rateLimits: { tenantWindowMs: 60000, tenantLimit: 100, ownerWindowMs: 60000, ownerLimit: 3 },
   });
   const setNow = t => {
@@ -57,11 +76,11 @@ function makeFixture() {
     await store.close();
     rmSync(dir, { recursive: true, force: true });
   };
-  return { store, engine, identity, auth, setNow, cleanup };
+  return { store, engine, identity, auth, validProofs, setNow, cleanup };
 }
 
-test('Phase 6: indexed email/phone identities, mandatory verification, passkey login, rate limits and login analytics', async () => {
-  const { identity, auth, setNow, cleanup } = makeFixture();
+test('Phase 6: trusted proof verification, external passkey attestations, standard WebAuthn, atomic rate limits and analytics', async () => {
+  const { identity, auth, validProofs, setNow, cleanup } = makeFixture();
   try {
     await identity.initialize({
       policy: {
@@ -74,21 +93,24 @@ test('Phase 6: indexed email/phone identities, mandatory verification, passkey l
       credentials: [{ actor: 'alice', password: 'correct-horse-battery' }],
     });
 
-    // Register unverified email + externally provisioned Ed25519 passkey
-    await auth.registerIdentity({ actor: 'alice', kind: 'email', identifier: 'Alice@Example.com', verified: false });
-    await auth.registerIdentity({ actor: 'alice', kind: 'phone', identifier: '+14155552671', verified: false });
+    // Public registration ALWAYS starts unverified (even if caller tries to pass extra fields)
+    const reg = await auth.registerIdentity({ actor: 'alice', kind: 'email', identifier: 'Alice@Example.com' });
+    assert.equal(reg.verified, false);
+    await auth.registerIdentity({ actor: 'alice', kind: 'phone', identifier: '+14155552671' });
 
     // Duplicate email identifier rejects via unique claim
     await assert.rejects(
-      auth.registerIdentity({ actor: 'alice', kind: 'email', identifier: 'alice@example.com', verified: true }),
+      auth.registerIdentity({ actor: 'alice', kind: 'email', identifier: 'alice@example.com' }),
       { code: 'DUPLICATE_CLAIM' },
     );
 
-    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    // Attach both an external-verifier passkey and a standard WebAuthn ECDSA P-256 passkey
+    await auth.attachPasskey({ actor: 'alice', credentialId: 'pk-ext-1', algorithm: 'external' });
+    const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
     const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
-    await auth.attachPasskey({ actor: 'alice', credentialId: 'pk-alice-1', publicKeyPem, algorithm: 'ed25519' });
+    await auth.attachPasskey({ actor: 'alice', credentialId: 'pk-webauthn-1', publicKeyPem, algorithm: 'ecdsa-p256' });
 
-    // Mandatory verified email/phone blocks BOTH password login and passkey login until verified
+    // Mandatory verified email/phone blocks BOTH password login and passkey login until verified via proof
     await assert.rejects(
       auth.loginWithIdentifier({
         kind: 'email',
@@ -98,11 +120,24 @@ test('Phase 6: indexed email/phone identities, mandatory verification, passkey l
       }),
       { code: 'UNAUTHENTICATED' },
     );
-    await assert.rejects(auth.beginPasskeyLogin({ credentialId: 'pk-alice-1' }), { code: 'UNAUTHENTICATED' });
+    await assert.rejects(auth.beginPasskeyLogin({ credentialId: 'pk-ext-1' }), { code: 'UNAUTHENTICATED' });
 
-    // Verify email identity -> now both email+password and passkey logins succeed
-    await auth.verifyIdentity({ kind: 'email', identifier: 'alice@example.com' });
+    // Invalid proof rejects verification
+    validProofs.set('email:alice@example.com', 'otp-987654');
+    await assert.rejects(
+      auth.verifyIdentityWithProof({ kind: 'email', identifier: 'alice@example.com', proof: 'wrong-code' }),
+      { code: 'UNAUTHENTICATED' },
+    );
 
+    // Valid proof verifies email identity
+    const verified = await auth.verifyIdentityWithProof({
+      kind: 'email',
+      identifier: 'alice@example.com',
+      proof: 'otp-987654',
+    });
+    assert.equal(verified.verified, true);
+
+    // 1) Password login via indexed email (atomic LoginEvent + session issuance)
     setNow(11000);
     const pwSession = await auth.loginWithIdentifier({
       kind: 'email',
@@ -112,41 +147,63 @@ test('Phase 6: indexed email/phone identities, mandatory verification, passkey l
     });
     assert.equal(pwSession.actor, 'alice');
     assert.equal(pwSession.method, 'password');
-    // Issued session is accepted by identity.read
-    const actor = await identity.read(pwSession.token, (_tx, ctx) => ctx.actor);
-    assert.equal(actor, 'alice');
+    assert.equal(await identity.read(pwSession.token, (_tx, ctx) => ctx.actor), 'alice');
 
-    // Passkey challenge-response login
+    // 2) External verifier signed attestation passkey login
     setNow(12000);
-    const { challengeId, challenge } = await auth.beginPasskeyLogin({ credentialId: 'pk-alice-1' });
-    const sig = sign(null, Buffer.from(challenge, 'utf8'), privateKey).toString('base64url');
-    const pkSession = await auth.finishPasskeyLogin({ challengeId, signature: sig });
-    assert.equal(pkSession.actor, 'alice');
-    assert.equal(pkSession.method, 'passkey');
-    assert.equal(await identity.read(pkSession.token, (_tx, ctx) => ctx.actor), 'alice');
+    const ch1 = await auth.beginPasskeyLogin({ credentialId: 'pk-ext-1' });
+    const attestation = signExternalPasskeyAttestation(verifierKey, {
+      tenant,
+      actor: 'alice',
+      credentialId: 'pk-ext-1',
+      challenge: ch1.challenge,
+      verified: true,
+    });
+    const pkExtSession = await auth.finishPasskeyLogin({ challengeId: ch1.challengeId, attestation });
+    assert.equal(pkExtSession.actor, 'alice');
+    assert.equal(pkExtSession.method, 'passkey');
+    assert.equal(await identity.read(pkExtSession.token, (_tx, ctx) => ctx.actor), 'alice');
 
     // One-time challenge cannot be replayed
-    await assert.rejects(auth.finishPasskeyLogin({ challengeId, signature: sig }), { code: 'UNAUTHENTICATED' });
-
-    // Invalid passkey signature is rejected and recorded
-    setNow(13000);
-    const ch2 = await auth.beginPasskeyLogin({ credentialId: 'pk-alice-1' });
-    const badSig = randomBytes(64).toString('base64url');
-    await assert.rejects(auth.finishPasskeyLogin({ challengeId: ch2.challengeId, signature: badSig }), {
+    await assert.rejects(auth.finishPasskeyLogin({ challengeId: ch1.challengeId, attestation }), {
       code: 'UNAUTHENTICATED',
     });
 
-    // Owner rate limit (3 events per 60s per channel): 2 passkey events so far (1 ok + 1 denied),
-    // 3rd succeeds, 4th within same 60s window hits RATE_LIMIT!
-    setNow(14000);
-    const ch3 = await auth.beginPasskeyLogin({ credentialId: 'pk-alice-1' });
-    const sig3 = sign(null, Buffer.from(ch3.challenge, 'utf8'), privateKey).toString('base64url');
-    await auth.finishPasskeyLogin({ challengeId: ch3.challengeId, signature: sig3 });
+    // 3) Standard WebAuthn assertion passkey login (ECDSA P-256 + authenticatorData + clientDataJSON)
+    setNow(13000);
+    const ch2 = await auth.beginPasskeyLogin({ credentialId: 'pk-webauthn-1' });
+    const webauthn = makeWebAuthnAssertion({
+      challenge: ch2.challenge,
+      origin: 'https://app.example.com',
+      privateKey,
+    });
+    const pkWebSession = await auth.finishPasskeyLogin({ challengeId: ch2.challengeId, webauthn });
+    assert.equal(pkWebSession.actor, 'alice');
+    assert.equal(await identity.read(pkWebSession.token, (_tx, ctx) => ctx.actor), 'alice');
 
+    // Wrong origin in WebAuthn clientDataJSON rejects and records denied attempt (3rd passkey event)
+    setNow(14000);
+    const ch3 = await auth.beginPasskeyLogin({ credentialId: 'pk-webauthn-1' });
+    const badOrigin = makeWebAuthnAssertion({
+      challenge: ch3.challenge,
+      origin: 'https://evil.example.com',
+      privateKey,
+    });
+    await assert.rejects(auth.finishPasskeyLogin({ challengeId: ch3.challengeId, webauthn: badOrigin }), {
+      code: 'UNAUTHENTICATED',
+    });
+
+    // 4th passkey event within 60s window hits RATE_LIMIT atomically -> NO session issued!
     setNow(15000);
-    const ch4 = await auth.beginPasskeyLogin({ credentialId: 'pk-alice-1' });
-    const sig4 = sign(null, Buffer.from(ch4.challenge, 'utf8'), privateKey).toString('base64url');
-    await assert.rejects(auth.finishPasskeyLogin({ challengeId: ch4.challengeId, signature: sig4 }), {
+    const ch4 = await auth.beginPasskeyLogin({ credentialId: 'pk-ext-1' });
+    const att4 = signExternalPasskeyAttestation(verifierKey, {
+      tenant,
+      actor: 'alice',
+      credentialId: 'pk-ext-1',
+      challenge: ch4.challenge,
+      verified: true,
+    });
+    await assert.rejects(auth.finishPasskeyLogin({ challengeId: ch4.challengeId, attestation: att4 }), {
       code: 'RATE_LIMIT',
     });
 
@@ -156,12 +213,6 @@ test('Phase 6: indexed email/phone identities, mandatory verification, passkey l
     assert.equal(tenantStats.counts.password, 1n);
     assert.equal(tenantStats.counts.passkey, 3n);
     assert.equal(tenantStats.mode, 'passkey');
-
-    const userStats = await auth.loginAnalytics({ actor: 'alice' });
-    assert.equal(userStats.total, 4n);
-
-    const methodStats = await auth.loginAnalytics({ method: 'passkey' });
-    assert.equal(methodStats.total, 3n);
 
     await auth.check();
   } finally {

@@ -20,7 +20,7 @@ export { createEngine } from './lifecycle.mjs';
 export { inspectEngine, populateAdaptive, runSeededWorkload } from './developer-tools.mjs';
 export { createKeyring } from './keyring.mjs';
 export { createIdentity } from './identity.mjs';
-export { createAuthChannel, authChannelModels, authChannelMonoids, AUTH_IDENTIFIERS_INDEX, AUTH_USER_VERIFIED_INDEX, AUTH_PASSKEY_INDEX, AUTH_LOGIN_TENANT_INDEX, AUTH_LOGIN_USER_INDEX, AUTH_LOGIN_METHOD_INDEX } from './auth-channel.mjs';
+export { createAuthChannel, signExternalPasskeyAttestation, authChannelModels, authChannelMonoids, AUTH_IDENTIFIERS_INDEX, AUTH_USER_VERIFIED_INDEX, AUTH_PASSKEY_INDEX, AUTH_LOGIN_TENANT_INDEX, AUTH_LOGIN_USER_INDEX, AUTH_LOGIN_METHOD_INDEX } from './auth-channel.mjs';
 export { createWebhookInbox, webhookModel, WEBHOOK_QUEUE } from './webhooks.mjs';
 export { defineWindow } from './constraints.mjs';
 export { defineQueue } from './queue.mjs';

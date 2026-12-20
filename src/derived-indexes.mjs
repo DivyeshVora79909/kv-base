@@ -469,11 +469,16 @@ export function createDerivedRuntime({
     return store.read(tx => treeReadWindow(tx, derivedCatalog, { tenant: '__derived__', view: spec.view, partition }, options));
   }
 
+  async function notifyCommitted(observed) {
+    if (onChange && observed?.length) await onChange(observed);
+  }
+
   return freezeDeep({
     derivedCatalog,
     topoOrder,
     specs: Object.fromEntries(byId),
     recordSourceTransitions,
+    notifyCommitted,
     transactWithDerived,
     discoverDirty,
     reconcileBatch,
