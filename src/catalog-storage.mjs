@@ -1,9 +1,63 @@
 import { readBatches } from './kv-data.mjs';
-import { fail, fingerprint } from './values.mjs';
+import { assertJson, fail, fingerprint } from './values.mjs';
 import { activeGenerationKey, catalogKey, definitionsKey, initialGeneration } from './keys.mjs';
 
 export const representationVersion = 6;
 const mismatch = () => fail('CATALOG_MISMATCH', 'Installed definitions require validation or rebuilding');
+
+/** Build a deterministic, JSON-serializable manifest descriptor for a derived
+ * index definition so catalog identity and compatibility checks cover derived
+ * projections, subscriptions, consistency, shards and aggregate semantics.
+ */
+export function derivedManifestDescriptor(def) {
+  const bad = msg => fail('INVALID_DERIVED', msg);
+  if (!def || typeof def !== 'object' || Array.isArray(def)) bad('Derived definition must be an object');
+  if (typeof def.id !== 'string' || !def.id.length) bad('Derived index requires a nonempty string id');
+  const consistency = def.consistency ?? 'eventual';
+  if (!['eventual', 'transactional'].includes(consistency)) bad(`Unsupported consistency mode ${consistency}`);
+  const shards = def.shards ?? 4;
+  if (!Number.isSafeInteger(shards) || shards < 1 || shards > 4096) bad('Invalid shard count');
+  if (!def.source || !['index', 'derived'].includes(def.source.kind))
+    bad(`Derived index ${def.id} requires source.kind "index" or "derived"`);
+  const hasFn = typeof def.project === 'function';
+  const hasDecl = def.projection !== undefined;
+  if (hasFn === hasDecl)
+    bad(`Derived index ${def.id} requires exactly one of project (function) or projection (declarative object)`);
+  if (hasDecl) assertJson(def.projection);
+  if (def.subscribeFields !== undefined && (!Array.isArray(def.subscribeFields) || !def.subscribeFields.length))
+    bad(`Derived index ${def.id} subscribeFields must be a nonempty array when specified`);
+  const partitionFields = def.partitionFields ?? [];
+  const orderFields = def.orderFields;
+  if (!Array.isArray(partitionFields)) bad(`Derived index ${def.id} partitionFields must be an array`);
+  if (!Array.isArray(orderFields) || !orderFields.length) bad(`Derived index ${def.id} requires orderFields`);
+  if (def.projectionVersion !== undefined && (typeof def.projectionVersion !== 'string' || !def.projectionVersion.length))
+    bad(`Derived index ${def.id} projectionVersion must be a nonempty string`);
+
+  const descriptor = {
+    id: def.id,
+    version: def.version ?? '1',
+    consistency,
+    shards,
+    source: def.source,
+    partitionFields,
+    orderFields,
+    roles: def.roles,
+    inputs: def.inputs,
+    aggregates: def.aggregates,
+    ...(def.validators ? { validators: def.validators } : {}),
+    subscribeFields: def.subscribeFields
+      ? [...new Set(def.subscribeFields)].sort()
+      : hasDecl
+        ? 'declarative'
+        : 'all',
+    ...(def.projectionVersion !== undefined ? { projectionVersion: def.projectionVersion } : {}),
+    ...(hasDecl
+      ? { projection: def.projection }
+      : { projectDigest: fingerprint(Function.prototype.toString.call(def.project)) }),
+  };
+  assertJson(descriptor);
+  return descriptor;
+}
 
 // Deterministically allocate compact sequential numeric IDs for models and
 // indexes. When extending a previous catalog, preserve all existing IDs and
@@ -34,7 +88,7 @@ export function assignPhysicalIds(declaration, indexes, previous) {
 
 // Compare independently hashed declarations. An additional contributor changes
 // what a shared tree means, even if its original declaration has not changed.
-export function catalogManifest(declaration, indexes, versions, { compactIds = true } = {}) {
+export function catalogManifest(declaration, indexes, versions, { compactIds = true, derivedDescriptors = [] } = {}) {
   const storageId = fingerprint([representationVersion, declaration.name, declaration.version]);
   const entries = {},
     participants = new Map();
@@ -71,6 +125,9 @@ export function catalogManifest(declaration, indexes, versions, { compactIds = t
       ...(spec.packKey !== undefined ? { packKey: spec.packKey } : {}),
       ...(compactIds === false ? { compactIds: false } : {}),
     });
+  }
+  for (const descriptor of derivedDescriptors) {
+    add('derived', descriptor.id, descriptor);
   }
   for (const [kind, registry] of Object.entries(versions)) {
     for (const [id, value] of Object.entries(registry)) add(kind, id, value);

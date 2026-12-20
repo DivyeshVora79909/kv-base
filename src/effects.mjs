@@ -6,7 +6,11 @@ import { sourceKey } from './keys.mjs';
 import { resolveRequestAuthority, permitsRecord, dominates } from './authority.mjs';
 import { defineWindow } from './constraints.mjs';
 import { defineQueue } from './queue.mjs';
-import { defineStateMachine } from './state-resources.mjs';
+import {
+  defineStateMachine,
+  assertAuthoritativeState,
+  buildStateEventInTransaction,
+} from './state-resources.mjs';
 import { assertJson, canonical, cloneData, decodeDomain, fingerprint, fail, freezeDeep } from './values.mjs';
 
 const own=(value,key)=>Object.hasOwn(value,key);
@@ -81,8 +85,10 @@ function ordinary(value,allowed,required=allowed){
   assertJson(value);if(!value||Array.isArray(value)||typeof value!=='object'||Object.keys(value).some(key=>!allowed.includes(key))||required.some(key=>!own(value,key)))fail('INVALID_EFFECT','Invalid effect request');return cloneData(value);
 }
 
-/** Ordinary model declarations, merged into the application's one prepared catalog. */
-export function effectModels(requestSchemas=messagingOperations, { stateHistory = false } = {}){
+/** Ordinary model declarations, merged into the application's one prepared catalog.
+ * Authoritative chronological `EffectStateEvent` history is enabled by default.
+ */
+export function effectModels(requestSchemas=messagingOperations, { stateHistory = true } = {}){
   if (!requestSchemas || typeof requestSchemas!=='object' || Array.isArray(requestSchemas)) fail('INVALID_EFFECT','Expected operation schemas');
   if (typeof stateHistory !== 'boolean') fail('INVALID_EFFECT', 'stateHistory must be a boolean');
   assertJson(requestSchemas);
@@ -114,11 +120,11 @@ export function effectModels(requestSchemas=messagingOperations, { stateHistory 
       schema:effect,variants:{field:'operation',payload:'request',cases:cloneData(requestSchemas)},
       references:[reference('credential','credentialId','Credential'),reference('revision','revisionId','CredentialRevision'),
         reference('attempt','attemptId','EffectAttempt'),reference('fact','lastFactId','EffectFact')],
-      indexes:[...queue.declaration.indexes, ...(stateHistory ? effectStateMachine.targetIndexes : [])],
+      indexes:[...queue.declaration.indexes],
       memberships:queue.declaration.memberships,
       transitions:{field:'state',initial:['pending'],allow:effectAllow},
+      ...(stateHistory ? { stateHistory: { states: allEffectStates, initial: ['pending'], allow: effectAllow, version: '1' } } : {}),
     },
-    ...(stateHistory ? effectStateMachine.models : {}),
     EffectAttempt:{
       transitions:{field:'state',initial:['started'],allow:{started:['unknown','known'],unknown:['known']}},
       schema:schema({limit:integer,windowMs:integer,ownerLimit:integer,effectId:string,credentialId:string,revision:integer,revisionId:string,providerOperationId:string,
@@ -205,20 +211,6 @@ export function createCredentialCustody({catalog,keyring,getAuthority,clock=Date
   return Object.freeze({storeRevision,revoke,grant,resolveForStart,resolveForRecovery,open,sealRequest,openRequest,requestDigest,restoreFence,previousRestoreFence});
 }
 
-let stateEventSeq = 0n;
-function stateEventRecord(catalog, effect, now) {
-  if (!catalog.models.EffectStateEvent) return null;
-  // Scale timestamp to avoid equal-order tie inversion across same-ms transitions
-  const seq = ++stateEventSeq;
-  const at = String(now * 1000000n + (seq % 1000000n));
-  const id = `@system/effect-state/${fingerprint([effect.id, at, effect.data.state, String(seq)])}`;
-  return row(effect.tenant, id, effect.owner, 'EffectStateEvent', now, {
-    targetId: effect.id,
-    at,
-    state: effect.data.state,
-  });
-}
-
 /** Host composition point: accept alongside domain changes and the original receipt. */
 export async function acceptEffectInTransaction(tx,catalog,context,input,{custody,providers,clock=Date.now}={}){
   assertJson(context);context=cloneData(context);
@@ -240,7 +232,7 @@ export async function acceptEffectInTransaction(tx,catalog,context,input,{custod
   const effect=row(context.tenant,input.id,input.owner??context.actor,'Effect',now,{...input,requestDigest,providerOperationId:fingerprint(['external-effect',context.tenant,input.id]),revisionId,grant,state:'pending',dueAt:String(dueAt),epoch:'0'});delete effect.data.id;delete effect.data.owner;
   validateRecord(catalog,effect);
   effect.data.requestEnvelope=custody.sealRequest(context.tenant,effect.id,effect.data.credentialRevision,effect.data.request);delete effect.data.request;
-  const stateEv = stateEventRecord(catalog, effect, now);
+  const stateEv = await buildStateEventInTransaction(tx, catalog, context.tenant, effect, { now });
   await mutateInTransaction(tx,catalog,context.tenant,stateEv ? [put(effect), put(stateEv)] : [put(effect)]);await custody.resolveForStart(tx,effect);return {effectId:effect.id,providerOperationId:effect.data.providerOperationId};
 }
 
@@ -250,13 +242,15 @@ export function createEffectWorker({engine,custody,providers,workerId='worker',c
   const {catalog,tenant}=engine, partitions=queue.partitions(operationsFor(catalog));
   const failedLeases=new WeakMap(),rememberFailure=(error,token)=>{if(error&&typeof error==='object')failedLeases.set(error,token);return error;};
   const get=(tx,id,model='Effect')=>load(tx,catalog,tenant,id,model);
-  const save=(tx,records)=>{
+  const checkHistory=(tx,effect)=>assertAuthoritativeState(tx,catalog,tenant,effect);
+  const save=async(tx,records,{recordState=true}={})=>{
     const expanded=[...records];
-    if (catalog.models.EffectStateEvent) {
+    if (recordState && catalog.models.EffectStateEvent) {
       const now = time(clock);
+      const batchLastAt = new Map();
       for (const rec of records) {
         if (rec.model === 'Effect') {
-          const ev = stateEventRecord(catalog, rec, now);
+          const ev = await buildStateEventInTransaction(tx, catalog, tenant, rec, { now, batchLastAt });
           if (ev) expanded.push(ev);
         }
       }
@@ -275,12 +269,14 @@ export function createEffectWorker({engine,custody,providers,workerId='worker',c
     const effect=await get(tx,id);if(!effect)return {claimed:false};const now=time(clock),data=effect.data;if(data.incarnation!==undefined&&incarnation===undefined)fail('RESTORE_FENCED','Required external incarnation unavailable');const restoredLease=data.leaseIncarnation!==undefined&&data.leaseIncarnation!==incarnation;
     const allowed=recovery?['started','unknown'].includes(data.state)&&(data.leaseOwner===workerId||BigInt(data.leaseUntil)<=now||restoredLease):data.state==='pending'&&BigInt(data.dueAt)<=now||data.state==='leased'&&(BigInt(data.leaseUntil)<=now||restoredLease);
     if(!allowed||!matches(data,candidate,now))return {claimed:false};
+    await checkHistory(tx,effect);
     if(!configured(providers,effect)){await save(tx,[{...effect,data:{...data,state:'isolated',reason:'unsupported provider configuration'}}]);return {claimed:false,isolated:true};}
     const epoch=String(BigInt(data.epoch)+1n),next={...effect,data:{...data,epoch,leaseOwner:workerId,leaseUntil:String(now+BigInt(leaseMs)),dueAt:String(now+BigInt(leaseMs)),...(incarnation===undefined?{}:{leaseIncarnation:incarnation}),state:recovery?'unknown':'leased'}};
     await save(tx,[next]);return {claimed:true,effectId:id,epoch,workerId,recovery,...(incarnation===undefined?{}:{incarnation})};
   });}
   async function start(token){return transaction(async(tx,incarnation)=>{
     if(token.incarnation!==incarnation)fail('RESTORE_FENCED','Worker token incarnation differs');const effect=await get(tx,token.effectId);if(!effect||!owns(effect,token))fail('STALE_LEASE','Effect lease is obsolete');
+    await checkHistory(tx,effect);
     const now=time(clock),data=effect.data,aid=attemptId(effect.id,token.epoch),prior=await get(tx,aid,'EffectAttempt');
     if(data.state==='started'&&data.attemptId===aid&&prior)return {effect,attemptId:aid,replayed:true};
     if(data.state!=='leased'||BigInt(data.leaseUntil)<=now)fail('STALE_LEASE','Effect lease expired');
@@ -375,15 +371,19 @@ export function createEffectWorker({engine,custody,providers,workerId='worker',c
     records.push({...attempt,data:{...attempt.data,state:result.status==='unknown'&&attempt.data.state!=='known'?'unknown':'known'}});
     const current=owns(effect,token)&&effect.data.attemptId===aid&&['started','unknown'].includes(effect.data.state);
     const observedState=result.status==='absent'&&effect.data.cancelRequested?'cancelled':{accepted:'succeeded',rejected:'rejected',unknown:'unknown',absent:'pending'}[result.status];
-    if(current){if(result.reserved&&(!result.fence||result.incarnation!==incarnation||BigInt(result.fence)<=BigInt(token.epoch)))fail('INVALID_EFFECT','Restore reservation proof differs');const state=observedState,epoch=result.fence!==undefined&&BigInt(result.fence)>BigInt(effect.data.epoch)?result.fence:effect.data.epoch;records.push({...effect,data:{...effect.data,epoch,...(result.reserved?{dispatchIncarnation:incarnation,dispatchFence:result.fence}:{}),state,lastFactId:fid,dueAt:result.status==='unknown'?effect.data.leaseUntil:String(now)}});}
+    if(current){
+      await checkHistory(tx,effect);
+      if(result.reserved&&(!result.fence||result.incarnation!==incarnation||BigInt(result.fence)<=BigInt(token.epoch)))fail('INVALID_EFFECT','Restore reservation proof differs');const state=observedState,epoch=result.fence!==undefined&&BigInt(result.fence)>BigInt(effect.data.epoch)?result.fence:effect.data.epoch;records.push({...effect,data:{...effect.data,epoch,...(result.reserved?{dispatchIncarnation:incarnation,dispatchFence:result.fence}:{}),state,lastFactId:fid,dueAt:result.status==='unknown'?effect.data.leaseUntil:String(now)}});
+    }
     if(records.length)await save(tx,records);return {current,state:current?observedState:effect.data.state,factId:fid};
   });}
   async function applyResult(id,candidate){return transaction(async(tx,incarnation)=>{
     const effect=await get(tx,id);if(!effect||effect.data.state==='applied')return {applied:false};if(effect.data.state!=='succeeded'||candidate&&!matches(effect.data,candidate,time(clock)))return {applied:false};
+    await checkHistory(tx,effect);
     const fact=await get(tx,effect.data.lastFactId,'EffectFact');if(!fact||fact.data.effectId!==id||fact.data.result.status!=='accepted')fail('CORRUPT_STATE','Application has no accepted fact');
     const changes=apply?await apply(tx,{effect:cloneData(effect),fact:cloneData(fact)}):[];if(!Array.isArray(changes))fail('INVALID_EFFECT','Application planner must return source commands');
     const appliedEffect = { ...effect, data: { ...effect.data, state: 'applied' } };
-    const stateEv = stateEventRecord(catalog, appliedEffect, time(clock));
+    const stateEv = await buildStateEventInTransaction(tx, catalog, tenant, appliedEffect, { now: time(clock) });
     await mutateInTransaction(tx, catalog, tenant, [...changes, put(appliedEffect), ...(stateEv ? [put(stateEv)] : [])]);return {applied:true};
   });}
   async function runOne(id,candidate){
@@ -392,8 +392,9 @@ export function createEffectWorker({engine,custody,providers,workerId='worker',c
     try{started=await start(token);}catch(error){
       if(error.code==='RESTORE_FENCED')return {effectId:id,error:error.code,restorationRequired:true};
       if(error.code==='STALE_LEASE')return {effectId:id,error:error.code};
+      if(error.historyMismatch)return {effectId:id,error:error.code,historyMismatch:true};
       if(['STORAGE_CONFLICT','COMMIT_UNKNOWN','STORAGE_ERROR'].includes(error.code))return {effectId:id,error:error.code,recoveryRequired:error.code==='COMMIT_UNKNOWN'};
-      await transaction(async(tx,incarnation)=>{if(token.incarnation!==incarnation)fail('RESTORE_FENCED','Worker error belongs to old incarnation');const effect=await get(tx,id);if(effect&&owns(effect,token)&&effect.data.state==='leased')await save(tx,[{...effect,data:{...effect.data,state:error.code==='RATE_LIMIT'?'pending':'isolated',dueAt:String(time(clock)+BigInt(error.retryMs??effect.data.rate.windowMs)),reason:error.code??'start rejected'}}]);});
+      await transaction(async(tx,incarnation)=>{if(token.incarnation!==incarnation)fail('RESTORE_FENCED','Worker error belongs to old incarnation');const effect=await get(tx,id);if(effect&&owns(effect,token)&&effect.data.state==='leased'){await checkHistory(tx,effect);await save(tx,[{...effect,data:{...effect.data,state:error.code==='RATE_LIMIT'?'pending':'isolated',dueAt:String(time(clock)+BigInt(error.retryMs??effect.data.rate.windowMs)),reason:error.code??'start rejected'}}]);}});
       return {effectId:id,error:error.code??'ERROR'};
     }
     if(started.replayed)return {effectId:id,state:'started',recoveryRequired:true};
@@ -419,15 +420,16 @@ export function createEffectWorker({engine,custody,providers,workerId='worker',c
   async function deferJobFailure(id,error){
     const code=typeof error?.code==='string'&&error.code.length?error.code:'ERROR';
     if(['SERVICE_CLOSED','STORAGE_CLOSED','RESTORE_FENCED'].includes(code))throw error;
+    if(error?.historyMismatch)return {effectId:id,error:code,historyMismatch:true};
     const storageFailure=['STORAGE_CONFLICT','COMMIT_UNKNOWN','STORAGE_ERROR','STORAGE_LIMIT'].includes(code),token=error&&typeof error==='object'?failedLeases.get(error):undefined;
     return transaction(async tx=>{
       const effect=await get(tx,id);if(!effect)return {effectId:id,error:code};
       if(effect.data.state==='applied')return {effectId:id,error:code,applied:true};
       if(effect.data.state!=='succeeded'&&(!token||!owns(effect,token)))return {effectId:id,error:code,stale:true};
       if(effect.data.state==='succeeded'||storageFailure&&['pending','leased','started','unknown'].includes(effect.data.state)){
-        const dueAt=String(time(clock)+BigInt(leaseMs));await save(tx,[{...effect,data:{...effect.data,dueAt,reason:code}}]);return {effectId:id,error:code,deferred:true,dueAt,...(effect.data.state==='succeeded'?{applicationPending:true}:{recoveryRequired:true})};
+        const dueAt=String(time(clock)+BigInt(leaseMs));await save(tx,[{...effect,data:{...effect.data,dueAt,reason:code}}],{recordState:false});return {effectId:id,error:code,deferred:true,dueAt,...(effect.data.state==='succeeded'?{applicationPending:true}:{recoveryRequired:true})};
       }
-      if(['pending','leased','started','unknown'].includes(effect.data.state)){await save(tx,[{...effect,data:{...effect.data,state:'isolated',reason:code}}]);return {effectId:id,error:code,isolated:true};}
+      if(['pending','leased','started','unknown'].includes(effect.data.state)){await checkHistory(tx,effect);await save(tx,[{...effect,data:{...effect.data,state:'isolated',reason:code}}]);return {effectId:id,error:code,isolated:true};}
       return {effectId:id,error:code};
     });
   }
@@ -446,9 +448,10 @@ export function createEffectWorker({engine,custody,providers,workerId='worker',c
     const effect=await get(tx,id);if(!effect)return {cancelled:false};
     if(effect.data.state==='applied')return {cancelled:false,alreadyApplied:true};
     if(effect.data.state==='cancelled')return {cancelled:true};
+    await checkHistory(tx,effect);
     const inFlight=['started','unknown','succeeded'].includes(effect.data.state);
     const data={...effect.data,cancelRequested:true,...(inFlight?{}:{state:'cancelled',epoch:String(BigInt(effect.data.epoch)+1n)})};
-    await save(tx,[{...effect,data}]);return {cancelled:!inFlight,inFlight};
+    await save(tx,[{...effect,data}],{recordState:!inFlight});return {cancelled:!inFlight,inFlight};
   });}
   return Object.freeze({claim,start,recordResult,apply:applyResult,runOne,reconcile,drain,cancel});
 }

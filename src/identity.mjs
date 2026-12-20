@@ -31,8 +31,9 @@ const wireTime = value => { if (!natural(value)) fail('INVALID_IDENTITY', 'Inval
  * enrollment are trusted operator functions. All client context derives from a
  * live opaque session; password material and original bearer receipts stay sealed. */
 export function createIdentity(configuration) {
-  fields(configuration, ['engine', 'keyring', 'getRestoreFence', 'clock', 'passwordPolicy'], ['engine', 'keyring', 'getRestoreFence']);
-  const { engine, keyring, getRestoreFence, clock = Date.now } = configuration;
+  fields(configuration, ['engine', 'keyring', 'getRestoreFence', 'clock', 'passwordPolicy', 'onLoginInTransaction'], ['engine', 'keyring', 'getRestoreFence']);
+  const { engine, keyring, getRestoreFence, clock = Date.now, onLoginInTransaction } = configuration;
+  if (onLoginInTransaction !== undefined && typeof onLoginInTransaction !== 'function') fail('INVALID_IDENTITY', 'Invalid identity login hook');
   if (!engine?.catalog || !engine?.store?.capabilities?.durable || typeof engine.getReceipt !== 'function'
     || typeof keyring?.seal !== 'function' || typeof keyring?.open !== 'function' || typeof keyring?.digest !== 'function'
     || typeof getRestoreFence !== 'function' || typeof clock !== 'function') fail('INVALID_IDENTITY', 'A durable engine, custody keys and external restore fence are required');
@@ -251,7 +252,8 @@ export function createIdentity(configuration) {
         return pack({ status: 'denied' }, binding);
       }
       const issued = await issueSessionInTransaction(tx, request.actor);
-      if (options.onSessionInTransaction) await options.onSessionInTransaction(tx, request.actor, time);
+      const sessionHook = options.onSessionInTransaction ?? onLoginInTransaction;
+      if (sessionHook) await sessionHook(tx, request.actor, time);
       await tx.delete(failureKey(request.actor)); return pack({ status: 'ok', ...issued }, binding);
     }, { receipt: { id: operation, digest }, verifyReplay: async (tx, row) => {
       const original = unpack(row.result, binding);

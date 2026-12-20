@@ -1,9 +1,10 @@
-import { assignPhysicalIds, catalogManifest, representationVersion } from './catalog-storage.mjs';
+import { assignPhysicalIds, catalogManifest, derivedManifestDescriptor, representationVersion } from './catalog-storage.mjs';
 import { validatePath, selectPath } from './reference-path.mjs';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { canonical, cloneData, freezeDeep, fingerprint, decodeDomain, assertJson, selectValue } from './values.mjs';
 import { standardMonoids } from './monoids.mjs';
 import { lowerIndexes } from './index-declaration.mjs';
+import { defineStateMachine } from './state-resources.mjs';
 
 const fail = (message, code = 'INVALID_CATALOG') => { throw Object.assign(new Error(message), { code }); };
 const own = (o, k) => Object.hasOwn(o, k);
@@ -46,7 +47,53 @@ export function prepareCatalog(
   { monoids = standardMonoids, validators = {}, calculations = {}, previous, compactIds, autoReverse, derivedIndexes } = {},
 ) {
   assertJson(definition);
-  const { declaration, indexes } = lowerIndexes(definition);
+  // Expand declarative model `stateHistory` specs into chronological state-event
+  // models, history indexes, and built-in monoids/validators before lowering.
+  const expandedDefinition = cloneData(definition);
+  const effectiveMonoids = { ...monoids };
+  const effectiveValidators = { ...validators };
+  const stateMachines = Object.create(null);
+  if (expandedDefinition?.models && typeof expandedDefinition.models === 'object' && !Array.isArray(expandedDefinition.models)) {
+    for (const [modelId, spec] of Object.entries(expandedDefinition.models)) {
+      if (!spec || typeof spec !== 'object' || Array.isArray(spec) || spec.stateHistory === undefined) continue;
+      const sh = spec.stateHistory;
+      delete spec.stateHistory;
+      if (sh === false) continue;
+      let cfg;
+      if (sh === true) {
+        if (!spec.transitions) fail(`Model ${modelId} stateHistory: true requires transitions`);
+        const states = spec.schema?.properties?.[spec.transitions.field]?.enum;
+        cfg = {
+          targetModel: modelId,
+          states,
+          initial: spec.transitions.initial,
+          allow: spec.transitions.allow,
+        };
+      } else if (sh && typeof sh === 'object' && !Array.isArray(sh)) {
+        cfg = { targetModel: modelId, ...sh };
+      } else {
+        fail(`Model ${modelId} stateHistory must be a boolean or object`);
+      }
+      const sm = defineStateMachine(cfg);
+      stateMachines[modelId] = sm;
+      spec.indexes = [...(spec.indexes ?? []), ...sm.targetIndexes];
+      for (const [evName, evModel] of Object.entries(sm.models)) {
+        if (!own(expandedDefinition.models, evName)) expandedDefinition.models[evName] = cloneData(evModel);
+      }
+      for (const [mName, mImpl] of Object.entries(sm.monoids)) {
+        if (!own(effectiveMonoids, mName)) effectiveMonoids[mName] = mImpl;
+      }
+      for (const [vName, vImpl] of Object.entries(sm.validators)) {
+        if (!own(effectiveValidators, vName)) effectiveValidators[vName] = vImpl;
+      }
+    }
+  }
+  const declaredDerived = expandedDefinition?.derivedIndexes;
+  if (declaredDerived !== undefined) {
+    if (!Array.isArray(declaredDerived)) fail('Catalog derivedIndexes must be an array');
+    delete expandedDefinition.derivedIndexes;
+  }
+  const { declaration, indexes } = lowerIndexes(expandedDefinition);
   keysOnly(
     declaration,
     ['name', 'version', 'contracts', 'views', 'models', 'calculations', 'dependencies', 'autoReverse', 'compactIds'],
@@ -61,6 +108,7 @@ export function prepareCatalog(
   if (compactIds !== undefined && typeof compactIds !== 'boolean') fail('compactIds must be a boolean');
   if (autoReverse !== undefined && typeof autoReverse !== 'boolean') fail('autoReverse must be a boolean');
   if (derivedIndexes !== undefined && !Array.isArray(derivedIndexes)) fail('derivedIndexes must be an array');
+  const allDerivedDefinitions = [...(declaredDerived ?? []), ...(derivedIndexes ?? [])];
   const useCompactIds = compactIds ?? declaration.compactIds ?? (previous ? previous.compactIds === true : true);
   const useAutoReverse = autoReverse ?? declaration.autoReverse ?? true;
   if (previous !== undefined && (!previous?.physicalIds || !previous?.manifest))
@@ -154,7 +202,7 @@ export function prepareCatalog(
     const aggregates = Object.create(null);
     for (const [slot, aggregate] of Object.entries(object(spec.aggregates, 'Aggregates'))) {
       keysOnly(aggregate, ['monoid','input'], 'Aggregate');
-      const implementation = own(monoids, aggregate.monoid) ? { ...monoids[aggregate.monoid] } : undefined;
+      const implementation = own(effectiveMonoids, aggregate.monoid) ? { ...effectiveMonoids[aggregate.monoid] } : undefined;
       if (!implementation || typeof implementation.identity !== 'function' || typeof implementation.lift !== 'function' || typeof implementation.combine !== 'function') fail(`Unknown monoid ${aggregate.monoid}`);
       name(implementation.version, 'Monoid version');
       if (!own(spec.inputs, aggregate.input) || implementation.inputDomain !== spec.inputs[aggregate.input]) fail(`Incompatible monoid input ${slot}`);
@@ -164,7 +212,7 @@ export function prepareCatalog(
     const compiledValidators = (spec.validators ?? []).map(rule => {
       keysOnly(rule, ['scope','use'], 'Validator');
       if (!['root', 'allPrefixes'].includes(rule.scope)) fail('Unsupported validator scope');
-      const implementation = own(validators, rule.use) ? { ...validators[rule.use] } : undefined;
+      const implementation = own(effectiveValidators, rule.use) ? { ...effectiveValidators[rule.use] } : undefined;
       if (!implementation || typeof implementation.validate !== 'function') fail(`Unknown validator ${rule.use}`);
       name(implementation.version, 'Validator version'); usedValidators[rule.use] = { version: implementation.version };
       return { ...rule, implementation };
@@ -382,13 +430,39 @@ export function prepareCatalog(
       index.publication={tenantResource:true,aggregates:Object.keys(index.aggregates)};
     }
   }
+  // Validate and fingerprint derived index definitions so any change to derived
+  // projections, subscriptions, consistency, shards, aggregates or versions
+  // updates catalog.manifest and catalog.identity.
+  const derivedDescriptors = [];
+  const derivedIds = new Set();
+  for (const def of allDerivedDefinitions) {
+    const descriptor = derivedManifestDescriptor(def);
+    if (derivedIds.has(descriptor.id)) fail(`Duplicate derived index ${descriptor.id}`);
+    derivedIds.add(descriptor.id);
+    if (descriptor.aggregates && typeof descriptor.aggregates === 'object') {
+      for (const agg of Object.values(descriptor.aggregates)) {
+        const impl = own(effectiveMonoids, agg?.monoid) ? effectiveMonoids[agg.monoid] : undefined;
+        if (!impl || typeof impl.identity !== 'function' || typeof impl.lift !== 'function' || typeof impl.combine !== 'function')
+          fail(`Unknown derived monoid ${agg?.monoid}`);
+        name(impl.version, 'Monoid version');
+        usedMonoids[agg.monoid] = { version: impl.version, inputDomain: impl.inputDomain };
+      }
+    }
+    for (const rule of descriptor.validators ?? []) {
+      const impl = own(effectiveValidators, rule?.use) ? effectiveValidators[rule.use] : undefined;
+      if (!impl || typeof impl.validate !== 'function') fail(`Unknown derived validator ${rule?.use}`);
+      name(impl.version, 'Validator version');
+      usedValidators[rule.use] = { version: impl.version };
+    }
+    derivedDescriptors.push(descriptor);
+  }
   const hasReferencePaths = Object.values(models).some(model => model.paths.length);
   const physicalIds = assignPhysicalIds(declared, indexes, previous);
   const manifest = catalogManifest(
     declared,
     indexes,
     { monoids: usedMonoids, validators: usedValidators, calculations: usedCalculations },
-    { compactIds: useCompactIds, physicalIds },
+    { compactIds: useCompactIds, physicalIds, derivedDescriptors },
   );
   const identity = fingerprint(manifest);
   for (const [id,view] of Object.entries(views)) view.identity = indexes[id].identity;
@@ -417,7 +491,8 @@ export function prepareCatalog(
     physicalIds,
     packGroups,
     referentialCoverage,
-    derivedDefinitions: derivedIndexes ? [...derivedIndexes] : [],
+    derivedDefinitions: allDerivedDefinitions,
+    derivedDescriptors,
     definition: cloneData(definition),
     compiled: declaration,
     contracts,

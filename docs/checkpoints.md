@@ -3,17 +3,18 @@
 ## Phases 1–6 architectural redesign (`redesign/v2`)
 
 **Verified locally on 2026-12-20** on branch `redesign/v2` (branched from `1a2b871`).
-Node `v26.12.0` ran `npm test` with **523 passing tests, 0 failures, 0 cancellations**
+Node `v26.12.0` ran `npm test` with **529 passing tests, 0 failures, 0 cancellations**
 (166 FoundationDB-only tests skipped because no local `fdbserver` binary is installed
-in this environment). Includes 26 new independent tests across Phases 1–6 and unified
-end-to-end integration:
+in this environment). Includes 32 new independent tests across Phases 1–6, unified
+end-to-end integration, and deterministic correctness hardening (`test/phase-correctness.test.mjs`):
 
 - **Phase 1 (`test/phase1-schema-identity.test.mjs`)**: origin vs. non-origin index
   declarations, participant allow-lists, 4th-element structural qualifiers, automatic
   referential integrity coverage (`autoReverse: true` by default; `reverseSlot: 'auto'`),
-  and deterministic compact physical index keys (`compactIds: true` by default, zero
-  renumbering on additive extensions) plus sequential `physicalIds` preserved across
-  catalog extensions.
+  deterministic compact physical index keys (`compactIds: true` by default, zero
+  renumbering on additive extensions), sequential `physicalIds` preserved across catalog
+  extensions, and full catalog manifest/identity fingerprinting of derived index definitions
+  (`derivedManifestDescriptor`).
 - **Phase 2 (`test/phase2-monoids-and-packing.test.mjs`, `test/monoids.test.mjs`)**:
   exact BigInt `variance`, `moments`, `mode`/`stringMode`, `createFrequencyMonoid`,
   `createStateMachineMonoid` (exhaustive 3-way associativity witnesses), and physically
@@ -21,36 +22,44 @@ end-to-end integration:
   independent orderings, verified by `checkStore`). Packing trades fewer KV keys and
   smaller key bytes against potential write contention when independent orderings
   share physical containers; unpacked storage remains the default.
-- **Phase 3 (`test/phase3-derived-indexes.test.mjs`)**: declarative derived indexes
-  over index summaries (`eventual` and `transactional`), acyclic graph enforcement,
-  automatic `subscribeFields` inference (via Proxy probe on `project`) + field-level
-  bitset subscriptions, coalesced durable dirty markers preserving `firstDirtyAt`,
-  single-pass oldest-first prefix discovery, partial batch reconciliation, deletion
-  handling, multi-level propagation, auto-compiled per-partition RAM estimators
-  synchronized per touched partition, and an automatic adaptive background reconciliation
-  loop (`startReconciler` / `stopReconciler` / `reconcileStep`).
+- **Phase 3 (`test/phase3-derived-indexes.test.mjs`, `test/phase-correctness.test.mjs`)**:
+  declarative derived indexes over index summaries (`eventual` and `transactional`),
+  acyclic graph enforcement, sound deterministic dependency resolution (static extraction
+  from declarative `projection` specs, explicit `subscribeFields`, or conservative
+  all-field subscription for arbitrary JS `project` functions — no unsafe dynamic
+  dummy-input probing), field-level bitset subscriptions, coalesced durable dirty markers
+  preserving `firstDirtyAt`, fair rotating water-filling shard discovery (preventing
+  shard-0 starvation), partial batch reconciliation, deletion handling, multi-level
+  propagation, hydrated LRU-bounded per-partition RAM estimators (`estimate` /
+  `readEstimate`) that recover from persisted summaries after eviction/restart and report
+  explicit `hydrated`/`uncertain` status, and an automatic adaptive background
+  reconciliation loop (`startReconciler` / `stopReconciler` / `reconcileStep`).
 - **Phase 4 (`test/phase4-estimators-and-controllers.test.mjs`)**: bounded two-buffer
-  RAM summary estimators with partial-reconciliation preservation and overflow bounds,
-  AIMD reconciliation controller with starvation protection, adaptive execution worker
-  controller, and condition-based reactive triggers (`when` over time/CPU/memory/backlog).
-- **Phase 5 (`test/phase5-state-resources.test.mjs`)**: `defineStateMachine` compiling
-  both `single` state-event and `per-state` participant resources with `O(1)` root
-  transition validation, attempt caps, and rolling rate-limit windows; integrated into
-  `effectModels(schemas, { stateHistory: true })` so `Effect` lifecycle mutations
-  (`pending -> leased -> started -> succeeded -> applied`) append authoritative
-  chronological `EffectStateEvent` rows atomically.
-- **Phase 6 (`test/phase6-auth-channel.test.mjs`)**: `createAuthChannel` over SQLite
-  with indexed `email`/`phone` identities, unique claims, proof-gated contact
-  verification (`verifyIdentityWithProof`, rechecking actor ownership inside the
-  committing transaction), external passkey verifier signed attestations
+  RAM summary estimators with hydration epochs, uncertainty flags, partial-reconciliation
+  preservation and overflow bounds, AIMD reconciliation controller with starvation
+  protection, adaptive execution worker controller, and condition-based reactive triggers
+  (`when` over time/CPU/memory/backlog).
+- **Phase 5 (`test/phase5-state-resources.test.mjs`, `test/phase-correctness.test.mjs`, `test/webhooks.test.mjs`)**:
+  `defineStateMachine` compiling both `single` state-event and `per-state` participant
+  resources with `O(1)` root transition validation, durable `lastAt` (`max` monoid for
+  restart- and clock-skew-safe monotonic chronological ordering without process-local
+  counters), attempt caps, and rolling rate-limit windows; enabled by default on both
+  `effectModels` (`EFFECT_STATE_HISTORY`) and `webhookModel` (`WEBHOOK_STATE_HISTORY`),
+  with `assertAuthoritativeState` blocking dispatch on status/history mismatch in both
+  `createEffectWorker` and `defineQueue.worker`.
+- **Phase 6 (`test/phase6-auth-channel.test.mjs`, `test/phase-correctness.test.mjs`)**:
+  `createAuthChannel` over SQLite with indexed `email`/`phone` identities, unique claims,
+  proof-gated contact verification (`verifyIdentityWithProof`, rechecking actor ownership
+  inside the committing transaction), external passkey verifier signed attestations
   (`signExternalPasskeyAttestation` / `passkeyVerifier`, keeping WebAuthn ceremony
   external), bounded challenge retention with expiry eviction (`maxPendingChallenges`),
   single-transaction atomic `AuthLoginEvent` + rate-limit + session issuance across
-  `/v1/login`, `/v1/auth/identifier/login`, `/v1/auth/passkey/finish`, and OTP proofs
-  (`createIdentityProofs`), and index-based login analytics.
+  `/v1/login`, direct `identity.login` (`onLoginInTransaction`), `/v1/auth/identifier/login`,
+  `/v1/auth/passkey/finish`, and OTP proofs (`createIdentityProofs`, including failed OTP
+  recording and atomic verified-contact establishment), and index-based login analytics.
 - **Unified runtime integration (`test/phase-integration.test.mjs`)**: exercises
   `createEngine({ ..., derived })` auto-tracking ordinary `engine.mutate` writes into
-  transactional/eventual derived indexes and auto-compiled per-partition RAM estimators
+  transactional/eventual derived indexes and hydrated per-partition RAM estimators
   with rollback and SQLite reopen recovery; `derived.startReconciler(...)` draining
   dirty markers in a single pass; `createRootScheduler({ ..., maxWorkersPerGroup,
   executionController, reactiveTriggers })` supporting parallel workers per queue and
@@ -68,15 +77,16 @@ two eventual derived indexes (`totals` and partitioned `by_invoice` with
 
 | Layout (2,000 records, 2 orderings) | Root keys | Node keys | Index key bytes | Insert time |
 | --- | ---: | ---: | ---: | ---: |
-| Unpacked, plain IDs (`compactIds: false`) | 2 | 4,000 | 490,006 | 673.5 ms |
-| Unpacked, default `compactIds: true` | 2 | 4,000 | 345,934 | 561.7 ms |
-| Packed (`packed: true`) + `compactIds: true` | 1 | 2,000 | 174,972 | 432.3 ms |
+| Unpacked, plain IDs (`compactIds: false`) | 2 | 4,000 | 490,006 | 701.1 ms |
+| Unpacked, default `compactIds: true` | 2 | 4,000 | 345,934 | 533.3 ms |
+| Packed (`packed: true`) + `compactIds: true` | 1 | 2,000 | 174,972 | 441.6 ms |
 
 Derived coalescing & bounded memory: 1,000 source writes across 200 partitions
-coalesced to 200 durable dirty markers; auto-compiled RAM estimator matched `10000`
+coalesced to 200 durable dirty markers; hydrated RAM estimator matched `10000`
 before reconciliation; partitioned RAM estimator stayed strictly capped at `64 / 64`
-tracked partitions; single-pass adaptive reconciliation drained all 200 partitions in
-`8` controller steps (`245.3 ms`).
+tracked partitions (recording `936` dirty evictions cleanly); single-pass adaptive
+reconciliation with fair shard discovery drained all 200 partitions in `8` controller
+steps (`294.9 ms`).
 
 Limits: FoundationDB tests were skipped (no local `fdbserver` binary) and native
 SurrealKV build failed on this host's Cargo `1.83.0` (`block-buffer 0.12.2` requires

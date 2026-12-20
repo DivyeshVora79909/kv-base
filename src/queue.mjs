@@ -3,6 +3,7 @@ import { mutateInTransaction } from './mutate.mjs';
 import { validateRecord } from './catalog.mjs';
 import { sourceKey } from './keys.mjs';
 import { treeReadWindow } from './read-window.mjs';
+import { assertAuthoritativeState, buildStateEventInTransaction } from './state-resources.mjs';
 import { canonical, compareDomain, decodeDomain, fail, freezeDeep } from './values.mjs';
 
 const defaults = { maxNodes: 1000, maxBatches: 1000, maxBytes: 4194304, maxOutput: 32, batchKeys: 32 };
@@ -167,14 +168,20 @@ export function defineQueue({
             order.some((name, i) => BigInt(data[name]) !== candidate.order[i])
           )
             return;
+          await assertAuthoritativeState(tx, catalog, tenant, record, { stateField: state });
           const result = await callback(structuredClone(record), tx);
           if (!result?.data || !Array.isArray(result.changes ?? [])) invalid();
           if (active.includes(result.data[state]) && BigInt(result.data[due]) <= BigInt(clock()))
             fail('INVALID_TRANSITION', 'Local work must leave the ready queue or be rescheduled');
           const next = { ...record, data: result.data };
+          const stateEv =
+            next.data[state] !== record.data[state]
+              ? await buildStateEventInTransaction(tx, catalog, tenant, next, { now: clock(), stateField: state })
+              : null;
           await mutateInTransaction(tx, catalog, tenant, [
             ...(result.changes ?? []),
             { type: 'put', record: next },
+            ...(stateEv ? [{ type: 'put', record: stateEv }] : []),
           ]);
           return result.outcome ?? result.data[state];
         },
@@ -191,6 +198,7 @@ export function defineQueue({
           try {
             return await apply(candidate, process);
           } catch (error) {
+            if (error?.historyMismatch) throw error;
             const handle = isolate?.(error);
             if (!handle) throw error;
             return apply(candidate, handle);

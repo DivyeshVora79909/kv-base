@@ -536,7 +536,8 @@ test('Unified integration: auto-compiled partitioned RAM estimators, subscribeFi
     },
   });
 
-  // Omit subscribeFields -> automatically inferred as ['balance'] from project()!
+  // Declarative `projection` statically extracts exact dependencies (['balance']),
+  // while a JS `project` without `subscribeFields` conservatively subscribes to all upstream fields.
   const derived = createDerivedRuntime({
     store,
     catalog,
@@ -550,11 +551,11 @@ test('Unified integration: auto-compiled partitioned RAM estimators, subscribeFi
         roles: { tenant: 'id', balance: 'integer' },
         inputs: { balance: 'integer' },
         aggregates: { total: { monoid: 'sum', input: 'balance' } },
-        project: ({ tenant, aggregates }) => ({
-          partition: [tenant],
-          order: [aggregates.balance],
-          inputs: { balance: aggregates.balance },
-        }),
+        projection: {
+          partition: [{ tenant: true }],
+          order: [{ aggregate: 'balance' }],
+          inputs: { balance: { aggregate: 'balance' } },
+        },
       },
     ],
   });

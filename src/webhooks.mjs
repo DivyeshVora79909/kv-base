@@ -3,20 +3,27 @@ import { sourceKey } from './keys.mjs';
 import { mutateInTransaction } from './mutate.mjs';
 import { defineQueue } from './queue.mjs';
 import { validateRecord } from './catalog.mjs';
+import { buildStateEventInTransaction, stateHistoryIndex } from './state-resources.mjs';
 import { assertJson, cloneData, decodeDomain, fail, fingerprint } from './values.mjs';
 
 const queue = defineQueue({ model: 'Webhook', group: 'provider', states: ['pending'], slot: 'inbox' });
 export const WEBHOOK_QUEUE = queue.index;
+export const WEBHOOK_STATE_HISTORY = stateHistoryIndex('Webhook');
 const put = record => ({ type: 'put', record });
 const invalid = () => fail('INVALID_SERVICE', 'Invalid webhook configuration');
 const denied = () => fail('FORBIDDEN', 'Invalid webhook');
 const bad = () => fail('BAD_REQUEST', 'Invalid webhook event');
 const text = { type: 'string', minLength: 1 };
 const integer = { type: 'string', pattern: '^(0|[1-9][0-9]*)$' };
+const webhookStates = ['pending', 'applied', 'stale', 'isolated'];
+const webhookAllow = { pending: ['applied', 'stale', 'isolated'] };
 
 /** The host defines the accepted payload and the possible business targets in
- * its existing catalog. No raw HTTP headers, signing keys or bearer grants. */
-export function webhookModel({ targets, payload }) {
+ * its existing catalog. No raw HTTP headers, signing keys or bearer grants.
+ * Authoritative chronological `WebhookStateEvent` history is enabled by default.
+ */
+export function webhookModel({ targets, payload, stateHistory = true }) {
+  if (typeof stateHistory !== 'boolean') invalid();
   return {
     schema: {
       type: 'object',
@@ -28,14 +35,15 @@ export function webhookModel({ targets, payload }) {
         sequence: integer,
         payload,
         digest: text,
-        state: { enum: ['pending', 'applied', 'stale', 'isolated'] },
+        state: { enum: webhookStates },
         dueAt: integer,
       },
       required: ['provider', 'eventId', 'targetId', 'payload', 'digest', 'state', 'dueAt'],
     },
     references: [{ slot: 'target', field: 'targetId', targets, many: false, onDelete: 'reject' }],
     ...queue.declaration,
-    transitions: { field: 'state', initial: ['pending'], allow: { pending: ['applied', 'stale', 'isolated'] } },
+    transitions: { field: 'state', initial: ['pending'], allow: webhookAllow },
+    ...(stateHistory ? { stateHistory: { states: webhookStates, initial: ['pending'], allow: webhookAllow, version: '1' } } : {}),
   };
 }
 
@@ -161,7 +169,8 @@ export function createWebhookInbox({ engine, providers, clock = Date.now, checkF
           bad();
         }
         row.owner = (await target(tx, handler, event)).owner;
-        await mutateInTransaction(tx, catalog, tenant, [put(row)]);
+        const stateEv = await buildStateEventInTransaction(tx, catalog, tenant, row, { now: BigInt(dueAt) });
+        await mutateInTransaction(tx, catalog, tenant, stateEv ? [put(row), put(stateEv)] : [put(row)]);
       },
       { beforeCommit: checkFence },
     );

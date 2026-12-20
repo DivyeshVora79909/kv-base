@@ -110,7 +110,15 @@ export function createIdentityProofs(configuration) {
     const result = await engine.transact(async tx => {
       const row = await inspect(tx, request.proofId, incarnation); if (row.state !== 'open' || row.delivery !== 'delivered' || row.attempts >= policy.maxAttempts) denied();
       const candidate = keyring.digest(request.code, scope('proof-verifier', request.proofId, incarnation), row.keyId);
-      if (!sameDigest(candidate, row.digest)) { row.attempts++; if (row.attempts >= policy.maxAttempts) row.state = 'locked'; await tx.set(proofKey(request.proofId), row); return pack({ status: 'denied' }, binding); }
+      if (!sameDigest(candidate, row.digest)) {
+        row.attempts++;
+        if (row.attempts >= policy.maxAttempts) row.state = 'locked';
+        await tx.set(proofKey(request.proofId), row);
+        if (authChannel?.recordOtpFailureInTransaction) {
+          await authChannel.recordOtpFailureInTransaction(tx, { actor: row.actor, channel: row.channel, at: now() });
+        }
+        return pack({ status: 'denied' }, binding);
+      }
       const issued = await identity.issueSessionInTransaction(tx, row.actor);
       if (authChannel?.recordOtpSessionInTransaction) {
         await authChannel.recordOtpSessionInTransaction(tx, {

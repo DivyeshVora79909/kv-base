@@ -443,6 +443,18 @@ export function createAuthChannel({
     ]);
   }
 
+  async function enforceLoginInTransaction(tx, actor, at, channel = 'password') {
+    if (!(await hasVerifiedContactInTx(tx, actor)))
+      denied('A verified email or phone identity is required');
+    await recordLoginEventInTx(tx, {
+      actor,
+      method: 'password',
+      channel,
+      outcome: 'ok',
+      at,
+    });
+  }
+
   /** Enforce mandatory verified contact, rolling rate limits and atomic
    * AuthLoginEvent recording for an already-resolved actor (used by /v1/login
    * so legacy username login can never bypass verified-contact enforcement).
@@ -457,17 +469,8 @@ export function createAuthChannel({
       const session = await identity.login(
         { actor, password, operationId },
         {
-          onSessionInTransaction: async (tx, loggedInActor, time) => {
-            if (!(await hasVerifiedContactInTx(tx, loggedInActor)))
-              denied('A verified email or phone identity is required');
-            await recordLoginEventInTx(tx, {
-              actor: loggedInActor,
-              method: 'password',
-              channel,
-              outcome: 'ok',
-              at: time,
-            });
-          },
+          onSessionInTransaction: (tx, loggedInActor, time) =>
+            enforceLoginInTransaction(tx, loggedInActor, time, channel),
         },
       );
       return { ...session, actor, method: 'password' };
@@ -499,8 +502,8 @@ export function createAuthChannel({
   }
 
   /** Called inside an OTP proof completion transaction to record the rate-limited
-   * OTP AuthLoginEvent (and mark matching registered contact verified) atomically
-   * with session issuance.
+   * OTP AuthLoginEvent (and establish/verify matching contact ownership)
+   * atomically with session issuance.
    */
   async function recordOtpSessionInTransaction(tx, { actor, channel, contact, at }) {
     const method = channel === 'phone' ? 'phone_otp' : 'email_otp';
@@ -513,13 +516,45 @@ export function createAuthChannel({
       });
       if (root) {
         const rec = await tx.get(sourceKey(authTenant, root.sourceId));
-        if (rec && rec.data.actor === actor && !rec.data.verified) {
+        if (!rec || rec.data.actor !== actor) denied('Contact ownership mismatch during OTP completion');
+        if (!rec.data.verified) {
           const updated = { ...rec, data: { ...rec.data, verified: true, verifiedAt: String(at) } };
           await mutateInTransaction(tx, catalog, authTenant, [{ type: 'put', record: updated }]);
         }
+      } else {
+        const id = nextId('ident');
+        await mutateInTransaction(tx, catalog, authTenant, [
+          {
+            type: 'put',
+            record: {
+              id,
+              tenant: authTenant,
+              owner: actor,
+              model: 'AuthIdentity',
+              createdAt: String(at),
+              data: {
+                actor,
+                kind: channel,
+                identifier: norm,
+                verified: true,
+                verifiedAt: String(at),
+              },
+            },
+          },
+        ]);
       }
+    } else if (!(await hasVerifiedContactInTx(tx, actor))) {
+      denied('A verified email or phone identity is required');
     }
     await recordLoginEventInTx(tx, { actor, method, channel, outcome: 'ok', at });
+  }
+
+  /** Record a failed OTP verification attempt inside the committing transaction
+   * so OTP brute-force attempts count against AuthLoginEvent rate limits and analytics.
+   */
+  async function recordOtpFailureInTransaction(tx, { actor, channel, at }) {
+    const method = channel === 'phone' ? 'phone_otp' : 'email_otp';
+    await recordLoginEventInTx(tx, { actor, method, channel, outcome: 'denied', at });
   }
 
   /** Issue a bounded, expiring one-time cryptographic challenge for external passkey verification. */
@@ -656,7 +691,9 @@ export function createAuthChannel({
     attachPasskey,
     loginForActor,
     loginWithIdentifier,
+    enforceLoginInTransaction,
     recordOtpSessionInTransaction,
+    recordOtpFailureInTransaction,
     beginPasskeyLogin,
     finishPasskeyLogin,
     loginAnalytics,

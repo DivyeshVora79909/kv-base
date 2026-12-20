@@ -6,16 +6,22 @@ const invalid = msg => fail('INVALID_ESTIMATOR', msg);
 /** Bounded, disposable RAM summary estimator for a derived index.
  * Separates pending changes into `activeBuffer` (new commits) and
  * `processingBuffer` (currently reconciling batch) so partial reconciliation
- * never discards concurrent updates.
+ * never discards concurrent updates. Tracks explicit hydration and uncertainty
+ * state so unhydrated or post-eviction estimators never masquerade as exact.
  */
 export function createRamEstimator({
   aggregates = {},
   monoids = standardMonoids,
   maxPendingEntries = 1024,
   initialPersisted,
+  hydrated = initialPersisted !== undefined,
+  externalDirtyBaseline = 0,
 } = {}) {
   if (!Number.isSafeInteger(maxPendingEntries) || maxPendingEntries < 1)
     invalid('maxPendingEntries must be a positive integer');
+  if (typeof hydrated !== 'boolean') invalid('hydrated must be a boolean');
+  if (!Number.isSafeInteger(externalDirtyBaseline) || externalDirtyBaseline < 0)
+    invalid('externalDirtyBaseline must be a nonnegative integer');
 
   const compiled = Object.create(null);
   for (const [name, spec] of Object.entries(aggregates)) {
@@ -31,6 +37,9 @@ export function createRamEstimator({
   });
 
   let persisted = initialPersisted ? structuredClone(initialPersisted) : emptySummary();
+  let isHydrated = hydrated;
+  let baselineExternalDirty = externalDirtyBaseline;
+  let reconcileEpoch = 0;
   const activeBuffer = new Map(); // sourceKey -> { oldContrib, newContrib, firstAt, existedBefore, existsAfter }
   let processingBuffer = new Map();
   let overflowCount = 0;
@@ -57,6 +66,22 @@ export function createRamEstimator({
     return { buffered: true, overflowed: false };
   }
 
+  /** Hydrate the persisted baseline from durable storage (e.g. on creation or
+   * after LRU eviction) without discarding concurrent `activeBuffer` or
+   * `processingBuffer` entries. Ignores stale reads if `commitReconcile` ran.
+   */
+  function hydrate(persistedSummary, { externalDirtyCount = 0, expectedEpoch } = {}) {
+    if (!persistedSummary || !Number.isSafeInteger(persistedSummary.size) || persistedSummary.size < 0)
+      invalid('Invalid persisted summary');
+    if (!Number.isSafeInteger(externalDirtyCount) || externalDirtyCount < 0)
+      invalid('externalDirtyCount must be a nonnegative integer');
+    if (expectedEpoch !== undefined && expectedEpoch !== reconcileEpoch) return false;
+    persisted = structuredClone(persistedSummary);
+    isHydrated = true;
+    baselineExternalDirty = Math.max(baselineExternalDirty, externalDirtyCount);
+    return true;
+  }
+
   /** Move selected keys from activeBuffer to processingBuffer for partial reconciliation. */
   function beginReconcile(keys) {
     if (processingBuffer.size > 0) invalid('A reconciliation batch is already in progress');
@@ -73,12 +98,15 @@ export function createRamEstimator({
   /** Commit a partial or full reconciliation batch: update persisted summary and
    * discard only processingBuffer, keeping all newer activeBuffer changes intact.
    */
-  function commitReconcile(newPersisted, { clearedOverflow = 0 } = {}) {
+  function commitReconcile(newPersisted, { clearedOverflow = 0, clearedExternalDirty = 0 } = {}) {
     if (!newPersisted || !Number.isSafeInteger(newPersisted.size) || newPersisted.size < 0)
       invalid('Invalid persisted summary');
     persisted = structuredClone(newPersisted);
+    isHydrated = true;
+    reconcileEpoch++;
     processingBuffer.clear();
     overflowCount = Math.max(0, overflowCount - clearedOverflow);
+    baselineExternalDirty = Math.max(0, baselineExternalDirty - clearedExternalDirty);
   }
 
   /** Roll back a failed reconciliation batch without losing newer active changes. */
@@ -100,11 +128,22 @@ export function createRamEstimator({
   }
 
   /** Disposable reset from durable persisted root summary after crash/restart. */
-  function reset(newPersisted) {
+  function reset(newPersisted, { externalDirtyCount = 0 } = {}) {
     persisted = newPersisted ? structuredClone(newPersisted) : emptySummary();
+    isHydrated = newPersisted !== undefined;
+    baselineExternalDirty = externalDirtyCount;
+    reconcileEpoch++;
     activeBuffer.clear();
     processingBuffer.clear();
     overflowCount = 0;
+  }
+
+  function hasKey(sourceKey) {
+    return activeBuffer.has(sourceKey) || processingBuffer.has(sourceKey);
+  }
+
+  function clearExternalDirty() {
+    baselineExternalDirty = 0;
   }
 
   function estimate({ externalDirtyCount = 0 } = {}) {
@@ -117,12 +156,19 @@ export function createRamEstimator({
       if (oldestPendingAt === null || entry.firstAt < oldestPendingAt) oldestPendingAt = entry.firstAt;
     }
 
-    const unknownDirty = overflowCount + Math.max(0, externalDirtyCount - allPending.length);
+    const totalExternalDirty = Math.max(externalDirtyCount, baselineExternalDirty);
+    const unknownDirty = overflowCount + Math.max(0, totalExternalDirty - allPending.length);
     const estimatedSize = Math.max(0, persisted.size + sizeDelta);
-    const sizeBounds = {
-      lower: Math.max(0, estimatedSize - unknownDirty),
-      upper: estimatedSize + unknownDirty,
-    };
+    const uncertain = !isHydrated || unknownDirty > 0;
+    const sizeBounds = isHydrated
+      ? {
+          lower: Math.max(0, estimatedSize - unknownDirty),
+          upper: estimatedSize + unknownDirty,
+        }
+      : {
+          lower: 0,
+          upper: null,
+        };
 
     const estimatedAggregates = Object.create(null);
     const aggregateBounds = Object.create(null);
@@ -144,29 +190,39 @@ export function createRamEstimator({
         estimatedAggregates[name] = base;
       }
       if (typeof m.bounds === 'function') {
-        aggregateBounds[name] = m.bounds(estimatedAggregates[name], unknownDirty);
+        aggregateBounds[name] = isHydrated
+          ? m.bounds(estimatedAggregates[name], unknownDirty)
+          : { exact: false, lower: null, upper: null };
       }
     }
 
     return {
+      hydrated: isHydrated,
+      uncertain,
       persisted: structuredClone(persisted),
       estimated: { size: estimatedSize, aggregates: estimatedAggregates },
       bounds: { size: sizeBounds, aggregates: aggregateBounds },
-      pendingCount: allPending.length + overflowCount,
+      pendingCount: allPending.length + unknownDirty,
       bufferedCount: allPending.length,
       processingCount: processingBuffer.size,
       activeCount: activeBuffer.size,
       overflowCount,
+      unknownDirty,
       oldestPendingAt,
     };
   }
 
   return {
     observe,
+    hydrate,
     beginReconcile,
     commitReconcile,
     abortReconcile,
     reset,
+    hasKey,
+    clearExternalDirty,
+    epoch: () => reconcileEpoch,
+    isHydrated: () => isHydrated,
     estimate,
   };
 }

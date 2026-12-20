@@ -78,7 +78,8 @@ test('failed commit returns no success, repeated authenticated deliveries are id
   assert.deepEqual(await f.inbox.drain(provider),{outcomes:[]});
   assert.equal(f.runs,1);
   assert.equal((await f.payment()).data.status,'paid');
-  assert.equal((await f.records()).length,2);
+  assert.equal((await f.records()).filter(r=>r.model!=='WebhookStateEvent').length,2);
+  assert.equal((await f.records()).filter(r=>r.model==='WebhookStateEvent').length,2);
   await f.engine.check();
 });
 
@@ -170,5 +171,6 @@ test('an asymmetric provider can bind headers and tenant, omit sequence and appl
   assert.deepEqual((await f.payment()).data,{account:'acct',amount:'60',status:'paid',revision:'0'});
   assert.equal(await send(tenant),200);
   assert.deepEqual((await inbox.drain('gateway')).outcomes,[]);
-  assert.equal((await f.engine.check()).occurrences,0);
+  // Queue occurrence is removed; 2 authoritative WebhookStateEvent history occurrences (pending -> applied) remain.
+  assert.equal((await f.engine.check()).occurrences,2);
 });

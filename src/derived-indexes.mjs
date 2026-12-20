@@ -1,16 +1,20 @@
 import { createHash } from 'node:crypto';
 import { prepareCatalog } from './catalog.mjs';
+import { derivedManifestDescriptor } from './catalog-storage.mjs';
 import { resolveIndex } from './index-declaration.mjs';
 import { standardMonoids } from './monoids.mjs';
 import { rootKey, packedRootKey } from './keys.mjs';
 import { partitionEdits, treeAggregate, treeSelect } from './tree.mjs';
 import { treeReadWindow } from './read-window.mjs';
-import { canonical, decodeDomain, fail, freezeDeep } from './values.mjs';
+import { assertJson, canonical, decodeDomain, fail, freezeDeep } from './values.mjs';
 import { createReconciliationController } from './feedback-controller.mjs';
 import { createRamEstimator } from './ram-estimator.mjs';
 
+export { derivedManifestDescriptor };
+
 const invalid = msg => fail('INVALID_DERIVED', msg);
 const padTime = ms => String(BigInt(ms)).padStart(20, '0');
+const own = (o, k) => Object.hasOwn(o, k);
 
 function shardOf(key, shards) {
   if (shards <= 1) return '0000';
@@ -56,42 +60,83 @@ function readSourceHeader(tx, catalog, scope) {
   return tx.get(rootKey(catalog, scope));
 }
 
-function inferSubscribedFields(projectFn, upstreamBits, contract) {
-  const accessed = new Set();
-  const dummyAgg = Object.create(null);
-  for (const [name, agg] of Object.entries(contract.aggregates)) {
-    const id = agg.implementation.identity();
-    dummyAgg[name] = id === null ? 0n : id;
+function compileValueExpr(expr, upstreamBits, partitionArity, deps) {
+  if (!expr || typeof expr !== 'object' || Array.isArray(expr))
+    invalid('Declarative projection selector must be an object');
+  const keys = Object.keys(expr);
+  if (keys.length !== 1) invalid('Declarative projection selector requires exactly one key');
+  const key = keys[0];
+  if (key === 'tenant') {
+    if (expr.tenant !== true) invalid('tenant selector must be true');
+    return ctx => ctx.tenant;
   }
-  const aggProxy = new Proxy(dummyAgg, {
-    get(target, prop, receiver) {
-      if (typeof prop === 'string' && Object.hasOwn(upstreamBits, prop)) accessed.add(prop);
-      return Reflect.get(target, prop, receiver);
-    },
+  if (key === 'sourceKey') {
+    if (expr.sourceKey !== true) invalid('sourceKey selector must be true');
+    return ctx => ctx.sourceKey;
+  }
+  if (key === 'summary') {
+    if (expr.summary !== 'size') invalid(`Unsupported summary selector ${expr.summary}`);
+    deps.add('size');
+    return ctx => ctx.size;
+  }
+  if (key === 'aggregate') {
+    if (typeof expr.aggregate !== 'string' || !own(upstreamBits, expr.aggregate) || expr.aggregate === '__exists' || expr.aggregate === 'size')
+      invalid(`Unknown upstream aggregate ${expr.aggregate} in declarative projection`);
+    deps.add(expr.aggregate);
+    const aggName = expr.aggregate;
+    return ctx => ctx.aggregates[aggName];
+  }
+  if (key === 'partition') {
+    if (!Number.isSafeInteger(expr.partition) || expr.partition < 0 || expr.partition >= partitionArity)
+      invalid(`Invalid upstream partition index ${expr.partition}`);
+    const idx = expr.partition;
+    return ctx => ctx.partition[idx];
+  }
+  if (key === 'constant') {
+    const val = expr.constant;
+    return () => val;
+  }
+  invalid(`Unsupported declarative projection selector ${key}`);
+}
+
+/** Compile a declarative, JSON-serializable derived projection specification
+ * into a pure projection function AND statically extract its exact upstream
+ * summary dependencies (100% sound — no dynamic probing or missed branches).
+ */
+export function compileDeclarativeProjection(projection, upstreamBits, partitionArity) {
+  assertJson(projection);
+  if (!projection || typeof projection !== 'object' || Array.isArray(projection))
+    invalid('Declarative projection must be an object');
+  const allowed = ['partition', 'order', 'inputs'];
+  for (const k of Object.keys(projection)) if (!allowed.includes(k)) invalid(`Unknown projection key ${k}`);
+  if (!Array.isArray(projection.order) || !projection.order.length)
+    invalid('Declarative projection requires nonempty order array');
+  if (projection.partition !== undefined && !Array.isArray(projection.partition))
+    invalid('Declarative projection partition must be an array');
+  if (!projection.inputs || typeof projection.inputs !== 'object' || Array.isArray(projection.inputs))
+    invalid('Declarative projection requires inputs object');
+
+  const deps = new Set();
+  const partFns = (projection.partition ?? []).map(e => compileValueExpr(e, upstreamBits, partitionArity, deps));
+  const orderFns = projection.order.map(e => compileValueExpr(e, upstreamBits, partitionArity, deps));
+  const inputEntries = Object.entries(projection.inputs).map(([name, e]) => [
+    name,
+    compileValueExpr(e, upstreamBits, partitionArity, deps),
+  ]);
+
+  const project = ctx => ({
+    partition: partFns.map(fn => fn(ctx)),
+    order: orderFns.map(fn => fn(ctx)),
+    inputs: Object.fromEntries(inputEntries.map(([name, fn]) => [name, fn(ctx)])),
   });
-  const inputProxy = new Proxy(
-    { tenant: '__probe__', partition: contract.partition.map(d => (d === 'integer' ? 0n : d === 'boolean' ? false : 'probe')), size: 1, aggregates: aggProxy, sourceKey: 'probe' },
-    {
-      get(target, prop, receiver) {
-        if (prop === 'size') accessed.add('size');
-        return Reflect.get(target, prop, receiver);
-      },
-    },
-  );
-  try {
-    projectFn(inputProxy);
-  } catch {
-    return Object.keys(upstreamBits).filter(name => name !== '__exists');
-  }
-  return accessed.size > 0
-    ? [...accessed].sort()
-    : Object.keys(upstreamBits).filter(name => name !== '__exists');
+  return { project, subscribeFields: [...deps].sort() };
 }
 
 /** Compile declarative derived indexes (indexes over index summaries) with
- * automatic field-level bitset subscriptions, acyclic graph enforcement,
- * auto-compiled bounded per-partition RAM estimators, durable coalesced dirty
- * markers, and single-pass bulk AVL reconciliation.
+ * deterministic field-level bitset subscriptions, acyclic graph enforcement,
+ * hydrated LRU-bounded per-partition RAM estimators, fair starvation-free
+ * shard discovery, durable coalesced dirty markers, and single-pass bulk AVL
+ * reconciliation.
  */
 export function createDerivedRuntime({
   store,
@@ -119,24 +164,14 @@ export function createDerivedRuntime({
   const rawDefs = new Map();
 
   for (const def of definitions) {
-    if (!def || typeof def !== 'object' || typeof def.id !== 'string' || !def.id.length)
-      invalid('Derived index requires a nonempty string id');
+    // Validate common structure and semantics consistently with catalog fingerprinting
+    derivedManifestDescriptor(def);
     if (byId.has(def.id)) invalid(`Duplicate derived index ${def.id}`);
     const consistency = def.consistency ?? 'eventual';
-    if (!['eventual', 'transactional'].includes(consistency))
-      invalid(`Unsupported consistency mode ${consistency}`);
     const shards = def.shards ?? 4;
-    if (!Number.isSafeInteger(shards) || shards < 1 || shards > 4096) invalid('Invalid shard count');
-    if (!def.source || !['index', 'derived'].includes(def.source.kind))
-      invalid(`Derived index ${def.id} requires source.kind "index" or "derived"`);
-    if (typeof def.project !== 'function') invalid(`Derived index ${def.id} requires a pure project function`);
-    if (def.subscribeFields !== undefined && (!Array.isArray(def.subscribeFields) || !def.subscribeFields.length))
-      invalid(`Derived index ${def.id} subscribeFields must be a nonempty array when specified`);
-
     const modelName = `Derived_${def.id}`;
     const partitionFields = def.partitionFields ?? [];
     const orderFields = def.orderFields;
-    if (!Array.isArray(orderFields) || !orderFields.length) invalid(`Derived index ${def.id} requires orderFields`);
     models[modelName] = {
       schema: { type: 'object', properties: {}, additionalProperties: false },
       indexes: [
@@ -187,13 +222,34 @@ export function createDerivedRuntime({
       upstreamBits = buildFieldBits(Object.keys(parentIdx.contract.aggregates));
     }
 
-    // If subscribeFields is omitted, automatically infer the accessed summary fields
-    // via a read-only Proxy probe on `project` (falling back to all upstream fields).
-    const subscribeFields =
-      def.subscribeFields ?? inferSubscribedFields(def.project, upstreamBits, upstreamContract);
+    // Deterministic dependency resolution:
+    // 1. Declarative `projection` statically extracts exact dependencies.
+    // 2. Explicit `subscribeFields` uses declared upstream fields.
+    // 3. JS `project` without explicit `subscribeFields` conservatively subscribes
+    //    to ALL upstream fields (never probe with dummy values!).
+    let projectFn = def.project;
+    let subscribeFields;
+    if (def.projection !== undefined) {
+      const compiled = compileDeclarativeProjection(def.projection, upstreamBits, upstreamContract.partition.length);
+      projectFn = compiled.project;
+      if (def.subscribeFields) {
+        for (const req of compiled.subscribeFields) {
+          if (!def.subscribeFields.includes(req))
+            invalid(`Derived index ${id} subscribeFields omits field ${req} referenced by declarative projection`);
+        }
+        subscribeFields = [...new Set(def.subscribeFields)].sort();
+      } else {
+        subscribeFields = compiled.subscribeFields;
+      }
+    } else if (def.subscribeFields) {
+      subscribeFields = [...new Set(def.subscribeFields)].sort();
+    } else {
+      subscribeFields = Object.keys(upstreamBits).filter(name => name !== '__exists').sort();
+    }
+
     let subscribedMask = upstreamBits.__exists;
     for (const field of subscribeFields) {
-      if (!Object.hasOwn(upstreamBits, field))
+      if (!own(upstreamBits, field) || field === '__exists')
         invalid(`Derived index ${id} subscribes to unknown field ${field}`);
       subscribedMask |= upstreamBits[field];
     }
@@ -211,7 +267,7 @@ export function createDerivedRuntime({
       upstreamBits,
       subscribeFields,
       subscribedMask,
-      project: def.project,
+      project: projectFn,
     });
     byId.set(id, spec);
     if (def.source.kind === 'index') {
@@ -226,7 +282,7 @@ export function createDerivedRuntime({
   // Enforce acyclic derived dependency graph (Kahn's topological sort)
   const inDegree = new Map();
   for (const id of byId.keys()) inDegree.set(id, 0);
-  for (const [parentId, children] of derivedSubscribers) {
+  for (const [, children] of derivedSubscribers) {
     for (const child of children) inDegree.set(child.id, inDegree.get(child.id) + 1);
   }
   const queue = [...inDegree.entries()].filter(([, d]) => d === 0).map(([id]) => id);
@@ -355,11 +411,29 @@ export function createDerivedRuntime({
   }
 
   // Auto-compiled bounded RAM estimators per (derivedId, partitionKey) for all
-  // eventual derived indexes — strictly capped by maxEstimatorPartitions (LRU).
+  // eventual derived indexes — strictly capped by maxEstimatorPartitions (LRU),
+  // hydrated from persisted summaries and tracking uncertainty on dirty evictions.
   const autoEstimators = new Map(); // derivedId -> Map<partitionKey, estimator>
+  const dirtyEvictedByDerived = new Map(); // derivedId -> number of evicted pending entries
+  const coldStartChecked = new Set(); // derivedId checked for pre-existing durable dirty markers on startup
+  const shardCursors = new Map(); // derivedId -> next rotating shard index
   for (const [id, spec] of byId) {
-    if (spec.consistency === 'eventual') autoEstimators.set(id, new Map());
+    if (spec.consistency === 'eventual') {
+      autoEstimators.set(id, new Map());
+      dirtyEvictedByDerived.set(id, 0);
+      shardCursors.set(id, 0);
+    }
   }
+
+  function isKeyBuffered(derivedId, srcKey) {
+    const byPart = autoEstimators.get(derivedId);
+    if (!byPart) return false;
+    for (const est of byPart.values()) {
+      if (est.hasKey(srcKey)) return true;
+    }
+    return false;
+  }
+
   function getPartitionEstimator(derivedId, partition = [], create = true) {
     const byPart = autoEstimators.get(derivedId);
     if (!byPart) return undefined;
@@ -373,33 +447,105 @@ export function createDerivedRuntime({
     }
     if (!create) return undefined;
     if (byPart.size >= maxEstimatorPartitions) {
-      // Evict oldest clean partition first; otherwise evict oldest entry
+      // Evict oldest clean partition first; otherwise evict oldest entry and record dirty eviction
       let evictedKey = null;
       for (const [k, candidate] of byPart) {
-        if (candidate.estimate().pendingCount === 0) {
+        const snap = candidate.estimate();
+        if (snap.pendingCount === 0 && !snap.uncertain) {
           evictedKey = k;
           break;
         }
       }
-      byPart.delete(evictedKey ?? byPart.keys().next().value);
+      const victimKey = evictedKey ?? byPart.keys().next().value;
+      const victim = byPart.get(victimKey);
+      if (victim) {
+        const victimSnap = victim.estimate();
+        const victimPending = victimSnap.bufferedCount + victimSnap.overflowCount;
+        if (victimPending > 0) {
+          dirtyEvictedByDerived.set(
+            derivedId,
+            Math.min(Number.MAX_SAFE_INTEGER, (dirtyEvictedByDerived.get(derivedId) ?? 0) + victimPending),
+          );
+        }
+      }
+      byPart.delete(victimKey);
     }
     const spec = byId.get(derivedId);
     est = createRamEstimator({
       aggregates: spec.contract.aggregates,
       monoids,
       maxPendingEntries: maxPendingPerPartition,
+      hydrated: false,
+      externalDirtyBaseline: dirtyEvictedByDerived.get(derivedId) ?? 0,
     });
     byPart.set(pKey, est);
     return est;
   }
 
+  function summaryFromHeader(spec, header) {
+    if (header) return { size: header.size, aggregates: header.aggregates };
+    return {
+      size: 0,
+      aggregates: Object.fromEntries(
+        Object.entries(spec.contract.aggregates).map(([k, agg]) => [k, agg.implementation.identity()]),
+      ),
+    };
+  }
+
+  async function hydrateEstimatorsBatch(items, { checkDurableDirty = false } = {}) {
+    if (!items.length) return;
+    const keys = items.map(({ derivedId, partition }) => {
+      const spec = byId.get(derivedId);
+      return rootKey(derivedCatalog, { tenant: '__derived__', view: spec.view, partition });
+    });
+    const epochs = items.map(({ est }) => est.epoch());
+    const headers = await store.read(tx => tx.getMany(keys));
+
+    // Check for pre-existing durable dirty markers only when explicitly requested
+    // (e.g. readEstimate) or once on cold start before any dirty eviction is known.
+    const unbufferedByDerived = new Map();
+    for (const { derivedId } of items) {
+      if (unbufferedByDerived.has(derivedId)) continue;
+      const evictedDirty = dirtyEvictedByDerived.get(derivedId) ?? 0;
+      if (evictedDirty > 0 && !checkDurableDirty) {
+        unbufferedByDerived.set(derivedId, evictedDirty);
+        continue;
+      }
+      if (!checkDurableDirty && coldStartChecked.has(derivedId)) {
+        unbufferedByDerived.set(derivedId, evictedDirty);
+        continue;
+      }
+      coldStartChecked.add(derivedId);
+      const dirtySample = await discoverDirty(derivedId, { limit: Math.min(64, maxPendingPerPartition + 1) });
+      let unbuffered = 0;
+      for (const d of dirtySample) {
+        if (!isKeyBuffered(derivedId, d.srcKey)) unbuffered++;
+      }
+      unbufferedByDerived.set(derivedId, Math.max(unbuffered, evictedDirty));
+    }
+
+    for (let i = 0; i < items.length; i++) {
+      const { derivedId, est } = items[i];
+      const spec = byId.get(derivedId);
+      est.hydrate(summaryFromHeader(spec, headers[i]), {
+        externalDirtyCount: unbufferedByDerived.get(derivedId) ?? 0,
+        expectedEpoch: epochs[i],
+      });
+    }
+  }
+
   function estimatorStats(derivedId) {
     const byPart = autoEstimators.get(derivedId);
     if (!byPart) return null;
-    return { trackedPartitions: byPart.size, maxEstimatorPartitions };
+    return {
+      trackedPartitions: byPart.size,
+      maxEstimatorPartitions,
+      dirtyEvictions: dirtyEvictedByDerived.get(derivedId) ?? 0,
+    };
   }
 
-  function observeForAutoEstimators(observed) {
+  async function observeForAutoEstimators(observed) {
+    const toHydrate = new Map(); // `${derivedId}:${pKey}` -> { derivedId, partition, est }
     for (const item of observed) {
       const spec = byId.get(item.derivedId);
       if (!spec || spec.consistency !== 'eventual') continue;
@@ -409,26 +555,66 @@ export function createDerivedRuntime({
       const newPartKey = newOcc ? canonical(newOcc.partition) : null;
       const at = Number(clock());
       if (oldOcc && oldPartKey !== newPartKey) {
-        getPartitionEstimator(spec.id, oldOcc.partition).observe(item.srcKey, {
+        const est = getPartitionEstimator(spec.id, oldOcc.partition);
+        est.observe(item.srcKey, {
           oldContrib: oldOcc.contributions,
           newContrib: null,
           at,
         });
+        if (!est.isHydrated()) {
+          toHydrate.set(`${spec.id}:${oldPartKey}`, { derivedId: spec.id, partition: oldOcc.partition, est });
+        }
       }
       if (newOcc) {
-        getPartitionEstimator(spec.id, newOcc.partition).observe(item.srcKey, {
+        const est = getPartitionEstimator(spec.id, newOcc.partition);
+        est.observe(item.srcKey, {
           oldContrib: oldPartKey === newPartKey && oldOcc ? oldOcc.contributions : null,
           newContrib: newOcc.contributions,
           at,
         });
+        if (!est.isHydrated()) {
+          toHydrate.set(`${spec.id}:${newPartKey}`, { derivedId: spec.id, partition: newOcc.partition, est });
+        }
       }
+    }
+    if (toHydrate.size) {
+      await hydrateEstimatorsBatch([...toHydrate.values()]);
     }
   }
 
+  /** Synchronous view of the partition RAM estimator. Reports `hydrated: false`
+   * and `uncertain: true` if the partition has not yet been hydrated from
+   * persisted storage (e.g. cold start or post-eviction before observation).
+   */
   function estimate(derivedId, partition = []) {
-    const est = getPartitionEstimator(derivedId, partition);
-    return est ? est.estimate() : null;
+    const est = getPartitionEstimator(derivedId, partition, false);
+    if (!est) {
+      const spec = byId.get(derivedId);
+      if (!spec || spec.consistency !== 'eventual') return null;
+      return createRamEstimator({
+        aggregates: spec.contract.aggregates,
+        monoids,
+        maxPendingEntries: maxPendingPerPartition,
+        hydrated: false,
+        externalDirtyBaseline: dirtyEvictedByDerived.get(derivedId) ?? 0,
+      }).estimate();
+    }
+    return est.estimate();
   }
+
+  /** Async hydrated estimate: ensures the partition estimator is initialized
+   * from the durable persisted summary and accounts for any outstanding
+   * unbuffered dirty markers in storage.
+   */
+  async function readEstimate(derivedId, partition = []) {
+    const est = getPartitionEstimator(derivedId, partition, true);
+    if (!est) return null;
+    if (!est.isHydrated()) {
+      await hydrateEstimatorsBatch([{ derivedId, partition, est }], { checkDurableDirty: true });
+    }
+    return est.estimate();
+  }
+
   /** Record committed source-root transitions inside the same foreground transaction.
    * `transitions`: [{ tenant, view, partition, beforeHeader, afterHeader }]
    */
@@ -481,28 +667,94 @@ export function createDerivedRuntime({
     return result;
   }
 
-  /** Discover up to `limit` oldest dirty markers for a derived index in a
-   * read-only transaction (preventing broad scan conflict ranges in write txns).
+  /** Fair, starvation-free discovery of up to `limit` dirty markers across all
+   * shards in a single read-only transaction. Uses rotating round-robin
+   * water-filling so a hot shard (e.g. shard 0) can never starve later shards,
+   * and returns the merged fair selection sorted oldest-first.
    */
   async function discoverDirty(derivedId, { limit = 64 } = {}) {
     const spec = byId.get(derivedId);
     if (!spec) invalid(`Unknown derived index ${derivedId}`);
+    if (!Number.isSafeInteger(limit) || limit < 1) invalid('discoverDirty limit must be a positive integer');
+    const startShard = shardCursors.get(derivedId) ?? 0;
     const candidates = [];
+    let nextCursor = startShard;
+
     await store.read(async tx => {
-      for (let s = 0; s < spec.shards && candidates.length < limit; s++) {
-        const shard = String(s).padStart(4, '0');
-        const prefix = readyPrefix(derivedId, shard);
-        const rows = await tx.scan({ prefix, limit: limit - candidates.length });
-        for (const row of rows) {
-          const rest = row.key.slice(prefix.length);
-          const slash = rest.indexOf('/');
-          const firstDirtyAt = Number(rest.slice(0, slash));
-          const srcKey = rest.slice(slash + 1);
-          candidates.push({ shard, firstDirtyAt, srcKey, readyKey: row.key, pendingKey: pendingKey(derivedId, shard, srcKey) });
+      if (limit === 1) {
+        for (let offset = 0; offset < spec.shards; offset++) {
+          const s = (startShard + offset) % spec.shards;
+          const shard = String(s).padStart(4, '0');
+          const prefix = readyPrefix(derivedId, shard);
+          const rows = await tx.scan({ prefix, limit: 1 });
+          if (rows.length) {
+            const row = rows[0];
+            const rest = row.key.slice(prefix.length);
+            const slash = rest.indexOf('/');
+            const firstDirtyAt = Number(rest.slice(0, slash));
+            const srcKey = rest.slice(slash + 1);
+            candidates.push({
+              shard,
+              firstDirtyAt,
+              srcKey,
+              readyKey: row.key,
+              pendingKey: pendingKey(derivedId, shard, srcKey),
+            });
+            return;
+          }
         }
+        return;
+      }
+
+      let active = Array.from({ length: spec.shards }, (_, i) => ({
+        s: (startShard + i) % spec.shards,
+        gt: undefined,
+      }));
+      let lastVisited = startShard;
+
+      while (candidates.length < limit && active.length > 0) {
+        const nextActive = [];
+        for (let i = 0; i < active.length && candidates.length < limit; i++) {
+          const entry = active[i];
+          const remainingBudget = limit - candidates.length;
+          const remainingShards = active.length - i;
+          const quota = Math.max(1, Math.ceil(remainingBudget / remainingShards));
+          const shard = String(entry.s).padStart(4, '0');
+          const prefix = readyPrefix(derivedId, shard);
+          const rows = await tx.scan({ prefix, limit: quota, ...(entry.gt ? { gt: entry.gt } : {}) });
+          lastVisited = entry.s;
+          for (const row of rows) {
+            const rest = row.key.slice(prefix.length);
+            const slash = rest.indexOf('/');
+            const firstDirtyAt = Number(rest.slice(0, slash));
+            const srcKey = rest.slice(slash + 1);
+            candidates.push({
+              shard,
+              firstDirtyAt,
+              srcKey,
+              readyKey: row.key,
+              pendingKey: pendingKey(derivedId, shard, srcKey),
+            });
+          }
+          if (rows.length === quota) {
+            entry.gt = rows[rows.length - 1].key;
+            nextActive.push(entry);
+          }
+        }
+        active = nextActive;
+      }
+
+      if (candidates.length > 0) {
+        nextCursor = (lastVisited + 1) % spec.shards;
       }
     });
-    candidates.sort((a, b) => a.firstDirtyAt - b.firstDirtyAt);
+
+    if (limit > 1 && candidates.length > 0) {
+      shardCursors.set(derivedId, nextCursor);
+    }
+    candidates.sort(
+      (a, b) => a.firstDirtyAt - b.firstDirtyAt || (a.srcKey < b.srcKey ? -1 : a.srcKey > b.srcKey ? 1 : 0),
+    );
     return candidates.slice(0, limit);
   }
 
@@ -543,6 +795,13 @@ export function createDerivedRuntime({
     });
 
     const more = await discoverDirty(derivedId, { limit: 1 });
+    if (more.length === 0) {
+      dirtyEvictedByDerived.set(derivedId, 0);
+      const partMap = autoEstimators.get(derivedId);
+      if (partMap) {
+        for (const est of partMap.values()) est.clearExternalDirty();
+      }
+    }
     return { ...outcome, remaining: more.length > 0 };
   }
 
@@ -599,9 +858,9 @@ export function createDerivedRuntime({
     reconcilerConfig = null;
 
   /** Execute one adaptive reconciliation step using the feedback controller:
-   * discovers candidate dirty keys ONCE per derived index, scores by urgency/age/backlog,
-   * reconciles the exact selected batch in one serializable transaction, and synchronizes
-   * per-partition RAM estimators (both auto-compiled and any caller-supplied ones).
+   * discovers candidate dirty keys ONCE per derived index (with fair shard traversal),
+   * scores by urgency/age/backlog, reconciles the exact selected batch in one
+   * serializable transaction, and synchronizes per-partition RAM estimators.
    */
   async function reconcileStep({
     controller = reconcilerConfig?.controller ?? createReconciliationController(),
@@ -657,10 +916,13 @@ export function createDerivedRuntime({
       for (const change of res.changes) {
         const est = getPartitionEstimator(top.id, change.partition);
         if (est) {
-          est.commitReconcile({
-            size: change.after?.size ?? 0,
-            aggregates: change.after?.aggregates ?? identityAgg(),
-          });
+          est.commitReconcile(
+            {
+              size: change.after?.size ?? 0,
+              aggregates: change.after?.aggregates ?? identityAgg(),
+            },
+            { clearedExternalDirty: res.remaining ? res.processed : Number.MAX_SAFE_INTEGER },
+          );
         }
       }
       // Clear processing buffer for untouched partitions that held any picked keys
@@ -735,7 +997,7 @@ export function createDerivedRuntime({
   }
 
   async function notifyCommitted(observed) {
-    if (observed?.length) observeForAutoEstimators(observed);
+    if (observed?.length) await observeForAutoEstimators(observed);
     if (onChange && observed?.length) await onChange(observed);
     if (reconcilerActive && observed?.length && !reconcilerRunning) scheduleReconciler(1);
   }
@@ -754,6 +1016,7 @@ export function createDerivedRuntime({
     startReconciler,
     stopReconciler,
     estimate,
+    readEstimate,
     estimatorStats,
     readSummary,
     readRange,

@@ -141,8 +141,18 @@ export function createTenantHost({
       if ((await readFence()) !== incarnation) fail('RESTORE_FENCED', 'Reopen the host after a restore');
       return incarnation;
     };
-    const identity = createIdentity({ engine, keyring, getRestoreFence, clock, passwordPolicy });
-    const authChannel = authChannelConfig
+    let authChannel;
+    const identity = createIdentity({
+      engine,
+      keyring,
+      getRestoreFence,
+      clock,
+      passwordPolicy,
+      ...(authChannelConfig
+        ? { onLoginInTransaction: (tx, actor, time) => authChannel?.enforceLoginInTransaction(tx, actor, time) }
+        : {}),
+    });
+    authChannel = authChannelConfig
       ? typeof authChannelConfig.loginWithIdentifier === 'function'
         ? authChannelConfig
         : createAuthChannel({ store, tenant, identity, clock, ...authChannelConfig })

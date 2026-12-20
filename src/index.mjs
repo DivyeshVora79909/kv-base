@@ -21,14 +21,14 @@ export { inspectEngine, populateAdaptive, runSeededWorkload } from './developer-
 export { createKeyring } from './keyring.mjs';
 export { createIdentity } from './identity.mjs';
 export { createAuthChannel, signExternalPasskeyAttestation, authChannelModels, authChannelMonoids, AUTH_IDENTIFIERS_INDEX, AUTH_USER_VERIFIED_INDEX, AUTH_PASSKEY_INDEX, AUTH_LOGIN_TENANT_INDEX, AUTH_LOGIN_USER_INDEX, AUTH_LOGIN_METHOD_INDEX } from './auth-channel.mjs';
-export { createWebhookInbox, webhookModel, WEBHOOK_QUEUE } from './webhooks.mjs';
+export { createWebhookInbox, webhookModel, WEBHOOK_QUEUE, WEBHOOK_STATE_HISTORY } from './webhooks.mjs';
 export { defineWindow } from './constraints.mjs';
 export { defineQueue } from './queue.mjs';
 export { createRootScheduler } from './root-scheduler.mjs';
-export { createDerivedRuntime, computeChangedMask } from './derived-indexes.mjs';
+export { createDerivedRuntime, computeChangedMask, compileDeclarativeProjection, derivedManifestDescriptor } from './derived-indexes.mjs';
 export { createRamEstimator } from './ram-estimator.mjs';
 export { createReconciliationController, createExecutionController, createReactiveTriggers } from './feedback-controller.mjs';
-export { defineStateMachine } from './state-resources.mjs';
+export { defineStateMachine, stateHistoryIndex, readStateHistory, assertAuthoritativeState, buildStateEventInTransaction } from './state-resources.mjs';
 export { effectModels, effectMonoids, effectValidators, EFFECT_STATE_HISTORY, messagingOperations, effectRevisionId, effectSubscriptions, EFFECT_QUEUE, EFFECT_STARTS, EFFECT_OWNER_STARTS, createCredentialCustody, acceptEffectInTransaction, createEffectWorker } from './effects.mjs';
 export { createEmailProvider, createSmsProvider, createFakeEmailClient, createFakeSmsClient, createFakeProviderServer } from './providers.mjs';
 export { createIdentityProofs } from './identity-proofs.mjs';

@@ -1,15 +1,21 @@
 import { createFrequencyMonoid, createStateMachineMonoid, standardMonoids } from './monoids.mjs';
 import { defineWindow } from './constraints.mjs';
-import { fail, freezeDeep } from './values.mjs';
+import { rootKey } from './keys.mjs';
+import { fail, fingerprint, freezeDeep } from './values.mjs';
 
 const invalid = msg => fail('INVALID_STATE_MACHINE', msg);
 const integerField = { type: 'string', pattern: '^(0|-?[1-9][0-9]*)$' };
 const idField = { type: 'string', minLength: 1 };
 
+export function stateHistoryIndex(targetModel, timeField = 'at') {
+  return [targetModel, ['targetId'], [timeField]];
+}
+
 /** Declaratively compile server-controlled chronological state-machine resources
  * (either one shared state-event model or separate per-state participant models)
  * onto a shared chronological AVL index with O(1) root transition validation,
- * frequency-vector analytics, optional attempt caps and rolling rate limits.
+ * frequency-vector analytics, durable monotonic `lastAt`, optional attempt caps
+ * and rolling rate limits.
  */
 export function defineStateMachine({
   targetModel,
@@ -51,18 +57,19 @@ export function defineStateMachine({
   });
 
   const targetField = 'targetId';
-  const index = [targetModel, [targetField], [timeField]];
+  const index = stateHistoryIndex(targetModel, timeField);
   const historyIndexDecl = {
     version,
     origin: true,
     partitionFields: [targetField],
     orderFields: [timeField],
     roles: { [targetField]: 'id', [timeField]: 'integer' },
-    inputs: { state: 'string', one: 'integer' },
+    inputs: { state: 'string', one: 'integer', at: 'integer' },
     aggregates: {
       history: { monoid: smMonoidName, input: 'state' },
       counts: { monoid: freqMonoidName, input: 'state' },
       total: { monoid: 'sum', input: 'one' },
+      lastAt: { monoid: 'max', input: 'at' },
     },
     validators: [{ scope: 'root', use: validatorName }],
   };
@@ -85,7 +92,7 @@ export function defineStateMachine({
         index,
         partition: [{ field: targetField }],
         order: [{ field: timeField }],
-        inputs: { state: { field: 'state' }, one: { constant: '1' } },
+        inputs: { state: { field: 'state' }, one: { constant: '1' }, at: { field: timeField } },
         onMissing: 'reject',
       },
     ];
@@ -114,6 +121,7 @@ export function defineStateMachine({
     historyIndexDecl.participants = participantNames;
     return freezeDeep({
       index,
+      eventModel,
       rateIndex: windowDecl?.index ?? null,
       targetIndexes: windowDecl ? [historyIndexDecl, ...windowDecl.declaration.indexes] : [historyIndexDecl],
       models,
@@ -150,7 +158,7 @@ export function defineStateMachine({
           index,
           partition: [{ field: targetField }],
           order: [{ field: timeField }],
-          inputs: { state: { constant: state }, one: { constant: '1' } },
+          inputs: { state: { constant: state }, one: { constant: '1' }, at: { field: timeField } },
           onMissing: 'reject',
         },
       ],
@@ -160,6 +168,7 @@ export function defineStateMachine({
 
   return freezeDeep({
     index,
+    eventModel: null,
     rateIndex: null,
     targetIndexes: [historyIndexDecl],
     models,
@@ -170,4 +179,98 @@ export function defineStateMachine({
       ...freq.finalize(aggregates.counts),
     }),
   });
+}
+
+/** O(1) root read of authoritative chronological state history for a target record. */
+export async function readStateHistory(tx, catalog, tenant, targetModel, targetId, { timeField = 'at' } = {}) {
+  const index = stateHistoryIndex(targetModel, timeField);
+  const header = await tx.get(rootKey(catalog, { tenant, index, partition: [targetId] }));
+  if (!header) {
+    return {
+      exists: false,
+      size: 0,
+      valid: false,
+      first: null,
+      last: null,
+      total: 0n,
+      lastAt: null,
+      counts: null,
+    };
+  }
+  const agg = header.aggregates;
+  return {
+    exists: true,
+    size: header.size,
+    valid: Boolean(agg.history?.valid),
+    first: agg.history?.first ?? null,
+    last: agg.history?.last ?? null,
+    total: agg.total ?? 0n,
+    lastAt: agg.lastAt ?? null,
+    counts: agg.counts ?? null,
+  };
+}
+
+/** Assert that the authoritative chronological state history agrees with the
+ * target record's current status field. Throws CORRUPT_STATE on mismatch,
+ * missing history, or invalid transition history so dispatch is blocked.
+ */
+export async function assertAuthoritativeState(
+  tx,
+  catalog,
+  tenant,
+  record,
+  { stateField = 'state', timeField = 'at' } = {},
+) {
+  if (!catalog.models?.[`${record.model}StateEvent`]) return null;
+  const history = await readStateHistory(tx, catalog, tenant, record.model, record.id, { timeField });
+  const currentState = record.data?.[stateField];
+  if (!history.exists || !history.valid || history.last !== currentState) {
+    throw Object.assign(
+      new Error(
+        `Authoritative ${record.model} state history (${history.exists ? `${history.last}, valid=${history.valid}` : 'missing'}) disagrees with current status (${currentState})`,
+      ),
+      { code: 'CORRUPT_STATE', historyMismatch: true },
+    );
+  }
+  return history;
+}
+
+/** Build a new chronological StateEvent record whose `at` timestamp is derived
+ * durably from the committed AVL root's `lastAt` aggregate (surviving process
+ * restarts and backward clock jumps with zero process-local sequence counters).
+ */
+export async function buildStateEventInTransaction(
+  tx,
+  catalog,
+  tenant,
+  record,
+  { now, stateField = 'state', timeField = 'at', detail, batchLastAt } = {},
+) {
+  const eventModel = `${record.model}StateEvent`;
+  if (!catalog.models?.[eventModel]) return null;
+  const nowBig = typeof now === 'bigint' ? now : BigInt(now);
+  let prevLastAt = batchLastAt?.get(record.id) ?? null;
+  if (prevLastAt === null) {
+    const history = await readStateHistory(tx, catalog, tenant, record.model, record.id, { timeField });
+    if (history.exists && history.lastAt !== null) prevLastAt = history.lastAt;
+  }
+  const scaled = nowBig * 1000000n;
+  const nextAt = prevLastAt !== null && prevLastAt >= scaled ? prevLastAt + 1n : scaled;
+  if (batchLastAt) batchLastAt.set(record.id, nextAt);
+  const at = String(nextAt);
+  const state = record.data[stateField];
+  const id = `@system/state-event/${fingerprint([record.model, record.id, at, state])}`;
+  return {
+    id,
+    tenant,
+    owner: record.owner,
+    model: eventModel,
+    createdAt: String(nowBig),
+    data: {
+      targetId: record.id,
+      [timeField]: at,
+      state,
+      ...(detail !== undefined ? { detail } : {}),
+    },
+  };
 }

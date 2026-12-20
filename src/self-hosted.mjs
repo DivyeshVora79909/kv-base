@@ -113,7 +113,16 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
     if (webhooks) {
       inbox=createWebhookInbox({engine,providers:webhooks,clock,checkFence:getRestoreFence});
     }
-    identity = createIdentity({ engine, keyring, getRestoreFence, clock, ...(passwordPolicy ? { passwordPolicy } : {}) });
+    identity = createIdentity({
+      engine,
+      keyring,
+      getRestoreFence,
+      clock,
+      ...(passwordPolicy ? { passwordPolicy } : {}),
+      ...(authChannelConfig
+        ? { onLoginInTransaction: (tx, actor, time) => authChannel?.enforceLoginInTransaction(tx, actor, time) }
+        : {}),
+    });
     if (authChannelConfig) {
       authChannel = typeof authChannelConfig.loginWithIdentifier === 'function'
         ? authChannelConfig

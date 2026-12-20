@@ -2092,7 +2092,11 @@ are measured local observations, not a general capacity or heap guarantee.
   key tags that never renumber on additive extensions) and `autoReverse: true` (automatic
   deduction of dedicated single-dimension reverse indexes in `catalog.referentialCoverage`,
   falling back to `incoming/` entries whenever coverage is incomplete) are enabled by default.
-  `prepareCatalog(def, { previous, derivedIndexes })` also preserves sequential `catalog.physicalIds`.
+  `prepareCatalog(def, { previous, derivedIndexes })` also preserves sequential `catalog.physicalIds`,
+  compiles declarative model `stateHistory` specs, and hashes normalized derived definitions
+  (`derivedManifestDescriptor`) into `catalog.manifest` and `catalog.identity` so changes to
+  derived projections, subscriptions, consistency, shards or versions participate in catalog
+  compatibility and generation checks.
 - **Statistical, state-machine monoids and packed multi-order AVLs**:
   `standardMonoids` adds exact BigInt `variance`, `moments`, `mode` and `stringMode` alongside
   `sum`, `prefix`, `min`, `max` (with optional `remove`/`estimate`/`bounds` hooks).
@@ -2100,27 +2104,38 @@ are measured local observations, not a general capacity or heap guarantee.
   `createStateMachineMonoid({ states, initial, allow })` validates chronological transition
   histories associatively in `O(1)` at the root. Ordering groups with `packed: true` store all
   compatible orderings under one physical root key and one physical node key per record.
-- **Incremental derived indexes and durable dirty markers (`createDerivedRuntime`)**:
+- **Incremental derived indexes, sound dependencies and fair discovery (`createDerivedRuntime`)**:
   Declares `eventual` or `transactional` derived indexes over source index summaries or other
-  derived indexes, enforcing acyclicity at compilation. `subscribeFields` is inferred
-  automatically from `project` when omitted. Field-level bitset masks (`computeChangedMask`)
-  coalesce dirty markers (`dirty/pending` + oldest-first `dirty/ready`) in the foreground
-  transaction; per-partition RAM estimators (`derived.estimate(id, partition)`) are compiled
-  and synchronized automatically across single-pass `reconcileStep` / `reconcileBatch` / `reconcileAll`.
+  derived indexes, enforcing acyclicity at compilation. Dependency subscriptions are strictly
+  deterministic: declarative `projection` specifications (`compileDeclarativeProjection`)
+  statically extract exact field dependencies; explicit `subscribeFields` are validated against
+  upstream summaries; and arbitrary JS `project` functions without explicit `subscribeFields`
+  conservatively subscribe to all upstream fields so conditional branches can never miss updates.
+  Field-level bitset masks (`computeChangedMask`) coalesce dirty markers (`dirty/pending` +
+  oldest-first `dirty/ready`) in the foreground transaction. `discoverDirty` uses rotating
+  fair water-filling across all shards so a hot shard can never starve later shards.
+  Per-partition RAM estimators (`derived.estimate` / async `derived.readEstimate`) are
+  LRU-bounded (`maxEstimatorPartitions`), hydrate from durable persisted summaries in batched
+  point reads, and explicitly expose `hydrated` and `uncertain` flags when unhydrated or when
+  outstanding unbuffered dirty markers exist.
 - **RAM estimators, adaptive controllers and reactive triggers**:
   `createRamEstimator` maintains bounded `activeBuffer` and `processingBuffer` overlays with
-  constant-time estimates and guaranteed bounds across partial reconciliation.
-  `createReconciliationController` (AIMD budget, urgency priority, cost EMA) and
-  `createExecutionController` (adaptive worker sizing bounded by CPU/memory/failure rate)
-  provide deterministic mathematical feedback loops. `createReactiveTriggers` evaluates
-  declarative `when` conditions against RAM summaries and system metrics.
-- **Declarative server-controlled state resources (`defineStateMachine`)**:
+  hydration epochs (`hydrate`), explicit `hydrated`/`uncertain` flags, and guaranteed bounds
+  across partial reconciliation, eviction and restarts. `createReconciliationController`
+  (AIMD budget, urgency priority, cost EMA) and `createExecutionController` (adaptive worker
+  sizing bounded by CPU/memory/failure rate) provide deterministic mathematical feedback loops.
+  `createReactiveTriggers` evaluates declarative `when` conditions against RAM summaries and
+  system metrics.
+- **Authoritative server-controlled state resources (`defineStateMachine`)**:
   Compiles either a single state-event model (`mode: 'single'`) or separate per-state participant
   models (`mode: 'per-state'`) onto a shared chronological AVL with transition validation,
-  frequency analytics, optional `maxAttempts` and rolling `rateLimit` windows. Passing
-  `{ stateHistory: true }` to `effectModels` (with `effectMonoids()` and `effectValidators()`)
-  records authoritative `EffectStateEvent` history atomically on every `Effect` transition
-  under `EFFECT_STATE_HISTORY`.
+  frequency analytics, durable `lastAt` (`max` monoid for restart- and clock-skew-safe
+  monotonic ordering without process-local counters), optional `maxAttempts` and rolling
+  `rateLimit` windows. `effectModels` and `webhookModel` enable authoritative `stateHistory`
+  by default (`EFFECT_STATE_HISTORY`, `WEBHOOK_STATE_HISTORY`), compiled automatically by
+  `prepareCatalog`. Both `createEffectWorker` and `defineQueue.worker` enforce
+  `assertAuthoritativeState` before dispatch, blocking execution with `CORRUPT_STATE` whenever
+  authoritative history and current status disagree.
 - **Indexed authentication channel (`createAuthChannel`)**:
   Stores decoupled `AuthIdentity` (`email`/`phone` with unique claims), externally provisioned
   `AuthPasskey` credentials and `AuthLoginEvent` records in an isolated private auth namespace
@@ -2129,9 +2144,10 @@ are measured local observations, not a general capacity or heap guarantee.
   transaction). Passkey login consumes signed attestations from an external verifier
   (`externalVerifierKey` / `passkeyVerifier`), keeping WebAuthn ceremony and enrollment external,
   with bounded pending challenges (`maxPendingChallenges`) and expiry eviction. Legacy `/v1/login`,
-  `/v1/auth/identifier/login`, `/v1/auth/passkey/finish`, and `createIdentityProofs` OTP completion
-  all enforce mandatory verified contact, rolling rate limits, `AuthLoginEvent` recording and
-  session issuance atomically in one transaction.
+  direct `identity.login` (via `onLoginInTransaction`), `/v1/auth/identifier/login`,
+  `/v1/auth/passkey/finish`, and `createIdentityProofs` OTP completion/failure all enforce
+  mandatory verified contact, rolling rate limits, `AuthLoginEvent` recording and session
+  issuance atomically in one transaction.
 - **Unified runtime wiring**:
   `createEngine({ ..., derived })` automatically records derived transitions in `stage.mjs`
   inside the source mutation transaction and updates per-partition RAM estimators post-commit;
