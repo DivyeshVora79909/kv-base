@@ -3,9 +3,9 @@
 ## Phases 1–6 architectural redesign (`redesign/v2`)
 
 **Verified locally on 2026-12-20** on branch `redesign/v2` (branched from `1a2b871`).
-Node `v26.12.0` ran `npm test` with **521 passing tests, 0 failures, 0 cancellations**
+Node `v26.12.0` ran `npm test` with **523 passing tests, 0 failures, 0 cancellations**
 (166 FoundationDB-only tests skipped because no local `fdbserver` binary is installed
-in this environment). Includes 24 new independent tests across Phases 1–6 and unified
+in this environment). Includes 26 new independent tests across Phases 1–6 and unified
 end-to-end integration:
 
 - **Phase 1 (`test/phase1-schema-identity.test.mjs`)**: origin vs. non-origin index
@@ -35,7 +35,10 @@ end-to-end integration:
   controller, and condition-based reactive triggers (`when` over time/CPU/memory/backlog).
 - **Phase 5 (`test/phase5-state-resources.test.mjs`)**: `defineStateMachine` compiling
   both `single` state-event and `per-state` participant resources with `O(1)` root
-  transition validation, attempt caps, and rolling rate-limit windows.
+  transition validation, attempt caps, and rolling rate-limit windows; integrated into
+  `effectModels(schemas, { stateHistory: true })` so `Effect` lifecycle mutations
+  (`pending -> leased -> started -> succeeded -> applied`) append authoritative
+  chronological `EffectStateEvent` rows atomically.
 - **Phase 6 (`test/phase6-auth-channel.test.mjs`)**: `createAuthChannel` over SQLite
   with indexed `email`/`phone` identities, unique claims, proof-gated contact
   verification (`verifyIdentityWithProof`, rechecking actor ownership inside the
@@ -59,18 +62,21 @@ end-to-end integration:
 ### Local SQLite measurements (`test/benchmarks/redesign-v2.mjs`)
 
 Single-host local SQLite run inserting 2,000 records across two orderings (`createdAt`
-and `effectiveAt`), plus 200 source writes across 20 partitions feeding an eventual
-derived index and RAM estimator:
+and `effectiveAt`), plus 1,000 source writes across 200 distinct partitions feeding
+two eventual derived indexes (`totals` and partitioned `by_invoice` with
+`maxEstimatorPartitions: 64`):
 
 | Layout (2,000 records, 2 orderings) | Root keys | Node keys | Index key bytes | Insert time |
 | --- | ---: | ---: | ---: | ---: |
-| Unpacked, plain IDs | 2 | 4,000 | 490,006 | 606.4 ms |
-| Unpacked, `compactIds: true` | 2 | 4,000 | 309,916 | 462.4 ms |
-| Packed (`packed: true`) + `compactIds: true` | 1 | 2,000 | 174,972 | 421.4 ms |
+| Unpacked, plain IDs (`compactIds: false`) | 2 | 4,000 | 490,006 | 673.5 ms |
+| Unpacked, default `compactIds: true` | 2 | 4,000 | 345,934 | 561.7 ms |
+| Packed (`packed: true`) + `compactIds: true` | 1 | 2,000 | 174,972 | 432.3 ms |
 
-Derived coalescing: 200 source writes across 20 partitions coalesced to 20 durable
-dirty markers; RAM estimator matched `2000` before reconciliation; bulk reconciliation
-of all 20 partitions took `11.9 ms`.
+Derived coalescing & bounded memory: 1,000 source writes across 200 partitions
+coalesced to 200 durable dirty markers; auto-compiled RAM estimator matched `10000`
+before reconciliation; partitioned RAM estimator stayed strictly capped at `64 / 64`
+tracked partitions; single-pass adaptive reconciliation drained all 200 partitions in
+`8` controller steps (`245.3 ms`).
 
 Limits: FoundationDB tests were skipped (no local `fdbserver` binary) and native
 SurrealKV build failed on this host's Cargo `1.83.0` (`block-buffer 0.12.2` requires
