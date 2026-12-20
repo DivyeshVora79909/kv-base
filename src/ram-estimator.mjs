@@ -1,13 +1,15 @@
 import { standardMonoids } from './monoids.mjs';
-import { fail } from './values.mjs';
+import { canonical, fail } from './values.mjs';
 
 const invalid = msg => fail('INVALID_ESTIMATOR', msg);
 
 /** Bounded, disposable RAM summary estimator for a derived index.
  * Separates pending changes into `activeBuffer` (new commits) and
  * `processingBuffer` (currently reconciling batch) so partial reconciliation
- * never discards concurrent updates. Tracks explicit hydration and uncertainty
- * state so unhydrated or post-eviction estimators never masquerade as exact.
+ * never discards concurrent updates. Supports revision/contribution-aware
+ * rebasing on `commitReconcile` to prevent double-counting concurrent writes,
+ * and tracks explicit hydration and boundedness flags so incomplete samples or
+ * unverified overlaps never advertise false certainty or tight bounds.
  */
 export function createRamEstimator({
   aggregates = {},
@@ -16,12 +18,14 @@ export function createRamEstimator({
   initialPersisted,
   hydrated = initialPersisted !== undefined,
   externalDirtyBaseline = 0,
+  unboundedUnknown = false,
 } = {}) {
   if (!Number.isSafeInteger(maxPendingEntries) || maxPendingEntries < 1)
     invalid('maxPendingEntries must be a positive integer');
   if (typeof hydrated !== 'boolean') invalid('hydrated must be a boolean');
   if (!Number.isSafeInteger(externalDirtyBaseline) || externalDirtyBaseline < 0)
     invalid('externalDirtyBaseline must be a nonnegative integer');
+  if (typeof unboundedUnknown !== 'boolean') invalid('unboundedUnknown must be a boolean');
 
   const compiled = Object.create(null);
   for (const [name, spec] of Object.entries(aggregates)) {
@@ -39,17 +43,19 @@ export function createRamEstimator({
   let persisted = initialPersisted ? structuredClone(initialPersisted) : emptySummary();
   let isHydrated = hydrated;
   let baselineExternalDirty = externalDirtyBaseline;
+  let isUnboundedUnknown = unboundedUnknown;
   let reconcileEpoch = 0;
-  const activeBuffer = new Map(); // sourceKey -> { oldContrib, newContrib, firstAt, existedBefore, existsAfter }
+  const activeBuffer = new Map(); // sourceKey -> { oldContrib, newContrib, firstAt, existedBefore, existsAfter, sourceDigest }
   let processingBuffer = new Map();
   let overflowCount = 0;
 
-  function observe(sourceKey, { oldContrib = null, newContrib = null, at = Date.now() } = {}) {
+  function observe(sourceKey, { oldContrib = null, newContrib = null, at = Date.now(), sourceDigest = null } = {}) {
     if (typeof sourceKey !== 'string' || !sourceKey.length) invalid('sourceKey must be a nonempty string');
     const existing = activeBuffer.get(sourceKey);
     if (existing) {
       existing.newContrib = newContrib ? structuredClone(newContrib) : null;
       existing.existsAfter = newContrib !== null;
+      existing.sourceDigest = sourceDigest;
       return { buffered: true, overflowed: false };
     }
     if (activeBuffer.size >= maxPendingEntries) {
@@ -62,6 +68,7 @@ export function createRamEstimator({
       existedBefore: oldContrib !== null,
       existsAfter: newContrib !== null,
       firstAt: Number(at),
+      sourceDigest,
     });
     return { buffered: true, overflowed: false };
   }
@@ -69,16 +76,23 @@ export function createRamEstimator({
   /** Hydrate the persisted baseline from durable storage (e.g. on creation or
    * after LRU eviction) without discarding concurrent `activeBuffer` or
    * `processingBuffer` entries. Ignores stale reads if `commitReconcile` ran.
+   * When `unboundedUnknown` is true (e.g. a dirty-marker sample hit its scan
+   * limit), bounds are reported as unbounded instead of advertising a fake cap.
    */
-  function hydrate(persistedSummary, { externalDirtyCount = 0, expectedEpoch } = {}) {
+  function hydrate(
+    persistedSummary,
+    { externalDirtyCount = 0, unboundedUnknown: unknownUnbounded = false, expectedEpoch } = {},
+  ) {
     if (!persistedSummary || !Number.isSafeInteger(persistedSummary.size) || persistedSummary.size < 0)
       invalid('Invalid persisted summary');
     if (!Number.isSafeInteger(externalDirtyCount) || externalDirtyCount < 0)
       invalid('externalDirtyCount must be a nonnegative integer');
+    if (typeof unknownUnbounded !== 'boolean') invalid('unboundedUnknown must be a boolean');
     if (expectedEpoch !== undefined && expectedEpoch !== reconcileEpoch) return false;
     persisted = structuredClone(persistedSummary);
     isHydrated = true;
     baselineExternalDirty = Math.max(baselineExternalDirty, externalDirtyCount);
+    if (unknownUnbounded) isUnboundedUnknown = true;
     return true;
   }
 
@@ -96,14 +110,56 @@ export function createRamEstimator({
   }
 
   /** Commit a partial or full reconciliation batch: update persisted summary and
-   * discard only processingBuffer, keeping all newer activeBuffer changes intact.
+   * discard `processingBuffer`. If `reconciledKeys` (`Map<key, { contributions,
+   * sourceDigest }>`) is provided, concurrent `activeBuffer` entries for
+   * reconciled keys are either dropped (if already absorbed into the committed
+   * reconciliation) or rebased onto the actually persisted contribution (if a
+   * later write superseded reconciliation) so changes are never double-counted.
+   * If overlapping keys exist without `reconciledKeys` proof, marks the
+   * estimator explicitly uncertain rather than advertising guaranteed bounds.
    */
-  function commitReconcile(newPersisted, { clearedOverflow = 0, clearedExternalDirty = 0 } = {}) {
+  function commitReconcile(
+    newPersisted,
+    { clearedOverflow = 0, clearedExternalDirty = 0, reconciledKeys } = {},
+  ) {
     if (!newPersisted || !Number.isSafeInteger(newPersisted.size) || newPersisted.size < 0)
       invalid('Invalid persisted summary');
     persisted = structuredClone(newPersisted);
     isHydrated = true;
     reconcileEpoch++;
+
+    if (reconciledKeys instanceof Map) {
+      for (const [key, persistedEntry] of reconciledKeys) {
+        const active = activeBuffer.get(key);
+        if (!active) continue;
+        const sameDigest =
+          persistedEntry.sourceDigest !== undefined &&
+          active.sourceDigest !== null &&
+          persistedEntry.sourceDigest === active.sourceDigest;
+        const sameContrib =
+          canonical(active.newContrib ?? null) === canonical(persistedEntry.contributions ?? null);
+        if (sameDigest || (persistedEntry.sourceDigest === undefined && sameContrib)) {
+          // Reconciliation already persisted this exact concurrent update -> drop from activeBuffer.
+          activeBuffer.delete(key);
+        } else {
+          // A newer write landed after reconciliation read -> rebase oldContrib to what was persisted.
+          active.oldContrib = persistedEntry.contributions
+            ? structuredClone(persistedEntry.contributions)
+            : null;
+          active.existedBefore = persistedEntry.contributions !== null;
+        }
+      }
+    } else {
+      // Without reconciledKeys proof, any key present in both processingBuffer
+      // and activeBuffer may already have been absorbed by reconciliation.
+      for (const key of processingBuffer.keys()) {
+        if (activeBuffer.has(key)) {
+          isUnboundedUnknown = true;
+          break;
+        }
+      }
+    }
+
     processingBuffer.clear();
     overflowCount = Math.max(0, overflowCount - clearedOverflow);
     baselineExternalDirty = Math.max(0, baselineExternalDirty - clearedExternalDirty);
@@ -128,10 +184,11 @@ export function createRamEstimator({
   }
 
   /** Disposable reset from durable persisted root summary after crash/restart. */
-  function reset(newPersisted, { externalDirtyCount = 0 } = {}) {
+  function reset(newPersisted, { externalDirtyCount = 0, unboundedUnknown: unknownUnbounded = false } = {}) {
     persisted = newPersisted ? structuredClone(newPersisted) : emptySummary();
     isHydrated = newPersisted !== undefined;
     baselineExternalDirty = externalDirtyCount;
+    isUnboundedUnknown = unknownUnbounded;
     reconcileEpoch++;
     activeBuffer.clear();
     processingBuffer.clear();
@@ -144,6 +201,7 @@ export function createRamEstimator({
 
   function clearExternalDirty() {
     baselineExternalDirty = 0;
+    isUnboundedUnknown = false;
   }
 
   function estimate({ externalDirtyCount = 0 } = {}) {
@@ -159,8 +217,9 @@ export function createRamEstimator({
     const totalExternalDirty = Math.max(externalDirtyCount, baselineExternalDirty);
     const unknownDirty = overflowCount + Math.max(0, totalExternalDirty - allPending.length);
     const estimatedSize = Math.max(0, persisted.size + sizeDelta);
-    const uncertain = !isHydrated || unknownDirty > 0;
-    const sizeBounds = isHydrated
+    const unknownDirtyBounded = isHydrated && !isUnboundedUnknown;
+    const uncertain = !isHydrated || isUnboundedUnknown || unknownDirty > 0;
+    const sizeBounds = unknownDirtyBounded
       ? {
           lower: Math.max(0, estimatedSize - unknownDirty),
           upper: estimatedSize + unknownDirty,
@@ -190,7 +249,7 @@ export function createRamEstimator({
         estimatedAggregates[name] = base;
       }
       if (typeof m.bounds === 'function') {
-        aggregateBounds[name] = isHydrated
+        aggregateBounds[name] = unknownDirtyBounded
           ? m.bounds(estimatedAggregates[name], unknownDirty)
           : { exact: false, lower: null, upper: null };
       }
@@ -199,6 +258,7 @@ export function createRamEstimator({
     return {
       hydrated: isHydrated,
       uncertain,
+      unknownDirtyBounded,
       persisted: structuredClone(persisted),
       estimated: { size: estimatedSize, aggregates: estimatedAggregates },
       bounds: { size: sizeBounds, aggregates: aggregateBounds },

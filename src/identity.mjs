@@ -252,8 +252,12 @@ export function createIdentity(configuration) {
         return pack({ status: 'denied' }, binding);
       }
       const issued = await issueSessionInTransaction(tx, request.actor);
-      const sessionHook = options.onSessionInTransaction ?? onLoginInTransaction;
-      if (sessionHook) await sessionHook(tx, request.actor, time);
+      // Run any per-call hook first, then ALWAYS run the mandatory configured
+      // login hook so a per-call hook can never shadow or bypass enforcement.
+      if (options.onSessionInTransaction && options.onSessionInTransaction !== onLoginInTransaction) {
+        await options.onSessionInTransaction(tx, request.actor, time);
+      }
+      if (onLoginInTransaction) await onLoginInTransaction(tx, request.actor, time);
       await tx.delete(failureKey(request.actor)); return pack({ status: 'ok', ...issued }, binding);
     }, { receipt: { id: operation, digest }, verifyReplay: async (tx, row) => {
       const original = unpack(row.result, binding);

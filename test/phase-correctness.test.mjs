@@ -671,3 +671,271 @@ test('F. Unified auth enforcement: direct identity.login and failed OTP attempts
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('G. Concurrent estimator reconciliation never double-counts absorbed updates and flags unbounded dirty samples', async () => {
+  // 1. Unit-level exact rebase proof for the exact 100 -> 110 -> 120 race scenario:
+  const { createRamEstimator } = await import('../src/ram-estimator.mjs');
+  const est = createRamEstimator({
+    aggregates: { total: 'sum' },
+    initialPersisted: { size: 1, aggregates: { total: 100n } },
+  });
+  // Step 1: source increases 100 -> 110
+  est.observe('k1', { oldContrib: { total: 100n }, newContrib: { total: 110n }, sourceDigest: 'd110' });
+  assert.equal(est.estimate().estimated.aggregates.total, 110n);
+  // Step 2: reconciliation begins processing k1
+  est.beginReconcile(['k1']);
+  // Step 3: concurrent tx increases source 110 -> 120 while reconciliation is in flight
+  est.observe('k1', { oldContrib: { total: 110n }, newContrib: { total: 120n }, sourceDigest: 'd120' });
+  // Step 4: reconciliation reads latest source and persists 120 (digest d120)
+  est.commitReconcile(
+    { size: 1, aggregates: { total: 120n } },
+    { reconciledKeys: new Map([['k1', { contributions: { total: 120n }, sourceDigest: 'd120' }]]) },
+  );
+  // Step 5: activeBuffer entry was already absorbed -> MUST report 120 (NOT 130!) and pendingCount=0
+  const snap = est.estimate();
+  assert.equal(snap.estimated.aggregates.total, 120n);
+  assert.equal(snap.activeCount, 0);
+  assert.equal(snap.uncertain, false);
+
+  // Also test the case where an even newer write (130) landed AFTER reconciliation persisted 120:
+  est.observe('k1', { oldContrib: { total: 120n }, newContrib: { total: 125n }, sourceDigest: 'd125' });
+  est.beginReconcile(['k1']);
+  est.observe('k1', { oldContrib: { total: 125n }, newContrib: { total: 130n }, sourceDigest: 'd130' });
+  est.commitReconcile(
+    { size: 1, aggregates: { total: 125n } },
+    { reconciledKeys: new Map([['k1', { contributions: { total: 125n }, sourceDigest: 'd125' }]]) },
+  );
+  const snapRebased = est.estimate();
+  assert.equal(snapRebased.estimated.aggregates.total, 130n);
+  assert.equal(snapRebased.activeCount, 1);
+
+  // 2. Truncated dirty-marker sample (> 64 unbuffered dirty markers) MUST report unknownDirtyBounded=false & upper=null
+  const dir = mkdtempSync(join(tmpdir(), 'kv-base-unbounded-'));
+  const store = openSqliteStore(join(dir, 'unbounded.sqlite'));
+  const catalog = prepareCatalog(makeInvoiceDef());
+  const defs = [
+    {
+      id: 'totals',
+      consistency: 'eventual',
+      source: { kind: 'index', index: invoiceIdx },
+      partitionFields: [],
+      orderFields: ['total'],
+      roles: { total: 'integer' },
+      inputs: { total: 'integer' },
+      aggregates: { grand: { monoid: 'sum', input: 'total' } },
+      projection: {
+        partition: [],
+        order: [{ aggregate: 'total' }],
+        inputs: { total: { aggregate: 'total' } },
+      },
+    },
+  ];
+  try {
+    const writerDerived = createDerivedRuntime({ store, catalog, definitions: defs });
+    const engine = createEngine({ store, catalog, tenant: 'T1', derived: writerDerived });
+    // Create 80 distinct dirty partitions without reconciling
+    const batch = [];
+    for (let i = 0; i < 80; i++) {
+      batch.push(
+        put({ id: `u${i}`, tenant: 'T1', owner: 'u1', model: 'Invoice', createdAt: String(i), data: { group: `ug${i}`, at: '1', amount: '10' } }),
+      );
+    }
+    await engine.mutate(batch);
+
+    // Cold-start runtime samples at most 64 -> sees truncation -> MUST report unknownDirtyBounded:false and bounds.size.upper:null
+    const coldDerived = createDerivedRuntime({ store, catalog, definitions: defs });
+    const coldEst = await coldDerived.readEstimate('totals');
+    assert.equal(coldEst.hydrated, true);
+    assert.equal(coldEst.uncertain, true);
+    assert.equal(coldEst.unknownDirtyBounded, false);
+    assert.equal(coldEst.bounds.size.upper, null);
+
+    // After full reconciliation, persisted aggregate matches independent source sum (800n)
+    await coldDerived.reconcileAll();
+    assert.equal((await coldDerived.readSummary('totals')).aggregates.grand, 800n);
+  } finally {
+    await store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('H. Strict subscribeFields enforcement rejects undeclared aggregate reads; mandatory onLoginInTransaction cannot be bypassed by per-call hook', async () => {
+  // 1. JS project() with explicit subscribeFields=['minimum'] that tries to read aggregates.total MUST fail fast
+  const mem = createMemoryStore();
+  const invCatalog = prepareCatalog(makeInvoiceDef());
+  const strictDerived = createDerivedRuntime({
+    store: mem,
+    catalog: invCatalog,
+    definitions: [
+      {
+        id: 'strict_check',
+        consistency: 'transactional',
+        source: { kind: 'index', index: invoiceIdx },
+        subscribeFields: ['minimum'],
+        partitionFields: [],
+        orderFields: ['val'],
+        roles: { val: 'integer' },
+        inputs: { val: 'integer' },
+        aggregates: { sum: { monoid: 'sum', input: 'val' } },
+        project: ({ aggregates }) => ({
+          partition: [],
+          order: [aggregates.total], // Undeclared!
+          inputs: { val: aggregates.total },
+        }),
+      },
+    ],
+  });
+  const invEngine = createEngine({ store: mem, catalog: invCatalog, tenant: 'T1', derived: strictDerived });
+  await assert.rejects(
+    invEngine.mutate([
+      put({ id: 'i1', tenant: 'T1', owner: 'u1', model: 'Invoice', createdAt: '1', data: { group: 'g1', at: '10', amount: '50' } }),
+    ]),
+    { code: 'INVALID_DERIVED' },
+  );
+
+  // 2. Mandatory onLoginInTransaction on createIdentity CANNOT be shadowed by passing options.onSessionInTransaction
+  const dir = mkdtempSync(join(tmpdir(), 'kv-base-hook-'));
+  const store = openSqliteStore(join(dir, 'hook.sqlite'));
+  const tenant = 'T_HOOK';
+  const keyring = createKeyring({ activeKey: 'k1', keys: { k1: randomBytes(32) } });
+  const catalog = prepareCatalog({ name: 'hook-check', version: '1', models: effectModels(messagingOperations) });
+  const engine = createEngine({ store, catalog, tenant });
+  let authChannel;
+  const identity = createIdentity({
+    engine,
+    keyring,
+    getRestoreFence: () => 'fence-hook',
+    clock: () => 70000,
+    passwordPolicy: { N: 1024, maxN: 1024 },
+    onLoginInTransaction: (tx, actor, time) => authChannel.enforceLoginInTransaction(tx, actor, time),
+  });
+  authChannel = createAuthChannel({ store, tenant, identity, clock: () => 70000 });
+  try {
+    await identity.initialize({
+      policy: {
+        tenant,
+        principals: [
+          { id: tenant, kind: 'tenant', parents: [], active: true, grants: { resources: {}, admin: false } },
+          { id: 'admin', kind: 'user', parents: [tenant], active: true, grants: { resources: {}, admin: true } },
+        ],
+      },
+      credentials: [{ actor: 'admin', password: 'correct-horse-battery' }],
+    });
+    // Passing a no-op per-call onSessionInTransaction MUST NOT bypass mandatory verified-contact check!
+    await assert.rejects(
+      identity.login(
+        { actor: 'admin', password: 'correct-horse-battery', operationId: 'bypass-attempt' },
+        { onSessionInTransaction: async () => {} },
+      ),
+      { code: 'UNAUTHENTICATED' },
+    );
+    // Once verified, loginForActor records exactly 1 LoginEvent (not duplicated by both hooks!)
+    await authChannel.registerIdentity({
+      actor: 'admin',
+      kind: 'email',
+      identifier: 'admin@hook.example',
+      trustedBootstrap: true,
+    });
+    await authChannel.loginForActor({
+      actor: 'admin',
+      password: 'correct-horse-battery',
+      operationId: 'ok-once',
+    });
+    assert.equal((await authChannel.loginAnalytics({ actor: 'admin' })).total, 1n);
+  } finally {
+    await store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('I. Sustained concurrent mutations + adaptive reconciliation match independent source oracle with bounded RAM', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kv-base-stress-'));
+  const store = openSqliteStore(join(dir, 'stress.sqlite'));
+  const catalog = prepareCatalog(makeInvoiceDef());
+  const derived = createDerivedRuntime({
+    store,
+    catalog,
+    maxEstimatorPartitions: 16,
+    definitions: [
+      {
+        id: 'by_tenant',
+        consistency: 'eventual',
+        shards: 4,
+        source: { kind: 'index', index: invoiceIdx },
+        partitionFields: ['tenant'],
+        orderFields: ['total'],
+        roles: { tenant: 'id', total: 'integer' },
+        inputs: { total: 'integer' },
+        aggregates: { grand: { monoid: 'sum', input: 'total' } },
+        projection: {
+          partition: [{ tenant: true }],
+          order: [{ aggregate: 'total' }],
+          inputs: { total: { aggregate: 'total' } },
+        },
+      },
+      {
+        id: 'per_group',
+        consistency: 'eventual',
+        shards: 4,
+        source: { kind: 'index', index: invoiceIdx },
+        partitionFields: ['tenant', 'group'],
+        orderFields: ['total'],
+        roles: { tenant: 'id', group: 'id', total: 'integer' },
+        inputs: { total: 'integer' },
+        aggregates: { grand: { monoid: 'sum', input: 'total' } },
+        projection: {
+          partition: [{ tenant: true }, { partition: 0 }],
+          order: [{ aggregate: 'total' }],
+          inputs: { total: { aggregate: 'total' } },
+        },
+      },
+    ],
+  });
+
+  try {
+    const tenants = ['T0', 'T1', 'T2', 'T3'];
+    const engines = Object.fromEntries(tenants.map(t => [t, createEngine({ store, catalog, tenant: t, derived })]));
+    const oracleTotals = new Map(tenants.map(t => [t, 0n]));
+
+    // Start background adaptive reconciler running concurrently with foreground writes
+    derived.startReconciler({ intervalMs: 5 });
+
+    // 4 tenants × 30 concurrent batches of mutations across 24 distinct groups each
+    await Promise.all(
+      tenants.map(async (t, tIdx) => {
+        for (let round = 0; round < 20; round++) {
+          const grp = `g${(round + tIdx * 3) % 24}`;
+          const amount = BigInt((round + 1) * (tIdx + 1));
+          oracleTotals.set(t, oracleTotals.get(t) + amount);
+          await engines[t].mutate([
+            put({
+              id: `rec_${t}_${round}`,
+              tenant: t,
+              owner: 'u1',
+              model: 'Invoice',
+              createdAt: String(round + 1),
+              data: { group: grp, at: String(round + 1), amount: String(amount) },
+            }),
+          ]);
+        }
+      }),
+    );
+
+    await derived.stopReconciler();
+    await derived.reconcileAll();
+
+    // Verify bounded estimator partition cap was never exceeded
+    assert.ok(derived.estimatorStats('per_group').trackedPartitions <= 16);
+
+    // Independently verify every tenant's persisted derived total matches the source oracle
+    for (const t of tenants) {
+      const summary = await derived.readSummary('by_tenant', [t]);
+      assert.equal(summary.aggregates.grand, oracleTotals.get(t));
+      await engines[t].check();
+    }
+  } finally {
+    await derived.stopReconciler();
+    await store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

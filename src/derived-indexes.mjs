@@ -6,7 +6,7 @@ import { standardMonoids } from './monoids.mjs';
 import { rootKey, packedRootKey } from './keys.mjs';
 import { partitionEdits, treeAggregate, treeSelect } from './tree.mjs';
 import { treeReadWindow } from './read-window.mjs';
-import { assertJson, canonical, decodeDomain, fail, freezeDeep } from './values.mjs';
+import { assertJson, canonical, decodeDomain, fail, fingerprint, freezeDeep } from './values.mjs';
 import { createReconciliationController } from './feedback-controller.mjs';
 import { createRamEstimator } from './ram-estimator.mjs';
 
@@ -267,6 +267,7 @@ export function createDerivedRuntime({
       upstreamBits,
       subscribeFields,
       subscribedMask,
+      strictFieldAccess: def.projection === undefined && def.subscribeFields !== undefined,
       project: projectFn,
     });
     byId.set(id, spec);
@@ -305,15 +306,56 @@ export function createDerivedRuntime({
     `${readyPrefix(derivedId, shard)}${padTime(firstDirtyAt)}/${srcKey}`;
   const contribKey = (derivedId, srcKey) => `${namespace}/contrib/${derivedId}/${srcKey}`;
 
-  function projectToOccurrence(spec, srcKey, sourceScope, header) {
+function headerDigest(header) {
+  return header ? fingerprint({ size: header.size, aggregates: header.aggregates }) : null;
+}
+
+function projectToOccurrence(spec, srcKey, sourceScope, header) {
     if (!header) return null;
-    const projected = spec.project({
-      tenant: sourceScope.tenant,
-      partition: sourceScope.partition,
-      size: header.size,
-      aggregates: header.aggregates,
-      sourceKey: srcKey,
-    });
+    // When explicit subscribeFields are declared on a JS `project` function,
+    // expose ONLY those declared summary fields so undeclared field reads fail
+    // fast instead of silently drifting out of sync.
+    const allowedAggs = Object.create(null);
+    const hasSize = spec.subscribeFields.includes('size');
+    for (const field of spec.subscribeFields) {
+      if (field === 'size') continue;
+      if (own(header.aggregates, field)) allowedAggs[field] = header.aggregates[field];
+    }
+    const guardedAggs = spec.strictFieldAccess
+      ? new Proxy(allowedAggs, {
+          get(target, prop, receiver) {
+            if (typeof prop === 'string' && !own(target, prop) && own(spec.upstreamBits, prop)) {
+              invalid(
+                `Derived index ${spec.id} project() read undeclared aggregate "${prop}" (subscribeFields: [${spec.subscribeFields.join(', ')}])`,
+              );
+            }
+            return Reflect.get(target, prop, receiver);
+          },
+        })
+      : header.aggregates;
+    const input = spec.strictFieldAccess
+      ? {
+          tenant: sourceScope.tenant,
+          partition: sourceScope.partition,
+          get size() {
+            if (!hasSize) {
+              invalid(
+                `Derived index ${spec.id} project() read undeclared field "size" (subscribeFields: [${spec.subscribeFields.join(', ')}])`,
+              );
+            }
+            return header.size;
+          },
+          aggregates: guardedAggs,
+          sourceKey: srcKey,
+        }
+      : {
+          tenant: sourceScope.tenant,
+          partition: sourceScope.partition,
+          size: header.size,
+          aggregates: header.aggregates,
+          sourceKey: srcKey,
+        };
+    const projected = spec.project(input);
     if (!projected) return null;
     const partition = decodeDomain(spec.contract.partition, projected.partition ?? []);
     const order = decodeDomain(spec.contract.order, projected.order);
@@ -363,11 +405,28 @@ export function createDerivedRuntime({
     const edits = partitionEdits(derivedCatalog, new Map());
     const touchedPartitions = new Map();
     const beforeHeaders = new Map();
+    const persistedByPartition = new Map(); // pKey -> Map<srcKey, { contributions, sourceDigest }>
+
+    const recordPersisted = (pKey, srcKey, contributions, sourceDigest) => {
+      let map = persistedByPartition.get(pKey);
+      if (!map) {
+        map = new Map();
+        persistedByPartition.set(pKey, map);
+      }
+      map.set(srcKey, { contributions, sourceDigest });
+    };
 
     for (const { srcKey, sourceScope, header } of items) {
       const cKey = contribKey(spec.id, srcKey);
       const oldOcc = await tx.get(cKey);
       const newOcc = projectToOccurrence(spec, srcKey, sourceScope, header);
+      const digest = headerDigest(header);
+      if (oldOcc && (!newOcc || canonical(oldOcc.partition) !== canonical(newOcc.partition))) {
+        recordPersisted(canonical(oldOcc.partition), srcKey, null, digest);
+      }
+      if (newOcc) {
+        recordPersisted(canonical(newOcc.partition), srcKey, newOcc.contributions, digest);
+      }
       if (canonical(oldOcc ?? null) === canonical(newOcc ?? null)) continue;
 
       for (const occ of [oldOcc, newOcc]) {
@@ -384,7 +443,7 @@ export function createDerivedRuntime({
       else await tx.delete(cKey);
     }
 
-    if (!touchedPartitions.size) return [];
+    if (!touchedPartitions.size) return { changes: [], persistedByPartition };
     await edits.apply(tx);
 
     // Propagate to downstream derived indexes (multi-level acyclic propagation)
@@ -407,7 +466,7 @@ export function createDerivedRuntime({
         }
       }
     }
-    return changedResults;
+    return { changes: changedResults, persistedByPartition };
   }
 
   // Auto-compiled bounded RAM estimators per (derivedId, partitionKey) for all
@@ -508,27 +567,34 @@ export function createDerivedRuntime({
       if (unbufferedByDerived.has(derivedId)) continue;
       const evictedDirty = dirtyEvictedByDerived.get(derivedId) ?? 0;
       if (evictedDirty > 0 && !checkDurableDirty) {
-        unbufferedByDerived.set(derivedId, evictedDirty);
+        unbufferedByDerived.set(derivedId, { count: evictedDirty, unbounded: true });
         continue;
       }
       if (!checkDurableDirty && coldStartChecked.has(derivedId)) {
-        unbufferedByDerived.set(derivedId, evictedDirty);
+        unbufferedByDerived.set(derivedId, { count: evictedDirty, unbounded: evictedDirty > 0 });
         continue;
       }
       coldStartChecked.add(derivedId);
-      const dirtySample = await discoverDirty(derivedId, { limit: Math.min(64, maxPendingPerPartition + 1) });
+      const sampleLimit = Math.min(64, maxPendingPerPartition) + 1;
+      const dirtySample = await discoverDirty(derivedId, { limit: sampleLimit });
+      const truncated = dirtySample.length >= sampleLimit;
       let unbuffered = 0;
       for (const d of dirtySample) {
         if (!isKeyBuffered(derivedId, d.srcKey)) unbuffered++;
       }
-      unbufferedByDerived.set(derivedId, Math.max(unbuffered, evictedDirty));
+      unbufferedByDerived.set(derivedId, {
+        count: Math.max(unbuffered, evictedDirty),
+        unbounded: truncated || evictedDirty > 0,
+      });
     }
 
     for (let i = 0; i < items.length; i++) {
       const { derivedId, est } = items[i];
       const spec = byId.get(derivedId);
+      const info = unbufferedByDerived.get(derivedId) ?? { count: 0, unbounded: false };
       est.hydrate(summaryFromHeader(spec, headers[i]), {
-        externalDirtyCount: unbufferedByDerived.get(derivedId) ?? 0,
+        externalDirtyCount: info.count,
+        unboundedUnknown: info.unbounded,
         expectedEpoch: epochs[i],
       });
     }
@@ -554,12 +620,14 @@ export function createDerivedRuntime({
       const oldPartKey = oldOcc ? canonical(oldOcc.partition) : null;
       const newPartKey = newOcc ? canonical(newOcc.partition) : null;
       const at = Number(clock());
+      const digest = headerDigest(item.afterHeader);
       if (oldOcc && oldPartKey !== newPartKey) {
         const est = getPartitionEstimator(spec.id, oldOcc.partition);
         est.observe(item.srcKey, {
           oldContrib: oldOcc.contributions,
           newContrib: null,
           at,
+          sourceDigest: digest,
         });
         if (!est.isHydrated()) {
           toHydrate.set(`${spec.id}:${oldPartKey}`, { derivedId: spec.id, partition: oldOcc.partition, est });
@@ -571,6 +639,7 @@ export function createDerivedRuntime({
           oldContrib: oldPartKey === newPartKey && oldOcc ? oldOcc.contributions : null,
           newContrib: newOcc.contributions,
           at,
+          sourceDigest: digest,
         });
         if (!est.isHydrated()) {
           toHydrate.set(`${spec.id}:${newPartKey}`, { derivedId: spec.id, partition: newOcc.partition, est });
@@ -786,12 +855,12 @@ export function createDerivedRuntime({
         }
         items.push({ srcKey: marker.srcKey, sourceScope: marker.sourceScope, header });
       }
-      const changes = await applyDerivedBatchInTx(tx, spec, items);
+      const { changes, persistedByPartition } = await applyDerivedBatchInTx(tx, spec, items);
       for (const { candidate, marker } of active) {
         await tx.delete(candidate.pendingKey);
         await tx.delete(readyKey(derivedId, candidate.shard, marker.firstDirtyAt, marker.srcKey));
       }
-      return { processed: active.length, changes };
+      return { processed: active.length, changes, persistedByPartition };
     });
 
     const more = await discoverDirty(derivedId, { limit: 1 });
@@ -912,8 +981,11 @@ export function createDerivedRuntime({
       const spec = byId.get(top.id);
       const identityAgg = () =>
         Object.fromEntries(Object.entries(spec.contract.aggregates).map(([k, a]) => [k, a.implementation.identity()]));
-      // Synchronize each touched partition's auto-compiled RAM estimator
+      // Synchronize each touched partition's auto-compiled RAM estimator with
+      // revision-aware rebasing so concurrent updates already absorbed by
+      // reconciliation are never double-counted.
       for (const change of res.changes) {
+        const pKey = canonical(change.partition);
         const est = getPartitionEstimator(top.id, change.partition);
         if (est) {
           est.commitReconcile(
@@ -921,7 +993,10 @@ export function createDerivedRuntime({
               size: change.after?.size ?? 0,
               aggregates: change.after?.aggregates ?? identityAgg(),
             },
-            { clearedExternalDirty: res.remaining ? res.processed : Number.MAX_SAFE_INTEGER },
+            {
+              clearedExternalDirty: res.remaining ? res.processed : Number.MAX_SAFE_INTEGER,
+              reconciledKeys: res.persistedByPartition?.get(pKey) ?? new Map(),
+            },
           );
         }
       }
@@ -930,14 +1005,18 @@ export function createDerivedRuntime({
         const touchedKeys = new Set(res.changes.map(c => canonical(c.partition)));
         for (const [pKey, est] of partMap) {
           if (!touchedKeys.has(pKey) && est.estimate().processingCount > 0) {
-            est.commitReconcile(est.estimate().persisted);
+            est.commitReconcile(est.estimate().persisted, {
+              reconciledKeys: res.persistedByPartition?.get(pKey) ?? new Map(),
+            });
           }
         }
       }
       if (extEst && pickedKeys.length) {
         const targetPart = res.changes.length === 1 ? res.changes[0].partition : [];
         const persisted = await readSummary(top.id, targetPart);
-        extEst.commitReconcile(persisted);
+        extEst.commitReconcile(persisted, {
+          reconciledKeys: res.persistedByPartition?.get(canonical(targetPart)) ?? new Map(),
+        });
       }
       return { reconciled: true, derivedId: top.id, ...res, durationMs, controllerState: controller.state() };
     } catch (error) {

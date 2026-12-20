@@ -443,7 +443,10 @@ export function createAuthChannel({
     ]);
   }
 
+  const txRecordedEvents = new WeakSet();
+
   async function enforceLoginInTransaction(tx, actor, at, channel = 'password') {
+    if (txRecordedEvents.has(tx)) return;
     if (!(await hasVerifiedContactInTx(tx, actor)))
       denied('A verified email or phone identity is required');
     await recordLoginEventInTx(tx, {
@@ -453,6 +456,7 @@ export function createAuthChannel({
       outcome: 'ok',
       at,
     });
+    txRecordedEvents.add(tx);
   }
 
   /** Enforce mandatory verified contact, rolling rate limits and atomic

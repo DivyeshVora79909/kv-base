@@ -2108,22 +2108,31 @@ are measured local observations, not a general capacity or heap guarantee.
   Declares `eventual` or `transactional` derived indexes over source index summaries or other
   derived indexes, enforcing acyclicity at compilation. Dependency subscriptions are strictly
   deterministic: declarative `projection` specifications (`compileDeclarativeProjection`)
-  statically extract exact field dependencies; explicit `subscribeFields` are validated against
-  upstream summaries; and arbitrary JS `project` functions without explicit `subscribeFields`
-  conservatively subscribe to all upstream fields so conditional branches can never miss updates.
-  Field-level bitset masks (`computeChangedMask`) coalesce dirty markers (`dirty/pending` +
-  oldest-first `dirty/ready`) in the foreground transaction. `discoverDirty` uses rotating
-  fair water-filling across all shards so a hot shard can never starve later shards.
-  Per-partition RAM estimators (`derived.estimate` / async `derived.readEstimate`) are
-  LRU-bounded (`maxEstimatorPartitions`), hydrate from durable persisted summaries in batched
-  point reads, and explicitly expose `hydrated` and `uncertain` flags when unhydrated or when
-  outstanding unbuffered dirty markers exist.
+  statically extract exact field dependencies; explicit `subscribeFields` on a JS `project`
+  function are enforced at runtime via a restricted summary view so reading any undeclared
+  summary field fails fast with `INVALID_DERIVED`; and arbitrary JS `project` functions
+  without explicit `subscribeFields` conservatively subscribe to all upstream fields so
+  conditional branches can never miss updates. **Trusted-function contract:** when using a
+  custom JS `project` function instead of declarative `projection`, the function must be pure
+  and callers must bump `projectionVersion` (or `version`) whenever external constants or
+  imported helpers referenced by `project` change, because function-source hashing alone cannot
+  observe closure or module-level changes. Field-level bitset masks (`computeChangedMask`)
+  coalesce dirty markers (`dirty/pending` + oldest-first `dirty/ready`) in the foreground
+  transaction. `discoverDirty` uses rotating fair water-filling across all shards so a hot
+  shard can never starve later shards. Per-partition RAM estimators (`derived.estimate` /
+  async `derived.readEstimate`) are LRU-bounded (`maxEstimatorPartitions`), hydrate from
+  durable persisted summaries in batched point reads, rebase concurrent `activeBuffer` updates
+  using committed `sourceDigest` / contribution proofs on `commitReconcile` so updates already
+  absorbed by reconciliation are never double-counted, and explicitly report `hydrated`,
+  `uncertain`, and `unknownDirtyBounded` (`bounds.size.upper: null` whenever dirty-marker
+  sampling was truncated or unverified).
 - **RAM estimators, adaptive controllers and reactive triggers**:
   `createRamEstimator` maintains bounded `activeBuffer` and `processingBuffer` overlays with
-  hydration epochs (`hydrate`), explicit `hydrated`/`uncertain` flags, and guaranteed bounds
-  across partial reconciliation, eviction and restarts. `createReconciliationController`
-  (AIMD budget, urgency priority, cost EMA) and `createExecutionController` (adaptive worker
-  sizing bounded by CPU/memory/failure rate) provide deterministic mathematical feedback loops.
+  hydration epochs (`hydrate`), revision-aware rebasing (`reconciledKeys`), explicit
+  `hydrated`/`uncertain`/`unknownDirtyBounded` flags, and conservative unbounded bounds
+  whenever unknown changes cannot be bounded. `createReconciliationController` (AIMD budget,
+  urgency priority, cost EMA) and `createExecutionController` (adaptive worker sizing bounded
+  by CPU/memory/failure rate) provide deterministic mathematical feedback loops.
   `createReactiveTriggers` evaluates declarative `when` conditions against RAM summaries and
   system metrics.
 - **Authoritative server-controlled state resources (`defineStateMachine`)**:

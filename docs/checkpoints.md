@@ -3,10 +3,11 @@
 ## Phases 1–6 architectural redesign (`redesign/v2`)
 
 **Verified locally on 2026-12-20** on branch `redesign/v2` (branched from `1a2b871`).
-Node `v26.12.0` ran `npm test` with **529 passing tests, 0 failures, 0 cancellations**
+Node `v26.12.0` ran `npm test` with **532 passing tests, 0 failures, 0 cancellations**
 (166 FoundationDB-only tests skipped because no local `fdbserver` binary is installed
-in this environment). Includes 32 new independent tests across Phases 1–6, unified
-end-to-end integration, and deterministic correctness hardening (`test/phase-correctness.test.mjs`):
+in this environment). Includes 35 new independent tests across Phases 1–6, unified
+end-to-end integration, deterministic correctness hardening, and concurrent SQLite
+reconciliation stress (`test/phase-correctness.test.mjs`):
 
 - **Phase 1 (`test/phase1-schema-identity.test.mjs`)**: origin vs. non-origin index
   declarations, participant allow-lists, 4th-element structural qualifiers, automatic
