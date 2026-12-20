@@ -7,6 +7,7 @@ import { partitionEdits, treeAggregate, treeSelect } from './tree.mjs';
 import { treeReadWindow } from './read-window.mjs';
 import { canonical, decodeDomain, fail, freezeDeep } from './values.mjs';
 import { createReconciliationController } from './feedback-controller.mjs';
+import { createRamEstimator } from './ram-estimator.mjs';
 
 const invalid = msg => fail('INVALID_DERIVED', msg);
 const padTime = ms => String(BigInt(ms)).padStart(20, '0');
@@ -55,14 +56,47 @@ function readSourceHeader(tx, catalog, scope) {
   return tx.get(rootKey(catalog, scope));
 }
 
+function inferSubscribedFields(projectFn, upstreamBits, contract) {
+  const accessed = new Set();
+  const dummyAgg = Object.create(null);
+  for (const [name, agg] of Object.entries(contract.aggregates)) {
+    const id = agg.implementation.identity();
+    dummyAgg[name] = id === null ? 0n : id;
+  }
+  const aggProxy = new Proxy(dummyAgg, {
+    get(target, prop, receiver) {
+      if (typeof prop === 'string' && Object.hasOwn(upstreamBits, prop)) accessed.add(prop);
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  const inputProxy = new Proxy(
+    { tenant: '__probe__', partition: contract.partition.map(d => (d === 'integer' ? 0n : d === 'boolean' ? false : 'probe')), size: 1, aggregates: aggProxy, sourceKey: 'probe' },
+    {
+      get(target, prop, receiver) {
+        if (prop === 'size') accessed.add('size');
+        return Reflect.get(target, prop, receiver);
+      },
+    },
+  );
+  try {
+    projectFn(inputProxy);
+  } catch {
+    return Object.keys(upstreamBits).filter(name => name !== '__exists');
+  }
+  return accessed.size > 0
+    ? [...accessed].sort()
+    : Object.keys(upstreamBits).filter(name => name !== '__exists');
+}
+
 /** Compile declarative derived indexes (indexes over index summaries) with
  * automatic field-level bitset subscriptions, acyclic graph enforcement,
- * durable coalesced dirty markers, and bulk AVL reconciliation.
+ * auto-compiled bounded per-partition RAM estimators, durable coalesced dirty
+ * markers, and single-pass bulk AVL reconciliation.
  */
 export function createDerivedRuntime({
   store,
   catalog,
-  definitions,
+  definitions = catalog?.derivedDefinitions,
   monoids = standardMonoids,
   validators = {},
   clock = Date.now,
@@ -90,8 +124,8 @@ export function createDerivedRuntime({
     if (!def.source || !['index', 'derived'].includes(def.source.kind))
       invalid(`Derived index ${def.id} requires source.kind "index" or "derived"`);
     if (typeof def.project !== 'function') invalid(`Derived index ${def.id} requires a pure project function`);
-    if (!Array.isArray(def.subscribeFields) || !def.subscribeFields.length)
-      invalid(`Derived index ${def.id} requires nonempty subscribeFields`);
+    if (def.subscribeFields !== undefined && (!Array.isArray(def.subscribeFields) || !def.subscribeFields.length))
+      invalid(`Derived index ${def.id} subscribeFields must be a nonempty array when specified`);
 
     const modelName = `Derived_${def.id}`;
     const partitionFields = def.partitionFields ?? [];
@@ -130,10 +164,11 @@ export function createDerivedRuntime({
     const index = resolveIndex(derivedCatalog, signature);
     const fieldBits = buildFieldBits(Object.keys(index.contract.aggregates));
 
-    let upstreamBits, sourceView;
+    let upstreamBits, sourceView, upstreamContract;
     if (def.source.kind === 'index') {
       const srcIdx = resolveIndex(catalog, def.source.index);
       sourceView = srcIdx.view;
+      upstreamContract = srcIdx.contract;
       if (!sourceFieldBits.has(sourceView)) {
         sourceFieldBits.set(sourceView, buildFieldBits(Object.keys(srcIdx.contract.aggregates)));
       }
@@ -142,11 +177,16 @@ export function createDerivedRuntime({
       if (!rawDefs.has(def.source.derivedId)) invalid(`Unknown upstream derived index ${def.source.derivedId}`);
       const parentDef = rawDefs.get(def.source.derivedId);
       const parentIdx = resolveIndex(derivedCatalog, [parentDef.modelName, parentDef.partitionFields, parentDef.orderFields]);
+      upstreamContract = parentIdx.contract;
       upstreamBits = buildFieldBits(Object.keys(parentIdx.contract.aggregates));
     }
 
+    // If subscribeFields is omitted, automatically infer the accessed summary fields
+    // via a read-only Proxy probe on `project` (falling back to all upstream fields).
+    const subscribeFields =
+      def.subscribeFields ?? inferSubscribedFields(def.project, upstreamBits, upstreamContract);
     let subscribedMask = upstreamBits.__exists;
-    for (const field of def.subscribeFields) {
+    for (const field of subscribeFields) {
       if (!Object.hasOwn(upstreamBits, field))
         invalid(`Derived index ${id} subscribes to unknown field ${field}`);
       subscribedMask |= upstreamBits[field];
@@ -163,6 +203,7 @@ export function createDerivedRuntime({
       contract: index.contract,
       fieldBits,
       upstreamBits,
+      subscribeFields,
       subscribedMask,
       project: def.project,
     });
@@ -307,6 +348,58 @@ export function createDerivedRuntime({
     return changedResults;
   }
 
+  // Auto-compiled bounded RAM estimators per (derivedId, partitionKey) for all
+  // eventual derived indexes — no manual estimator wiring or onChange glue needed.
+  const autoEstimators = new Map(); // derivedId -> Map<partitionKey, estimator>
+  for (const [id, spec] of byId) {
+    if (spec.consistency === 'eventual') autoEstimators.set(id, new Map());
+  }
+  function getPartitionEstimator(derivedId, partition = []) {
+    const byPart = autoEstimators.get(derivedId);
+    if (!byPart) return undefined;
+    const pKey = canonical(partition);
+    let est = byPart.get(pKey);
+    if (!est) {
+      const spec = byId.get(derivedId);
+      est = createRamEstimator({
+        aggregates: spec.contract.aggregates,
+        monoids,
+      });
+      byPart.set(pKey, est);
+    }
+    return est;
+  }
+
+  function observeForAutoEstimators(observed) {
+    for (const item of observed) {
+      const spec = byId.get(item.derivedId);
+      if (!spec || spec.consistency !== 'eventual') continue;
+      const oldOcc = projectToOccurrence(spec, item.srcKey, item.sourceScope, item.beforeHeader);
+      const newOcc = projectToOccurrence(spec, item.srcKey, item.sourceScope, item.afterHeader);
+      const oldPartKey = oldOcc ? canonical(oldOcc.partition) : null;
+      const newPartKey = newOcc ? canonical(newOcc.partition) : null;
+      const at = Number(clock());
+      if (oldOcc && oldPartKey !== newPartKey) {
+        getPartitionEstimator(spec.id, oldOcc.partition).observe(item.srcKey, {
+          oldContrib: oldOcc.contributions,
+          newContrib: null,
+          at,
+        });
+      }
+      if (newOcc) {
+        getPartitionEstimator(spec.id, newOcc.partition).observe(item.srcKey, {
+          oldContrib: oldPartKey === newPartKey && oldOcc ? oldOcc.contributions : null,
+          newContrib: newOcc.contributions,
+          at,
+        });
+      }
+    }
+  }
+
+  function estimate(derivedId, partition = []) {
+    const est = getPartitionEstimator(derivedId, partition);
+    return est ? est.estimate() : null;
+  }
   /** Record committed source-root transitions inside the same foreground transaction.
    * `transitions`: [{ tenant, view, partition, beforeHeader, afterHeader }]
    */
@@ -326,7 +419,7 @@ export function createDerivedRuntime({
           await applyDerivedBatchInTx(tx, spec, [{ srcKey, sourceScope: scope, header: afterHeader }]);
         } else {
           const wrote = await markDirty(tx, spec, srcKey, scope, mask);
-          marked.push({ derivedId: spec.id, srcKey, wrote, beforeHeader, afterHeader });
+          marked.push({ derivedId: spec.id, srcKey, sourceScope: scope, wrote, beforeHeader, afterHeader });
         }
       }
     }
@@ -355,7 +448,7 @@ export function createDerivedRuntime({
       observed = await recordSourceTransitions(tx, transitions);
       return res;
     });
-    if (onChange && observed.length) await onChange(observed);
+    if (observed.length) await notifyCommitted(observed);
     return result;
   }
 
@@ -388,10 +481,10 @@ export function createDerivedRuntime({
    * serializable transaction: verifies markers, reads current source headers,
    * bulk-updates the derived AVL, deletes processed markers, and propagates downstream.
    */
-  async function reconcileBatch(derivedId, { limit = 64 } = {}) {
+  async function reconcileBatch(derivedId, { limit = 64, candidates: preselected } = {}) {
     const spec = byId.get(derivedId);
     if (!spec) invalid(`Unknown derived index ${derivedId}`);
-    const candidates = await discoverDirty(derivedId, { limit });
+    const candidates = preselected ?? (await discoverDirty(derivedId, { limit }));
     if (!candidates.length) return { processed: 0, remaining: false, changes: [] };
 
     const outcome = await store.transact(async tx => {
@@ -477,9 +570,9 @@ export function createDerivedRuntime({
     reconcilerConfig = null;
 
   /** Execute one adaptive reconciliation step using the feedback controller:
-   * observes system metrics, scores candidate eventual derived indexes by
-   * urgency/age/backlog, reconciles the top candidate with its adaptive batch
-   * size, records duration EMA, and synchronizes any attached RAM estimator.
+   * discovers candidate dirty keys ONCE per derived index, scores by urgency/age/backlog,
+   * reconciles the exact selected batch in one serializable transaction, and synchronizes
+   * per-partition RAM estimators (both auto-compiled and any caller-supplied ones).
    */
   async function reconcileStep({
     controller = reconcilerConfig?.controller ?? createReconciliationController(),
@@ -491,27 +584,16 @@ export function createDerivedRuntime({
     controller.observeSystem(sys);
 
     const candidates = [];
+    const discoveredById = new Map();
     const nowMs = Number(clock());
     for (const id of topoOrder) {
       const spec = byId.get(id);
       if (spec.consistency !== 'eventual') continue;
       const policy = policies[id] ?? {};
-      const est = estimators[id];
-      if (est) {
-        const snap = est.estimate();
-        if (snap.pendingCount > 0) {
-          candidates.push({
-            id,
-            pending: snap.pendingCount,
-            oldestPendingAt: snap.oldestPendingAt ?? nowMs,
-            ...policy,
-          });
-          continue;
-        }
-      }
-      // Durable fallback check when RAM estimator is absent or empty
-      const sample = await discoverDirty(id, { limit: (policy.maxBatch ?? 64) + 1 });
+      const maxBatch = policy.maxBatch ?? 64;
+      const sample = await discoverDirty(id, { limit: maxBatch + 1 });
       if (sample.length > 0) {
+        discoveredById.set(id, sample);
         candidates.push({
           id,
           pending: sample.length,
@@ -525,22 +607,53 @@ export function createDerivedRuntime({
     if (!ranked.length) return { reconciled: false, processed: 0 };
 
     const top = ranked[0];
-    const est = estimators[top.id];
-    const pickedKeys = est ? (await discoverDirty(top.id, { limit: top.batchSize })).map(c => c.srcKey) : null;
-    if (est && pickedKeys?.length) est.beginReconcile(pickedKeys);
+    const batch = discoveredById.get(top.id).slice(0, top.batchSize);
+    const pickedKeys = batch.map(c => c.srcKey);
+    const extEst = estimators[top.id];
+    const partMap = autoEstimators.get(top.id);
+    if (extEst && pickedKeys.length) extEst.beginReconcile(pickedKeys);
+    if (partMap && pickedKeys.length) {
+      for (const est of partMap.values()) est.beginReconcile(pickedKeys);
+    }
 
     const t0 = performance.now();
     try {
-      const res = await reconcileBatch(top.id, { limit: top.batchSize });
+      const res = await reconcileBatch(top.id, { candidates: batch });
       const durationMs = performance.now() - t0;
       controller.recordBatch({ itemsProcessed: res.processed, durationMs });
-      if (est && pickedKeys?.length) {
-        const persisted = await readSummary(top.id);
-        est.commitReconcile(persisted);
+      const spec = byId.get(top.id);
+      const identityAgg = () =>
+        Object.fromEntries(Object.entries(spec.contract.aggregates).map(([k, a]) => [k, a.implementation.identity()]));
+      // Synchronize each touched partition's auto-compiled RAM estimator
+      for (const change of res.changes) {
+        const est = getPartitionEstimator(top.id, change.partition);
+        if (est) {
+          est.commitReconcile({
+            size: change.after?.size ?? 0,
+            aggregates: change.after?.aggregates ?? identityAgg(),
+          });
+        }
+      }
+      // Clear processing buffer for untouched partitions that held any picked keys
+      if (partMap) {
+        const touchedKeys = new Set(res.changes.map(c => canonical(c.partition)));
+        for (const [pKey, est] of partMap) {
+          if (!touchedKeys.has(pKey) && est.estimate().processingCount > 0) {
+            est.commitReconcile(est.estimate().persisted);
+          }
+        }
+      }
+      if (extEst && pickedKeys.length) {
+        const targetPart = res.changes.length === 1 ? res.changes[0].partition : [];
+        const persisted = await readSummary(top.id, targetPart);
+        extEst.commitReconcile(persisted);
       }
       return { reconciled: true, derivedId: top.id, ...res, durationMs, controllerState: controller.state() };
     } catch (error) {
-      if (est && pickedKeys?.length) est.abortReconcile();
+      if (extEst && pickedKeys.length) extEst.abortReconcile();
+      if (partMap) {
+        for (const est of partMap.values()) est.abortReconcile();
+      }
       throw error;
     }
   }
@@ -593,6 +706,7 @@ export function createDerivedRuntime({
   }
 
   async function notifyCommitted(observed) {
+    if (observed?.length) observeForAutoEstimators(observed);
     if (onChange && observed?.length) await onChange(observed);
     if (reconcilerActive && observed?.length && !reconcilerRunning) scheduleReconciler(1);
   }
@@ -610,6 +724,7 @@ export function createDerivedRuntime({
     reconcileStep,
     startReconciler,
     stopReconciler,
+    estimate,
     readSummary,
     readRange,
     selectRank,

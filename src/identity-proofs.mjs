@@ -17,8 +17,8 @@ const sameDigest = (a, b) => typeof a === 'string' && typeof b === 'string' && B
  * Recipient configuration, delivery principal, keys and worker callbacks are host
  * inputs. Begin/complete return no delivery payload or proof verifier. */
 export function createIdentityProofs(configuration) {
-  fields(configuration, ['engine', 'identity', 'keyring', 'getRestoreFence', 'custody', 'providers', 'deliveryContext', 'contacts', 'channels', 'clock', 'proofPolicy'], ['engine', 'identity', 'keyring', 'getRestoreFence', 'custody', 'providers', 'deliveryContext', 'contacts', 'channels']);
-  const { engine, identity, keyring, getRestoreFence, custody, providers, clock = Date.now } = configuration;
+  fields(configuration, ['engine', 'identity', 'keyring', 'getRestoreFence', 'custody', 'providers', 'deliveryContext', 'contacts', 'channels', 'clock', 'proofPolicy', 'authChannel'], ['engine', 'identity', 'keyring', 'getRestoreFence', 'custody', 'providers', 'deliveryContext', 'contacts', 'channels']);
+  const { engine, identity, keyring, getRestoreFence, custody, providers, authChannel, clock = Date.now } = configuration;
   if (!engine?.store?.capabilities?.durable || typeof identity?.inspectActorInTransaction !== 'function' || typeof identity?.issueSessionInTransaction !== 'function' || typeof identity?.authenticateInTransaction !== 'function' || typeof keyring?.digest !== 'function' || typeof keyring?.seal !== 'function' || typeof getRestoreFence !== 'function' || typeof clock !== 'function') fail('INVALID_PROOF', 'Durable identity and trusted custody configuration required');
   assertJson(configuration.deliveryContext); assertJson(configuration.contacts); assertJson(configuration.channels);
   const tenant = engine.tenant, catalog = engine.catalog, deliveryContext = cloneData(configuration.deliveryContext), contacts = cloneData(configuration.contacts), channels = cloneData(configuration.channels);
@@ -111,7 +111,16 @@ export function createIdentityProofs(configuration) {
       const row = await inspect(tx, request.proofId, incarnation); if (row.state !== 'open' || row.delivery !== 'delivered' || row.attempts >= policy.maxAttempts) denied();
       const candidate = keyring.digest(request.code, scope('proof-verifier', request.proofId, incarnation), row.keyId);
       if (!sameDigest(candidate, row.digest)) { row.attempts++; if (row.attempts >= policy.maxAttempts) row.state = 'locked'; await tx.set(proofKey(request.proofId), row); return pack({ status: 'denied' }, binding); }
-      const issued = await identity.issueSessionInTransaction(tx, row.actor); row.state = 'consumed'; await tx.set(proofKey(request.proofId), row); return pack({ status: 'ok', ...issued }, binding);
+      const issued = await identity.issueSessionInTransaction(tx, row.actor);
+      if (authChannel?.recordOtpSessionInTransaction) {
+        await authChannel.recordOtpSessionInTransaction(tx, {
+          actor: row.actor,
+          channel: row.channel,
+          contact: contacts[row.actor]?.[row.channel],
+          at: now(),
+        });
+      }
+      row.state = 'consumed'; await tx.set(proofKey(request.proofId), row); return pack({ status: 'ok', ...issued }, binding);
     }, { receipt: { id: operation, digest }, verifyReplay: async (tx, receipt) => { const original = unpack(receipt.result, binding); if (original.status === 'ok') await identity.authenticateInTransaction(tx, original.token); }, beforeCommit: commitFence(incarnation, options.beforeCommit), ...(options.afterCommit ? { afterCommit: options.afterCommit } : {}) });
     const original = unpack(result, binding); if (original.status !== 'ok') denied(); return { token: original.token, expiresAt: original.expiresAt };
   }

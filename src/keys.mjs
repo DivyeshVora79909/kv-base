@@ -1,4 +1,4 @@
-import { canonical, decodeDomain, fail } from './values.mjs';
+import { canonical, decodeDomain, fail, fingerprint } from './values.mjs';
 import { normalizeScope } from './index-declaration.mjs';
 
 // Binary tuple components stay valid UTF-8 so every adapter can use its
@@ -44,9 +44,11 @@ function scopeParts(catalog, scope) {
   decodeDomain('id', scope.tenant);
   return [scope.view, decodeDomain(view.contract.partition, scope.partition)];
 }
+// Compact deterministic 64-bit view tag: shortens physical root/node keys
+// without renumbering existing indexes when new models are added later.
 function viewPart(catalog, view) {
-  if (catalog.compactIds && catalog.physicalIds?.indexes?.[view] !== undefined) {
-    return part(BigInt(catalog.physicalIds.indexes[view]));
+  if (catalog.compactIds) {
+    return '\x08' + Buffer.from(fingerprint(view).slice(0, 16), 'hex').toString('base64url');
   }
   return part(view);
 }

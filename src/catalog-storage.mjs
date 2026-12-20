@@ -34,10 +34,8 @@ export function assignPhysicalIds(declaration, indexes, previous) {
 
 // Compare independently hashed declarations. An additional contributor changes
 // what a shared tree means, even if its original declaration has not changed.
-export function catalogManifest(declaration, indexes, versions, { compactIds = false, physicalIds } = {}) {
-  const storageId = compactIds
-    ? fingerprint([representationVersion, 'compact-ids-v1', declaration.name, declaration.version])
-    : fingerprint([representationVersion, declaration.name, declaration.version]);
+export function catalogManifest(declaration, indexes, versions, { compactIds = true } = {}) {
+  const storageId = fingerprint([representationVersion, declaration.name, declaration.version]);
   const entries = {},
     participants = new Map();
   function add(kind, id, definition) {
@@ -71,12 +69,8 @@ export function catalogManifest(declaration, indexes, versions, { compactIds = f
       contributors: [...(participants.get(id) ?? [])].sort(),
       ...(spec.participants ? { participants: spec.participants } : {}),
       ...(spec.packKey !== undefined ? { packKey: spec.packKey } : {}),
-      ...(compactIds && physicalIds ? { physicalId: physicalIds.indexes[id] } : {}),
+      ...(compactIds === false ? { compactIds: false } : {}),
     });
-  }
-  if (compactIds && physicalIds) {
-    for (const [id, pid] of Object.entries(physicalIds.models)) add('physical-model', id, pid);
-    for (const [id, pid] of Object.entries(physicalIds.indexes)) add('physical-index', id, pid);
   }
   for (const [kind, registry] of Object.entries(versions)) {
     for (const [id, value] of Object.entries(registry)) add(kind, id, value);

@@ -443,37 +443,42 @@ export function createAuthChannel({
     ]);
   }
 
-  /** Login by indexed email/phone + password.
-   * Re-verifies mandatory contact and records rate-limited AuthLoginEvent
-   * atomically inside the exact same transaction as session issuance.
+  /** Enforce mandatory verified contact, rolling rate limits and atomic
+   * AuthLoginEvent recording for an already-resolved actor (used by /v1/login
+   * so legacy username login can never bypass verified-contact enforcement).
    */
-  async function loginWithIdentifier({ kind, identifier, password, operationId }) {
-    const resolved = await resolveIdentifier({ kind, identifier });
-    if (!resolved) denied('Unknown authentication identifier');
-    const verified = await authEngine.read(tx => hasVerifiedContactInTx(tx, resolved.actor));
+  async function loginForActor({ actor, password, operationId, channel = 'password' }) {
+    decodeDomain('id', actor);
+    const verified = await authEngine.read(tx => hasVerifiedContactInTx(tx, actor));
     if (!verified) denied('A verified email or phone identity is required before login');
 
     const at = now();
     try {
       const session = await identity.login(
-        { actor: resolved.actor, password, operationId },
+        { actor, password, operationId },
         {
-          onSessionInTransaction: async (tx, actor, time) => {
-            if (!(await hasVerifiedContactInTx(tx, actor)))
+          onSessionInTransaction: async (tx, loggedInActor, time) => {
+            if (!(await hasVerifiedContactInTx(tx, loggedInActor)))
               denied('A verified email or phone identity is required');
-            await recordLoginEventInTx(tx, { actor, method: 'password', channel: kind, outcome: 'ok', at: time });
+            await recordLoginEventInTx(tx, {
+              actor: loggedInActor,
+              method: 'password',
+              channel,
+              outcome: 'ok',
+              at: time,
+            });
           },
         },
       );
-      return { ...session, actor: resolved.actor, method: 'password' };
+      return { ...session, actor, method: 'password' };
     } catch (error) {
       if (error.code === 'UNAUTHENTICATED') {
         try {
           await authEngine.transact(tx =>
             recordLoginEventInTx(tx, {
-              actor: resolved.actor,
+              actor,
               method: 'password',
-              channel: kind,
+              channel,
               outcome: 'denied',
               at,
             }),
@@ -484,6 +489,37 @@ export function createAuthChannel({
       }
       throw error;
     }
+  }
+
+  /** Login by indexed email/phone + password. */
+  async function loginWithIdentifier({ kind, identifier, password, operationId }) {
+    const resolved = await resolveIdentifier({ kind, identifier });
+    if (!resolved) denied('Unknown authentication identifier');
+    return loginForActor({ actor: resolved.actor, password, operationId, channel: kind });
+  }
+
+  /** Called inside an OTP proof completion transaction to record the rate-limited
+   * OTP AuthLoginEvent (and mark matching registered contact verified) atomically
+   * with session issuance.
+   */
+  async function recordOtpSessionInTransaction(tx, { actor, channel, contact, at }) {
+    const method = channel === 'phone' ? 'phone_otp' : 'email_otp';
+    if (contact) {
+      const norm = normalizeIdentifier(channel, contact);
+      const root = await readRoot(tx, catalog, {
+        tenant: authTenant,
+        index: AUTH_IDENTIFIERS_INDEX,
+        partition: [channel, norm],
+      });
+      if (root) {
+        const rec = await tx.get(sourceKey(authTenant, root.sourceId));
+        if (rec && rec.data.actor === actor && !rec.data.verified) {
+          const updated = { ...rec, data: { ...rec.data, verified: true, verifiedAt: String(at) } };
+          await mutateInTransaction(tx, catalog, authTenant, [{ type: 'put', record: updated }]);
+        }
+      }
+    }
+    await recordLoginEventInTx(tx, { actor, method, channel, outcome: 'ok', at });
   }
 
   /** Issue a bounded, expiring one-time cryptographic challenge for external passkey verification. */
@@ -618,7 +654,9 @@ export function createAuthChannel({
     verifyIdentityWithProof,
     resolveIdentifier,
     attachPasskey,
+    loginForActor,
     loginWithIdentifier,
+    recordOtpSessionInTransaction,
     beginPasskeyLogin,
     finishPasskeyLogin,
     loginAnalytics,

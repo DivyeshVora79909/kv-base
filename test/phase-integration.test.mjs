@@ -440,6 +440,15 @@ test('Unified integration: HTTP service serves authChannel identifier and passke
     assert.equal(qry.status, 200);
     assert.equal(qry.json.records[0].data.text, 'hello');
 
+    // Legacy /v1/login enforces verified-contact + atomic LoginEvent when authChannel is active
+    const legacyOk = await post('/v1/login', {
+      username: 'alice',
+      password: 'correct-horse-battery',
+      operationId: 'op-legacy-login',
+    });
+    assert.equal(legacyOk.status, 200);
+    assert.ok(legacyOk.json.token);
+
     // Identifier + password login over HTTP
     const idLogin = await post('/v1/auth/identifier/login', {
       kind: 'email',
@@ -449,8 +458,137 @@ test('Unified integration: HTTP service serves authChannel identifier and passke
     });
     assert.equal(idLogin.status, 200);
     assert.ok(idLogin.json.token);
+
+    // Analytics reflects all 3 logins (1 passkey + 1 legacy /v1/login + 1 identifier login)
+    const stats = await authChannel.loginAnalytics();
+    assert.equal(stats.total, 3n);
   } finally {
     await service.close();
+    await store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Unified integration: auto-compiled partitioned RAM estimators, subscribeFields inference, per-handler maxWorkers and tenant-host', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kv-base-th-'));
+  const store = openSqliteStore(join(dir, 'th.sqlite'));
+  const invoiceIdx = ['Invoice', ['group'], ['at']];
+  const catalog = prepareCatalog({
+    name: 'th-integ',
+    version: '1',
+    models: {
+      Invoice: {
+        access: true,
+        http: 'write',
+        schema: {
+          type: 'object',
+          properties: { group: { type: 'string' }, at: { type: 'string' }, amount: { type: 'string' } },
+          required: ['group', 'at', 'amount'],
+          additionalProperties: false,
+        },
+        indexes: [
+          {
+            version: '1',
+            partitionFields: ['group'],
+            orderFields: ['at'],
+            roles: { group: 'id', at: 'integer' },
+            inputs: { amount: 'integer', at: 'integer' },
+            aggregates: {
+              balance: { monoid: 'sum', input: 'amount' },
+              earliest: { monoid: 'min', input: 'at' },
+            },
+          },
+        ],
+        memberships: [
+          {
+            slot: 'main',
+            index: invoiceIdx,
+            partition: [{ field: 'group' }],
+            order: [{ field: 'at' }],
+            inputs: { amount: { field: 'amount' }, at: { field: 'at' } },
+            onMissing: 'reject',
+          },
+        ],
+      },
+    },
+  });
+
+  // Omit subscribeFields -> automatically inferred as ['balance'] from project()!
+  const derived = createDerivedRuntime({
+    store,
+    catalog,
+    definitions: [
+      {
+        id: 'by_tenant',
+        consistency: 'eventual',
+        source: { kind: 'index', index: invoiceIdx },
+        partitionFields: ['tenant'],
+        orderFields: ['balance'],
+        roles: { tenant: 'id', balance: 'integer' },
+        inputs: { balance: 'integer' },
+        aggregates: { total: { monoid: 'sum', input: 'balance' } },
+        project: ({ tenant, aggregates }) => ({
+          partition: [tenant],
+          order: [aggregates.balance],
+          inputs: { balance: aggregates.balance },
+        }),
+      },
+    ],
+  });
+  assert.deepEqual(derived.specs.by_tenant.subscribeFields, ['balance']);
+
+  try {
+    const e1 = createEngine({ store, catalog, tenant: 'T1', derived });
+    const e2 = createEngine({ store, catalog, tenant: 'T2', derived });
+    await e1.mutate([
+      put({ id: 'i1', tenant: 'T1', owner: 'u1', model: 'Invoice', createdAt: '1', data: { group: 'g1', at: '10', amount: '120' } }),
+    ]);
+    await e2.mutate([
+      put({ id: 'i2', tenant: 'T2', owner: 'u2', model: 'Invoice', createdAt: '1', data: { group: 'g2', at: '20', amount: '330' } }),
+    ]);
+
+    // Auto-compiled per-partition RAM estimators are populated without manual onChange!
+    assert.equal(derived.estimate('by_tenant', ['T1']).estimated.aggregates.total, 120n);
+    assert.equal(derived.estimate('by_tenant', ['T2']).estimated.aggregates.total, 330n);
+
+    // Single-pass adaptive reconcileStep reconciles and syncs both partitions
+    await derived.reconcileStep();
+    assert.equal((await derived.readSummary('by_tenant', ['T1'])).aggregates.total, 120n);
+    assert.equal((await derived.readSummary('by_tenant', ['T2'])).aggregates.total, 330n);
+    assert.equal(derived.estimate('by_tenant', ['T1']).pendingCount, 0);
+    assert.equal(derived.estimate('by_tenant', ['T2']).pendingCount, 0);
+
+    // Per-subscription maxWorkers: 1 restricts a serial handler even when maxWorkersPerGroup: 3 globally
+    let activeSerial = 0,
+      peakSerial = 0;
+    const scheduler = createRootScheduler({
+      concurrency: 4,
+      maxWorkersPerGroup: 3,
+      jobsPerWorker: 1,
+      clock: () => 100,
+      subscriptions: [
+        {
+          engine: e1,
+          index: invoiceIdx,
+          partition: ['g1'],
+          due: 'earliest',
+          resource: 'serial-inv',
+          maxWorkers: 1,
+          run: async () => {
+            activeSerial++;
+            peakSerial = Math.max(peakSerial, activeSerial);
+            await new Promise(r => setTimeout(r, 15));
+            activeSerial--;
+            return { outcomes: ['ok'] };
+          },
+        },
+      ],
+    });
+    await scheduler.dispatch();
+    assert.equal(peakSerial, 1);
+    await scheduler.stop();
+  } finally {
+    await derived.stopReconciler();
     await store.close();
     rmSync(dir, { recursive: true, force: true });
   }

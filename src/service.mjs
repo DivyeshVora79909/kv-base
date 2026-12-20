@@ -181,9 +181,20 @@ export function serviceHandler({ engine, identity, logins, authChannel, operatio
         case '/v1/login': {
           fields(input, ['username', 'password', 'operationId']);
           const actor = accounts.get(input.username);
-          // A fixed unknown identity still runs the password KDF without creating
-          // attacker-selected principal/failure namespaces.
-          result = await identity.login({ actor: actor ?? unknownActor, password: input.password, operationId: input.operationId }); break;
+          // When authChannel is active, enforce verified-contact, rate-limit and
+          // atomic LoginEvent checks on /v1/login as well (never bypass).
+          if (authChannel && actor) {
+            result = await authChannel.loginForActor({
+              actor,
+              password: input.password,
+              operationId: input.operationId,
+            });
+          } else {
+            // A fixed unknown identity still runs the password KDF without creating
+            // attacker-selected principal/failure namespaces.
+            result = await identity.login({ actor: actor ?? unknownActor, password: input.password, operationId: input.operationId });
+          }
+          break;
         }
         case '/v1/auth/identifier/login': {
           fields(input, ['kind', 'identifier', 'password', 'operationId']);

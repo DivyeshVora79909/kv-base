@@ -3,15 +3,17 @@
 ## Phases 1–6 architectural redesign (`redesign/v2`)
 
 **Verified locally on 2026-12-20** on branch `redesign/v2` (branched from `1a2b871`).
-Node `v26.12.0` ran `npm test` with **520 passing tests, 0 failures, 0 cancellations**
+Node `v26.12.0` ran `npm test` with **521 passing tests, 0 failures, 0 cancellations**
 (166 FoundationDB-only tests skipped because no local `fdbserver` binary is installed
-in this environment). Includes 23 new independent tests across Phases 1–6 and unified
+in this environment). Includes 24 new independent tests across Phases 1–6 and unified
 end-to-end integration:
 
 - **Phase 1 (`test/phase1-schema-identity.test.mjs`)**: origin vs. non-origin index
   declarations, participant allow-lists, 4th-element structural qualifiers, automatic
-  referential integrity coverage (`autoReverse` / `reverseSlot: 'auto'`), and compact
-  sequential physical IDs preserved across incremental catalog extensions.
+  referential integrity coverage (`autoReverse: true` by default; `reverseSlot: 'auto'`),
+  and deterministic compact physical index keys (`compactIds: true` by default, zero
+  renumbering on additive extensions) plus sequential `physicalIds` preserved across
+  catalog extensions.
 - **Phase 2 (`test/phase2-monoids-and-packing.test.mjs`, `test/monoids.test.mjs`)**:
   exact BigInt `variance`, `moments`, `mode`/`stringMode`, `createFrequencyMonoid`,
   `createStateMachineMonoid` (exhaustive 3-way associativity witnesses), and physically
@@ -21,9 +23,11 @@ end-to-end integration:
   share physical containers; unpacked storage remains the default.
 - **Phase 3 (`test/phase3-derived-indexes.test.mjs`)**: declarative derived indexes
   over index summaries (`eventual` and `transactional`), acyclic graph enforcement,
-  field-level bitset subscriptions, coalesced durable dirty markers preserving
-  `firstDirtyAt`, oldest-first prefix discovery, partial batch reconciliation, deletion
-  handling, multi-level propagation, and an automatic adaptive background reconciliation
+  automatic `subscribeFields` inference (via Proxy probe on `project`) + field-level
+  bitset subscriptions, coalesced durable dirty markers preserving `firstDirtyAt`,
+  single-pass oldest-first prefix discovery, partial batch reconciliation, deletion
+  handling, multi-level propagation, auto-compiled per-partition RAM estimators
+  synchronized per touched partition, and an automatic adaptive background reconciliation
   loop (`startReconciler` / `stopReconciler` / `reconcileStep`).
 - **Phase 4 (`test/phase4-estimators-and-controllers.test.mjs`)**: bounded two-buffer
   RAM summary estimators with partial-reconciliation preservation and overflow bounds,
@@ -38,17 +42,19 @@ end-to-end integration:
   committing transaction), external passkey verifier signed attestations
   (`signExternalPasskeyAttestation` / `passkeyVerifier`, keeping WebAuthn ceremony
   external), bounded challenge retention with expiry eviction (`maxPendingChallenges`),
-  single-transaction atomic `AuthLoginEvent` + rate-limit + session issuance, and
-  index-based login analytics.
+  single-transaction atomic `AuthLoginEvent` + rate-limit + session issuance across
+  `/v1/login`, `/v1/auth/identifier/login`, `/v1/auth/passkey/finish`, and OTP proofs
+  (`createIdentityProofs`), and index-based login analytics.
 - **Unified runtime integration (`test/phase-integration.test.mjs`)**: exercises
   `createEngine({ ..., derived })` auto-tracking ordinary `engine.mutate` writes into
-  transactional/eventual derived indexes and RAM estimators with rollback and SQLite
-  reopen recovery; `derived.startReconciler(...)` draining dirty markers automatically;
-  `createRootScheduler({ ..., maxWorkersPerGroup, executionController, reactiveTriggers })`
-  running parallel workers within one queue; `createService({ ..., authChannel })`
-  serving `/v1/auth/identifier/login`, `/v1/auth/passkey/begin`, and
-  `/v1/auth/passkey/finish` over HTTP; and `openSelfHosted` forwarding `derived`,
-  `authChannel`, and `schedulerOptions` with clean start/stop lifecycle.
+  transactional/eventual derived indexes and auto-compiled per-partition RAM estimators
+  with rollback and SQLite reopen recovery; `derived.startReconciler(...)` draining
+  dirty markers in a single pass; `createRootScheduler({ ..., maxWorkersPerGroup,
+  executionController, reactiveTriggers })` supporting parallel workers per queue and
+  per-subscription `maxWorkers` restrictions; `createService({ ..., authChannel })`
+  enforcing verified-contact checks on `/v1/login` alongside `/v1/auth/*`; and both
+  `openSelfHosted` and `createTenantHost` wiring `derived`, `authChannel`, and
+  scheduler controllers cleanly.
 
 ### Local SQLite measurements (`test/benchmarks/redesign-v2.mjs`)
 

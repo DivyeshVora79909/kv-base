@@ -226,8 +226,8 @@ test('Phase 1: automatic referential integrity coverage uses dedicated single-di
 
 test('Phase 1: compact physical IDs shrink keys and preserve existing IDs across incremental catalog extensions', async () => {
   const def1 = baseSchema();
-  const c1 = prepareCatalog(def1, { compactIds: true });
-  const cPlain = prepareCatalog(def1);
+  const c1 = prepareCatalog(def1);
+  const cPlain = prepareCatalog(def1, { compactIds: false });
 
   const sig = ['Invoice', ['invoice'], ['posted'], 'tax-only'];
   const kCompact = rootKey(c1, { tenant, index: sig, partition: ['inv1'] });

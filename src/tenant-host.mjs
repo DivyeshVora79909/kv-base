@@ -2,6 +2,8 @@ import { checkSharedQuotas } from './shared-quota.mjs';
 import { prepareCatalog, validateRecord } from './catalog.mjs';
 import { createEngine } from './lifecycle.mjs';
 import { createIdentity } from './identity.mjs';
+import { createAuthChannel } from './auth-channel.mjs';
+import { createDerivedRuntime } from './derived-indexes.mjs';
 import { createCredentialCustody, createEffectWorker, effectSubscriptions } from './effects.mjs';
 import { openObjectStore } from './objects.mjs';
 import { createWebhookInbox } from './webhooks.mjs';
@@ -50,6 +52,7 @@ export function createTenantHost({
   configure,
   clock = Date.now,
   scheduling = {},
+  derived: derivedConfig,
   maxIdleTenants = 128,
   sharedQuota,
   onError = () => {},
@@ -67,6 +70,13 @@ export function createTenantHost({
     scheduling.subscriptions
   )
     invalid();
+  const derivedRuntime = derivedConfig
+    ? typeof derivedConfig.recordSourceTransitions === 'function'
+      ? derivedConfig
+      : createDerivedRuntime({ store, catalog, clock, ...derivedConfig })
+    : catalog.derivedDefinitions?.length
+      ? createDerivedRuntime({ store, catalog, clock, definitions: catalog.derivedDefinitions })
+      : undefined;
   const tenants = new Map(),
     pending = new Set();
   let closing = false,
@@ -111,13 +121,14 @@ export function createTenantHost({
   }
 
   async function build(tenant) {
-    const engine = createEngine({ store, catalog, tenant });
+    const engine = createEngine({ store, catalog, tenant, ...(derivedRuntime ? { derived: derivedRuntime } : {}) });
     const config = await configure({ tenant, engine });
     const {
       keyring,
       getRestoreFence: readFence,
       passwordPolicy,
       logins,
+      authChannel: authChannelConfig,
       providers,
       webhooks,
       worker,
@@ -131,6 +142,11 @@ export function createTenantHost({
       return incarnation;
     };
     const identity = createIdentity({ engine, keyring, getRestoreFence, clock, passwordPolicy });
+    const authChannel = authChannelConfig
+      ? typeof authChannelConfig.loginWithIdentifier === 'function'
+        ? authChannelConfig
+        : createAuthChannel({ store, tenant, identity, clock, ...authChannelConfig })
+      : undefined;
     const objects =
       config.objects &&
       (await openObjectStore({
@@ -171,6 +187,7 @@ export function createTenantHost({
       ...http,
       engine,
       identity,
+      ...(authChannel ? { authChannel } : {}),
       objects,
       inbox,
       logins,
@@ -181,6 +198,7 @@ export function createTenantHost({
       tenant,
       engine,
       identity,
+      ...(authChannel ? { authChannel } : {}),
       custody,
       effects,
       inbox,
@@ -498,10 +516,14 @@ export function createTenantHost({
     started = true;
     try {
       const address = await listener.listen({ host, port });
+      if (derivedRuntime && derivedConfig?.reconciler !== false) {
+        derivedRuntime.startReconciler({ onError: report, ...(derivedConfig?.reconciler ?? {}) });
+      }
       if (reconcileMs === 0) void scheduler.reconcile();
       else scheduler.start({ reconcileMs, maxJobs });
       return address;
     } catch (error) {
+      await derivedRuntime?.stopReconciler?.();
       await listener.close();
       throw error;
     }
@@ -510,6 +532,7 @@ export function createTenantHost({
     closing = true;
     return (stopping ??= (async () => {
       await Promise.allSettled([...pending]);
+      await derivedRuntime?.stopReconciler?.();
       await listener.close();
       await scheduler.stop();
       for (const opening of tenants.values()) {
@@ -522,6 +545,7 @@ export function createTenantHost({
   }
   return Object.freeze({
     scheduler,
+    ...(derivedRuntime ? { derived: derivedRuntime } : {}),
     list,
     checkDirectory: () => admit(checkDirectory),
     checkSharedQuotas: () => admit(() => checkSharedQuotas(store)),

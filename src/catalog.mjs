@@ -43,21 +43,26 @@ function selector(model, value, expected, modelDefinitions, allowsType) {
 /** Compile immutable declarations and trusted implementation references once. */
 export function prepareCatalog(
   definition,
-  { monoids = standardMonoids, validators = {}, calculations = {}, previous, compactIds } = {},
+  { monoids = standardMonoids, validators = {}, calculations = {}, previous, compactIds, autoReverse, derivedIndexes } = {},
 ) {
   assertJson(definition);
   const { declaration, indexes } = lowerIndexes(definition);
   keysOnly(
     declaration,
-    ['name', 'version', 'contracts', 'views', 'models', 'calculations', 'dependencies', 'autoReverse', 'derivedIndexes'],
+    ['name', 'version', 'contracts', 'views', 'models', 'calculations', 'dependencies', 'autoReverse', 'compactIds'],
     'Catalog',
   );
   name(declaration.name, 'Catalog name');
   name(declaration.version, 'Catalog version');
   if (declaration.autoReverse !== undefined && typeof declaration.autoReverse !== 'boolean')
     fail('autoReverse must be a boolean');
+  if (declaration.compactIds !== undefined && typeof declaration.compactIds !== 'boolean')
+    fail('compactIds must be a boolean');
   if (compactIds !== undefined && typeof compactIds !== 'boolean') fail('compactIds must be a boolean');
-  const useCompactIds = compactIds ?? (previous?.compactIds === true);
+  if (autoReverse !== undefined && typeof autoReverse !== 'boolean') fail('autoReverse must be a boolean');
+  if (derivedIndexes !== undefined && !Array.isArray(derivedIndexes)) fail('derivedIndexes must be an array');
+  const useCompactIds = compactIds ?? declaration.compactIds ?? (previous ? previous.compactIds === true : true);
+  const useAutoReverse = autoReverse ?? declaration.autoReverse ?? true;
   if (previous !== undefined && (!previous?.physicalIds || !previous?.manifest))
     fail('previous must be a prepared catalog');
   for (const key of ['calculations', 'dependencies']) if (!emptyDeferred(declaration[key])) fail(`${key} are unsupported in JS-P1`);
@@ -330,7 +335,7 @@ export function prepareCatalog(
     views[binding.view].contract.partition[0] === 'id' &&
     viewBindings.get(binding.view)?.length === 1;
   for (const [modelId, model] of Object.entries(models)) {
-    const modelAuto = model.autoReverse ?? declaration.autoReverse ?? false;
+    const modelAuto = model.autoReverse ?? useAutoReverse;
     const coverage = Object.create(null);
     for (const ref of model.references) {
       const eligible = model.memberships
@@ -408,9 +413,11 @@ export function prepareCatalog(
     storageId: manifest.storageId,
     representationVersion,
     compactIds: useCompactIds,
+    autoReverse: useAutoReverse,
     physicalIds,
     packGroups,
     referentialCoverage,
+    derivedDefinitions: derivedIndexes ? [...derivedIndexes] : [],
     definition: cloneData(definition),
     compiled: declaration,
     contracts,

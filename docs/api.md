@@ -2088,11 +2088,11 @@ are measured local observations, not a general capacity or heap guarantee.
 - **Origin/non-origin declarations, participants, qualifiers and compact physical IDs**:
   Index declarations accept optional `origin` (boolean), `participants` (allowed contributing
   models), `qualifier` (4th signature element `[declaringModel, partitionFields[], orderFields[], qualifier]`)
-  and `packed: true` on multi-ordering groups. `prepareCatalog(def, { previous, compactIds })`
-  deterministically allocates compact sequential numeric IDs (`catalog.physicalIds`), preserving
-  prior IDs when `previous` is supplied. `reverseSlot: 'auto'` or `autoReverse: true` lets the
-  compiler automatically bind complete single-dimension `id` indexes for referential integrity
-  (`catalog.referentialCoverage`), falling back to `incoming/` entries whenever coverage is incomplete.
+  and `packed: true` on multi-ordering groups. `compactIds: true` (deterministic 64-bit view
+  key tags that never renumber on additive extensions) and `autoReverse: true` (automatic
+  deduction of dedicated single-dimension reverse indexes in `catalog.referentialCoverage`,
+  falling back to `incoming/` entries whenever coverage is incomplete) are enabled by default.
+  `prepareCatalog(def, { previous, derivedIndexes })` also preserves sequential `catalog.physicalIds`.
 - **Statistical, state-machine monoids and packed multi-order AVLs**:
   `standardMonoids` adds exact BigInt `variance`, `moments`, `mode` and `stringMode` alongside
   `sum`, `prefix`, `min`, `max` (with optional `remove`/`estimate`/`bounds` hooks).
@@ -2102,10 +2102,11 @@ are measured local observations, not a general capacity or heap guarantee.
   compatible orderings under one physical root key and one physical node key per record.
 - **Incremental derived indexes and durable dirty markers (`createDerivedRuntime`)**:
   Declares `eventual` or `transactional` derived indexes over source index summaries or other
-  derived indexes, enforcing acyclicity at compilation. Automatic field-level bitset masks
-  (`computeChangedMask`) coalesce dirty markers (`dirty/pending` + oldest-first `dirty/ready`)
-  in the foreground transaction; `discoverDirty` (read-only) and `reconcileBatch`/`reconcileAll`
-  (serializable bulk AVL update + atomic marker deletion) propagate changes across levels.
+  derived indexes, enforcing acyclicity at compilation. `subscribeFields` is inferred
+  automatically from `project` when omitted. Field-level bitset masks (`computeChangedMask`)
+  coalesce dirty markers (`dirty/pending` + oldest-first `dirty/ready`) in the foreground
+  transaction; per-partition RAM estimators (`derived.estimate(id, partition)`) are compiled
+  and synchronized automatically across single-pass `reconcileStep` / `reconcileBatch` / `reconcileAll`.
 - **RAM estimators, adaptive controllers and reactive triggers**:
   `createRamEstimator` maintains bounded `activeBuffer` and `processingBuffer` overlays with
   constant-time estimates and guaranteed bounds across partial reconciliation.
@@ -2124,15 +2125,15 @@ are measured local observations, not a general capacity or heap guarantee.
   (via a trusted proof/OTP `contactVerifier`, rechecking actor ownership inside the committing
   transaction). Passkey login consumes signed attestations from an external verifier
   (`externalVerifierKey` / `passkeyVerifier`), keeping WebAuthn ceremony and enrollment external,
-  with bounded pending challenges (`maxPendingChallenges`) and expiry eviction. Both password
-  and passkey logins enforce mandatory verified contact, rolling tenant/owner rate limits,
-  `AuthLoginEvent` recording and session issuance atomically in one transaction.
+  with bounded pending challenges (`maxPendingChallenges`) and expiry eviction. Legacy `/v1/login`,
+  `/v1/auth/identifier/login`, `/v1/auth/passkey/finish`, and `createIdentityProofs` OTP completion
+  all enforce mandatory verified contact, rolling rate limits, `AuthLoginEvent` recording and
+  session issuance atomically in one transaction.
 - **Unified runtime wiring**:
   `createEngine({ ..., derived })` automatically records derived transitions in `stage.mjs`
-  inside the source mutation transaction and notifies RAM estimators post-commit;
+  inside the source mutation transaction and updates per-partition RAM estimators post-commit;
   `derived.startReconciler(...)` / `stopReconciler()` runs the adaptive AIMD reconciliation loop.
   `createRootScheduler({ ..., maxWorkersPerGroup, executionController, reactiveTriggers })`
-  supports parallel workers per queue, adaptive worker admission and condition-based triggers.
-  `createService({ ..., authChannel })` exposes `/v1/auth/identifier/login`,
-  `/v1/auth/passkey/begin`, and `/v1/auth/passkey/finish`. `openSelfHosted` wires `derived`,
-  `authChannel`, and `schedulerOptions` through startup and shutdown.
+  supports parallel workers per queue, per-subscription `maxWorkers`, adaptive worker admission
+  and condition-based triggers. `createService({ ..., authChannel })`, `openSelfHosted`, and
+  `createTenantHost` all wire `derived`, `authChannel`, and scheduler controllers end-to-end.
