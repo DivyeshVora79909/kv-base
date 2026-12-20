@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,25 +17,7 @@ import {
 const tenant = 'T_AUTH';
 const verifierKey = randomBytes(32);
 
-function makeWebAuthnAssertion({ challenge, origin, privateKey }) {
-  const clientDataJSON = Buffer.from(
-    JSON.stringify({ type: 'webauthn.get', challenge, origin }),
-    'utf8',
-  ).toString('base64url');
-  // 37-byte authenticatorData: 32-byte rpIdHash + flags (0x05 = UP|UV) + 4-byte signCount
-  const authData = Buffer.alloc(37);
-  authData[32] = 0x05;
-  const clientDataHash = createHash('sha256').update(Buffer.from(clientDataJSON, 'base64url')).digest();
-  const payload = Buffer.concat([authData, clientDataHash]);
-  const signature = sign('sha256', payload, privateKey).toString('base64url');
-  return {
-    authenticatorData: authData.toString('base64url'),
-    clientDataJSON,
-    signature,
-  };
-}
-
-function makeFixture() {
+function makeFixture({ maxPendingChallenges = 2, challengeTtlMs = 5000 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'kv-base-phase6-'));
   const store = openSqliteStore(join(dir, 'auth.sqlite'));
   const catalog = prepareCatalog({
@@ -59,28 +41,39 @@ function makeFixture() {
     passwordPolicy: { N: 1024, maxN: 1024 },
   });
   const validProofs = new Map();
+  let onVerifyHook = null;
   const auth = createAuthChannel({
     store,
     tenant,
     identity,
     clock: () => now,
+    challengeTtlMs,
+    maxPendingChallenges,
     externalVerifierKey: verifierKey,
-    expectedOrigin: 'https://app.example.com',
-    contactVerifier: ({ kind, identifier, proof }) => validProofs.get(`${kind}:${identifier}`) === proof,
+    contactVerifier: async ctx => {
+      if (onVerifyHook) await onVerifyHook(ctx);
+      return validProofs.get(`${ctx.kind}:${ctx.identifier}`) === ctx.proof;
+    },
     rateLimits: { tenantWindowMs: 60000, tenantLimit: 100, ownerWindowMs: 60000, ownerLimit: 3 },
   });
   const setNow = t => {
     now = t;
   };
+  const setVerifyHook = fn => {
+    onVerifyHook = fn;
+  };
   const cleanup = async () => {
     await store.close();
     rmSync(dir, { recursive: true, force: true });
   };
-  return { store, engine, identity, auth, validProofs, setNow, cleanup };
+  return { store, engine, identity, auth, validProofs, setNow, setVerifyHook, cleanup };
 }
 
-test('Phase 6: trusted proof verification, external passkey attestations, standard WebAuthn, atomic rate limits and analytics', async () => {
-  const { identity, auth, validProofs, setNow, cleanup } = makeFixture();
+test('Phase 6: external passkey attestation, proof-gated contact recheck, bounded challenges, atomic rate limits and analytics', async () => {
+  const { identity, auth, validProofs, setNow, setVerifyHook, cleanup } = makeFixture({
+    maxPendingChallenges: 2,
+    challengeTtlMs: 5000,
+  });
   try {
     await identity.initialize({
       policy: {
@@ -88,15 +81,19 @@ test('Phase 6: trusted proof verification, external passkey attestations, standa
         principals: [
           { id: tenant, kind: 'tenant', parents: [], active: true, grants: { resources: {}, admin: false } },
           { id: 'alice', kind: 'user', parents: [tenant], active: true, grants: { resources: { Note: ['read', 'create'] }, admin: true } },
+          { id: 'bob', kind: 'user', parents: [tenant], active: true, grants: { resources: { Note: ['read'] }, admin: false } },
         ],
       },
-      credentials: [{ actor: 'alice', password: 'correct-horse-battery' }],
+      credentials: [
+        { actor: 'alice', password: 'correct-horse-battery' },
+        { actor: 'bob', password: 'another-strong-password' },
+      ],
     });
 
-    // Public registration ALWAYS starts unverified (even if caller tries to pass extra fields)
+    // Public registration ALWAYS starts unverified
     const reg = await auth.registerIdentity({ actor: 'alice', kind: 'email', identifier: 'Alice@Example.com' });
     assert.equal(reg.verified, false);
-    await auth.registerIdentity({ actor: 'alice', kind: 'phone', identifier: '+14155552671' });
+    const phoneReg = await auth.registerIdentity({ actor: 'alice', kind: 'phone', identifier: '+14155552671' });
 
     // Duplicate email identifier rejects via unique claim
     await assert.rejects(
@@ -104,11 +101,8 @@ test('Phase 6: trusted proof verification, external passkey attestations, standa
       { code: 'DUPLICATE_CLAIM' },
     );
 
-    // Attach both an external-verifier passkey and a standard WebAuthn ECDSA P-256 passkey
-    await auth.attachPasskey({ actor: 'alice', credentialId: 'pk-ext-1', algorithm: 'external' });
-    const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
-    const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
-    await auth.attachPasskey({ actor: 'alice', credentialId: 'pk-webauthn-1', publicKeyPem, algorithm: 'ecdsa-p256' });
+    // Attach externally provisioned passkey (WebAuthn ceremony stays external)
+    await auth.attachPasskey({ actor: 'alice', credentialId: 'pk-ext-1' });
 
     // Mandatory verified email/phone blocks BOTH password login and passkey login until verified via proof
     await assert.rejects(
@@ -121,6 +115,30 @@ test('Phase 6: trusted proof verification, external passkey attestations, standa
       { code: 'UNAUTHENTICATED' },
     );
     await assert.rejects(auth.beginPasskeyLogin({ credentialId: 'pk-ext-1' }), { code: 'UNAUTHENTICATED' });
+
+    // Transactional actor recheck: if contact ownership changes during proof verification, commit rejects!
+    validProofs.set('phone:+14155552671', 'sms-111');
+    setVerifyHook(async () => {
+      // Simulate concurrent reassignment of phone to bob before verifyIdentityWithProof commits
+      await auth.authEngine.mutate([
+        {
+          type: 'put',
+          record: {
+            id: phoneReg.id,
+            tenant: `@auth/${tenant}`,
+            owner: 'bob',
+            model: 'AuthIdentity',
+            createdAt: '10000',
+            data: { actor: 'bob', kind: 'phone', identifier: '+14155552671', verified: false },
+          },
+        },
+      ]);
+    });
+    await assert.rejects(
+      auth.verifyIdentityWithProof({ kind: 'phone', identifier: '+14155552671', proof: 'sms-111' }),
+      { code: 'AUTH_CHANGED' },
+    );
+    setVerifyHook(null);
 
     // Invalid proof rejects verification
     validProofs.set('email:alice@example.com', 'otp-987654');
@@ -137,8 +155,30 @@ test('Phase 6: trusted proof verification, external passkey attestations, standa
     });
     assert.equal(verified.verified, true);
 
-    // 1) Password login via indexed email (atomic LoginEvent + session issuance)
+    // Bounded passkey challenges: maxPendingChallenges = 2 -> 3rd rejects with WORK_LIMIT until expiry
     setNow(11000);
+    const chA = await auth.beginPasskeyLogin({ credentialId: 'pk-ext-1' });
+    await auth.beginPasskeyLogin({ credentialId: 'pk-ext-1' });
+    assert.equal(auth.pendingChallenges(), 2);
+    await assert.rejects(auth.beginPasskeyLogin({ credentialId: 'pk-ext-1' }), { code: 'WORK_LIMIT' });
+
+    // Advance clock past TTL (5000ms) -> expired challenges are evicted automatically
+    setNow(17000);
+    assert.equal(auth.pendingChallenges(), 0);
+    // Expired challenge cannot be completed
+    const expiredAtt = signExternalPasskeyAttestation(verifierKey, {
+      tenant,
+      actor: 'alice',
+      credentialId: 'pk-ext-1',
+      challenge: chA.challenge,
+      verified: true,
+    });
+    await assert.rejects(auth.finishPasskeyLogin({ challengeId: chA.challengeId, attestation: expiredAtt }), {
+      code: 'UNAUTHENTICATED',
+    });
+
+    // 1) Password login via indexed email (atomic LoginEvent + session issuance)
+    setNow(18000);
     const pwSession = await auth.loginWithIdentifier({
       kind: 'email',
       identifier: 'ALICE@example.com',
@@ -149,8 +189,8 @@ test('Phase 6: trusted proof verification, external passkey attestations, standa
     assert.equal(pwSession.method, 'password');
     assert.equal(await identity.read(pwSession.token, (_tx, ctx) => ctx.actor), 'alice');
 
-    // 2) External verifier signed attestation passkey login
-    setNow(12000);
+    // 2) External verifier signed attestation passkey login (atomic LoginEvent + session issuance)
+    setNow(19000);
     const ch1 = await auth.beginPasskeyLogin({ credentialId: 'pk-ext-1' });
     const attestation = signExternalPasskeyAttestation(verifierKey, {
       tenant,
@@ -169,32 +209,33 @@ test('Phase 6: trusted proof verification, external passkey attestations, standa
       code: 'UNAUTHENTICATED',
     });
 
-    // 3) Standard WebAuthn assertion passkey login (ECDSA P-256 + authenticatorData + clientDataJSON)
-    setNow(13000);
-    const ch2 = await auth.beginPasskeyLogin({ credentialId: 'pk-webauthn-1' });
-    const webauthn = makeWebAuthnAssertion({
+    // Forged attestation rejects and records denied event (2nd passkey event)
+    setNow(20000);
+    const ch2 = await auth.beginPasskeyLogin({ credentialId: 'pk-ext-1' });
+    const forged = signExternalPasskeyAttestation(randomBytes(32), {
+      tenant,
+      actor: 'alice',
+      credentialId: 'pk-ext-1',
       challenge: ch2.challenge,
-      origin: 'https://app.example.com',
-      privateKey,
+      verified: true,
     });
-    const pkWebSession = await auth.finishPasskeyLogin({ challengeId: ch2.challengeId, webauthn });
-    assert.equal(pkWebSession.actor, 'alice');
-    assert.equal(await identity.read(pkWebSession.token, (_tx, ctx) => ctx.actor), 'alice');
-
-    // Wrong origin in WebAuthn clientDataJSON rejects and records denied attempt (3rd passkey event)
-    setNow(14000);
-    const ch3 = await auth.beginPasskeyLogin({ credentialId: 'pk-webauthn-1' });
-    const badOrigin = makeWebAuthnAssertion({
-      challenge: ch3.challenge,
-      origin: 'https://evil.example.com',
-      privateKey,
-    });
-    await assert.rejects(auth.finishPasskeyLogin({ challengeId: ch3.challengeId, webauthn: badOrigin }), {
+    await assert.rejects(auth.finishPasskeyLogin({ challengeId: ch2.challengeId, attestation: forged }), {
       code: 'UNAUTHENTICATED',
     });
 
-    // 4th passkey event within 60s window hits RATE_LIMIT atomically -> NO session issued!
-    setNow(15000);
+    // 3rd passkey event succeeds; 4th within 60s hits RATE_LIMIT atomically (no session issued!)
+    setNow(21000);
+    const ch3 = await auth.beginPasskeyLogin({ credentialId: 'pk-ext-1' });
+    const att3 = signExternalPasskeyAttestation(verifierKey, {
+      tenant,
+      actor: 'alice',
+      credentialId: 'pk-ext-1',
+      challenge: ch3.challenge,
+      verified: true,
+    });
+    await auth.finishPasskeyLogin({ challengeId: ch3.challengeId, attestation: att3 });
+
+    setNow(22000);
     const ch4 = await auth.beginPasskeyLogin({ credentialId: 'pk-ext-1' });
     const att4 = signExternalPasskeyAttestation(verifierKey, {
       tenant,

@@ -3,9 +3,9 @@
 ## Phases 1–6 architectural redesign (`redesign/v2`)
 
 **Verified locally on 2026-12-20** on branch `redesign/v2` (branched from `1a2b871`).
-Node `v26.12.0` ran `npm test` with **519 passing tests, 0 failures, 0 cancellations**
+Node `v26.12.0` ran `npm test` with **520 passing tests, 0 failures, 0 cancellations**
 (166 FoundationDB-only tests skipped because no local `fdbserver` binary is installed
-in this environment). Includes 22 new independent tests across Phases 1–6 and unified
+in this environment). Includes 23 new independent tests across Phases 1–6 and unified
 end-to-end integration:
 
 - **Phase 1 (`test/phase1-schema-identity.test.mjs`)**: origin vs. non-origin index
@@ -23,7 +23,8 @@ end-to-end integration:
   over index summaries (`eventual` and `transactional`), acyclic graph enforcement,
   field-level bitset subscriptions, coalesced durable dirty markers preserving
   `firstDirtyAt`, oldest-first prefix discovery, partial batch reconciliation, deletion
-  handling, and multi-level propagation.
+  handling, multi-level propagation, and an automatic adaptive background reconciliation
+  loop (`startReconciler` / `stopReconciler` / `reconcileStep`).
 - **Phase 4 (`test/phase4-estimators-and-controllers.test.mjs`)**: bounded two-buffer
   RAM summary estimators with partial-reconciliation preservation and overflow bounds,
   AIMD reconciliation controller with starvation protection, adaptive execution worker
@@ -33,18 +34,21 @@ end-to-end integration:
   transition validation, attempt caps, and rolling rate-limit windows.
 - **Phase 6 (`test/phase6-auth-channel.test.mjs`)**: `createAuthChannel` over SQLite
   with indexed `email`/`phone` identities, unique claims, proof-gated contact
-  verification (`verifyIdentityWithProof`, no unverified public shortcut), external
-  passkey verifier signed attestations (`signExternalPasskeyAttestation`) and standard
-  WebAuthn assertion verification (`authenticatorData` + `clientDataJSON` + ECDSA/Ed25519),
+  verification (`verifyIdentityWithProof`, rechecking actor ownership inside the
+  committing transaction), external passkey verifier signed attestations
+  (`signExternalPasskeyAttestation` / `passkeyVerifier`, keeping WebAuthn ceremony
+  external), bounded challenge retention with expiry eviction (`maxPendingChallenges`),
   single-transaction atomic `AuthLoginEvent` + rate-limit + session issuance, and
   index-based login analytics.
 - **Unified runtime integration (`test/phase-integration.test.mjs`)**: exercises
   `createEngine({ ..., derived })` auto-tracking ordinary `engine.mutate` writes into
   transactional/eventual derived indexes and RAM estimators with rollback and SQLite
-  reopen recovery; `createRootScheduler({ ..., executionController, reactiveTriggers })`
-  driving live queue dispatch; and `createService({ ..., authChannel })` serving
-  `/v1/auth/identifier/login`, `/v1/auth/passkey/begin`, and `/v1/auth/passkey/finish`
-  over HTTP end-to-end.
+  reopen recovery; `derived.startReconciler(...)` draining dirty markers automatically;
+  `createRootScheduler({ ..., maxWorkersPerGroup, executionController, reactiveTriggers })`
+  running parallel workers within one queue; `createService({ ..., authChannel })`
+  serving `/v1/auth/identifier/login`, `/v1/auth/passkey/begin`, and
+  `/v1/auth/passkey/finish` over HTTP; and `openSelfHosted` forwarding `derived`,
+  `authChannel`, and `schedulerOptions` with clean start/stop lifecycle.
 
 ### Local SQLite measurements (`test/benchmarks/redesign-v2.mjs`)
 

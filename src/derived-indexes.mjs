@@ -6,6 +6,7 @@ import { rootKey, packedRootKey } from './keys.mjs';
 import { partitionEdits, treeAggregate, treeSelect } from './tree.mjs';
 import { treeReadWindow } from './read-window.mjs';
 import { canonical, decodeDomain, fail, freezeDeep } from './values.mjs';
+import { createReconciliationController } from './feedback-controller.mjs';
 
 const invalid = msg => fail('INVALID_DERIVED', msg);
 const padTime = ms => String(BigInt(ms)).padStart(20, '0');
@@ -469,8 +470,131 @@ export function createDerivedRuntime({
     return store.read(tx => treeReadWindow(tx, derivedCatalog, { tenant: '__derived__', view: spec.view, partition }, options));
   }
 
+  let reconcilerTimer,
+    reconcilerRunning = false,
+    reconcilerActive = false,
+    reconcilerInFlight = null,
+    reconcilerConfig = null;
+
+  /** Execute one adaptive reconciliation step using the feedback controller:
+   * observes system metrics, scores candidate eventual derived indexes by
+   * urgency/age/backlog, reconciles the top candidate with its adaptive batch
+   * size, records duration EMA, and synchronizes any attached RAM estimator.
+   */
+  async function reconcileStep({
+    controller = reconcilerConfig?.controller ?? createReconciliationController(),
+    estimators = reconcilerConfig?.estimators ?? {},
+    sampleSystem = reconcilerConfig?.sampleSystem,
+    policies = reconcilerConfig?.policies ?? {},
+  } = {}) {
+    const sys = sampleSystem ? sampleSystem() : {};
+    controller.observeSystem(sys);
+
+    const candidates = [];
+    const nowMs = Number(clock());
+    for (const id of topoOrder) {
+      const spec = byId.get(id);
+      if (spec.consistency !== 'eventual') continue;
+      const policy = policies[id] ?? {};
+      const est = estimators[id];
+      if (est) {
+        const snap = est.estimate();
+        if (snap.pendingCount > 0) {
+          candidates.push({
+            id,
+            pending: snap.pendingCount,
+            oldestPendingAt: snap.oldestPendingAt ?? nowMs,
+            ...policy,
+          });
+          continue;
+        }
+      }
+      // Durable fallback check when RAM estimator is absent or empty
+      const sample = await discoverDirty(id, { limit: (policy.maxBatch ?? 64) + 1 });
+      if (sample.length > 0) {
+        candidates.push({
+          id,
+          pending: sample.length,
+          oldestPendingAt: sample[0].firstDirtyAt,
+          ...policy,
+        });
+      }
+    }
+
+    const ranked = controller.selectNext(candidates, nowMs);
+    if (!ranked.length) return { reconciled: false, processed: 0 };
+
+    const top = ranked[0];
+    const est = estimators[top.id];
+    const pickedKeys = est ? (await discoverDirty(top.id, { limit: top.batchSize })).map(c => c.srcKey) : null;
+    if (est && pickedKeys?.length) est.beginReconcile(pickedKeys);
+
+    const t0 = performance.now();
+    try {
+      const res = await reconcileBatch(top.id, { limit: top.batchSize });
+      const durationMs = performance.now() - t0;
+      controller.recordBatch({ itemsProcessed: res.processed, durationMs });
+      if (est && pickedKeys?.length) {
+        const persisted = await readSummary(top.id);
+        est.commitReconcile(persisted);
+      }
+      return { reconciled: true, derivedId: top.id, ...res, durationMs, controllerState: controller.state() };
+    } catch (error) {
+      if (est && pickedKeys?.length) est.abortReconcile();
+      throw error;
+    }
+  }
+
+  function scheduleReconciler(delayMs) {
+    if (!reconcilerActive) return;
+    clearTimeout(reconcilerTimer);
+    reconcilerTimer = setTimeout(() => {
+      if (!reconcilerActive || reconcilerRunning) return;
+      reconcilerRunning = true;
+      reconcilerInFlight = reconcileStep(reconcilerConfig)
+        .then(res => {
+          const nextDelay = res.reconciled && res.remaining ? 10 : reconcilerConfig.intervalMs;
+          reconcilerRunning = false;
+          scheduleReconciler(nextDelay);
+        })
+        .catch(error => {
+          reconcilerRunning = false;
+          try {
+            reconcilerConfig.onError?.(error);
+          } catch {}
+          scheduleReconciler(reconcilerConfig.intervalMs);
+        });
+    }, Math.max(1, delayMs));
+    reconcilerTimer.unref();
+  }
+
+  function startReconciler({
+    controller = createReconciliationController(),
+    estimators = {},
+    policies = {},
+    intervalMs = 250,
+    sampleSystem,
+    onError = () => {},
+  } = {}) {
+    if (reconcilerActive) return stopReconciler;
+    reconcilerConfig = { controller, estimators, policies, intervalMs, sampleSystem, onError };
+    reconcilerActive = true;
+    scheduleReconciler(intervalMs);
+    return stopReconciler;
+  }
+
+  async function stopReconciler() {
+    reconcilerActive = false;
+    clearTimeout(reconcilerTimer);
+    if (reconcilerInFlight) {
+      await reconcilerInFlight.catch(() => {});
+      reconcilerInFlight = null;
+    }
+  }
+
   async function notifyCommitted(observed) {
     if (onChange && observed?.length) await onChange(observed);
+    if (reconcilerActive && observed?.length && !reconcilerRunning) scheduleReconciler(1);
   }
 
   return freezeDeep({
@@ -483,6 +607,9 @@ export function createDerivedRuntime({
     discoverDirty,
     reconcileBatch,
     reconcileAll,
+    reconcileStep,
+    startReconciler,
+    stopReconciler,
     readSummary,
     readRange,
     selectRank,

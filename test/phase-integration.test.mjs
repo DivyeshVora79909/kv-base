@@ -236,6 +236,114 @@ test('Unified integration: root scheduler uses executionController and reactiveT
   }
 });
 
+test('Unified integration: parallel workers within a single queue and automatic adaptive reconciler loop', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kv-base-par-'));
+  const store = openSqliteStore(join(dir, 'par.sqlite'));
+  const tenant = 'T_PAR';
+  const q = defineQueue({ model: 'Job', group: 'kind', states: ['pending'] });
+  const catalog = prepareCatalog({
+    name: 'par-integ',
+    version: '1',
+    models: {
+      Job: {
+        schema: {
+          type: 'object',
+          properties: { kind: { type: 'string' }, state: { type: 'string', enum: ['pending', 'done'] }, dueAt: { type: 'string' } },
+          required: ['kind', 'state', 'dueAt'],
+          additionalProperties: false,
+        },
+        ...q.declaration,
+      },
+    },
+  });
+
+  const estimator = createRamEstimator({ aggregates: { totalPending: 'sum' }, monoids: standardMonoids });
+  const derived = createDerivedRuntime({
+    store,
+    catalog,
+    onChange: observed => {
+      for (const item of observed) {
+        estimator.observe(item.srcKey, {
+          oldContrib: item.beforeHeader ? { totalPending: item.beforeHeader.aggregates.count } : null,
+          newContrib: item.afterHeader ? { totalPending: item.afterHeader.aggregates.count } : null,
+        });
+      }
+    },
+    definitions: [
+      {
+        id: 'pending_summary',
+        consistency: 'eventual',
+        source: { kind: 'index', index: q.index },
+        subscribeFields: ['count'],
+        partitionFields: [],
+        orderFields: ['count'],
+        roles: { count: 'integer' },
+        inputs: { count: 'integer' },
+        aggregates: { totalPending: { monoid: 'sum', input: 'count' } },
+        project: ({ aggregates }) => ({
+          partition: [],
+          order: [aggregates.count],
+          inputs: { count: aggregates.count },
+        }),
+      },
+    ],
+  });
+
+  try {
+    const engine = createEngine({ store, catalog, tenant, derived });
+    await engine.mutate([
+      put({ id: 'j1', tenant, owner: 'u1', model: 'Job', createdAt: '1', data: { kind: 'email', state: 'pending', dueAt: '10' } }),
+      put({ id: 'j2', tenant, owner: 'u1', model: 'Job', createdAt: '2', data: { kind: 'email', state: 'pending', dueAt: '20' } }),
+      put({ id: 'j3', tenant, owner: 'u1', model: 'Job', createdAt: '3', data: { kind: 'email', state: 'pending', dueAt: '30' } }),
+    ]);
+
+    // Automatic adaptive reconciler loop drains dirty markers and syncs RAM estimator
+    derived.startReconciler({ estimators: { pending_summary: estimator }, intervalMs: 15 });
+    for (let i = 0; i < 40; i++) {
+      const s = await derived.readSummary('pending_summary');
+      if (s.aggregates.totalPending === 3n) break;
+      await new Promise(r => setTimeout(r, 15));
+    }
+    assert.equal((await derived.readSummary('pending_summary')).aggregates.totalPending, 3n);
+    assert.equal(estimator.estimate().pendingCount, 0);
+    await derived.stopReconciler();
+
+    // Parallel workers within ONE single queue (maxWorkersPerGroup: 3)
+    let inFlight = 0,
+      peakInFlight = 0;
+    const gate = Promise.withResolvers();
+    const scheduler = createRootScheduler({
+      concurrency: 4,
+      maxWorkersPerGroup: 3,
+      jobsPerWorker: 1,
+      clock: () => 100,
+      subscriptions: [
+        {
+          engine,
+          index: q.index,
+          partition: ['email', 'pending'],
+          resource: 'email',
+          run: async () => {
+            inFlight++;
+            peakInFlight = Math.max(peakInFlight, inFlight);
+            if (peakInFlight >= 3) gate.resolve();
+            await gate.promise;
+            inFlight--;
+            return { outcomes: ['ok'] };
+          },
+        },
+      ],
+    });
+    await scheduler.dispatch();
+    assert.equal(peakInFlight, 3);
+    await scheduler.stop();
+  } finally {
+    await derived.stopReconciler();
+    await store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('Unified integration: HTTP service serves authChannel identifier and passkey login routes end-to-end', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'kv-base-http-'));
   const store = openSqliteStore(join(dir, 'http.sqlite'));

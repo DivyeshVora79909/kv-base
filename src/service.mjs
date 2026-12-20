@@ -194,7 +194,7 @@ export function serviceHandler({ engine, identity, logins, authChannel, operatio
           result = await authChannel.beginPasskeyLogin(input); break;
         }
         case '/v1/auth/passkey/finish': {
-          fields(input, ['challengeId', 'attestation', 'webauthn'], ['challengeId']);
+          fields(input, ['challengeId', 'attestation'], ['challengeId', 'attestation']);
           result = await authChannel.finishPasskeyLogin(input); break;
         }
         case '/v1/logout': result = await identity.logout(bearer, input); break;

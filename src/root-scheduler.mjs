@@ -72,6 +72,7 @@ export function createRootScheduler({
   dispatchOrder,
   clock = Date.now,
   concurrency = 4,
+  maxWorkersPerGroup = 1,
   reconcileBatchSize = 256,
   retryMs = 1000,
   onError = () => {},
@@ -84,6 +85,7 @@ export function createRootScheduler({
   if (
     !Array.isArray(subscriptions) ||
     !positive(concurrency) ||
+    !positive(maxWorkersPerGroup) ||
     !positive(retryMs) ||
     !positive(reconcileBatchSize) ||
     typeof clock !== 'function' ||
@@ -110,7 +112,8 @@ export function createRootScheduler({
     groups = new Map(),
     watches = new Map(),
     dirty = new Set(),
-    active = new Map();
+    active = new Set(),
+    activePerGroup = new Map();
   let reserved = 0,
     sequence = 0n,
     chain = Promise.resolve(),
@@ -467,7 +470,8 @@ export function createRootScheduler({
           ? stop()
           : serialize(async () => {
               await remove(added);
-              return added.map(group => active.get(group.id)?.task).filter(Boolean);
+              const ids = new Set(added.map(group => group.id));
+              return [...active].filter(worker => ids.has(worker.id)).map(worker => worker.task);
             })
               .then(tasks => Promise.allSettled(tasks))
               .then(() => {}));
@@ -483,6 +487,8 @@ export function createRootScheduler({
     reserved += jobs;
     const outcome = { tenant: group.engine.tenant, resource: group.resource };
     const startedAt = performance.now();
+    const slot = { id: group.id, jobs, resource: group.resource, task: null };
+    activePerGroup.set(group.id, (activePerGroup.get(group.id) ?? 0) + 1);
     const task = Promise.resolve()
       .then(() => (group.sparse ? group.run({ maxJobs: jobs }, group) : group.run({ maxJobs: jobs })))
       .then(
@@ -502,13 +508,17 @@ export function createRootScheduler({
       )
       .finally(() => {
         reserved -= jobs;
-        active.delete(group.id);
+        active.delete(slot);
+        const remaining = (activePerGroup.get(group.id) ?? 1) - 1;
+        if (remaining > 0) activePerGroup.set(group.id, remaining);
+        else activePerGroup.delete(group.id);
         group.ran = true;
         const current = groups.get(group.id);
         if (current) mark(current);
         else wake();
       });
-    active.set(group.id, { task, jobs, resource: group.resource });
+    slot.task = task;
+    active.add(slot);
     return task;
   }
   // Count only selected queues. Unrelated future backlog never sets the
@@ -550,10 +560,15 @@ export function createRootScheduler({
     const page = await indexes.eligible(
       resource,
       current,
-      Math.min(info.groups, active.size + Math.min(maxJobs, concurrency - active.size)),
+      Math.min(info.groups, activePerGroup.size + Math.min(maxJobs, concurrency - active.size)),
     );
     const selected = page
-      .filter(group => !active.has(group.id) && !dirty.has(group) && !notices.has(group.id))
+      .filter(
+        group =>
+          (activePerGroup.get(group.id) ?? 0) < maxWorkersPerGroup &&
+          !dirty.has(group) &&
+          !notices.has(group.id),
+      )
       .slice(0, Math.min(maxJobs, concurrency - active.size));
     if (!selected.length) return [];
     const { counts, due, unordered } = await countSelected(selected, current);
@@ -614,15 +629,42 @@ export function createRootScheduler({
       limit = Math.min(limit, Number((remaining + target - 1n) / target));
     }
     if (closed) return [];
-    const ready = selected
-      .filter(g => !dirty.has(g) && !notices.has(g.id) && counts.get(g) > 0)
-      .slice(0, limit);
-    // Automatic runs leave room for new arrivals even when just one root is due.
-    const shares = automatic ? Math.min(concurrency - active.size, available) : ready.length;
-    return ready.map((group, i) => {
-      const share = Math.floor(available / shares) + (i < available % shares ? 1 : 0);
-      return launch(group, Math.min(share, counts?.get(group) ?? share));
-    });
+    const ready = selected.filter(g => !dirty.has(g) && !notices.has(g.id) && counts.get(g) > 0);
+    // Distribute up to `limit` worker slots across ready groups; when
+    // maxWorkersPerGroup > 1, a single due queue can launch multiple parallel workers.
+    const assignments = [];
+    if (maxWorkersPerGroup === 1) {
+      const picked = ready.slice(0, limit);
+      const shares = automatic ? Math.min(concurrency - active.size, available) : picked.length;
+      picked.forEach((group, i) => {
+        const share = Math.floor(available / shares) + (i < available % shares ? 1 : 0);
+        assignments.push({ group, jobs: Math.min(share, counts?.get(group) ?? share) });
+      });
+    } else {
+      const assignedPerGroup = new Map();
+      const jobsLeft = new Map(ready.map(g => [g.id, counts.get(g) ?? 1]));
+      let slotsLeft = limit,
+        budgetLeft = available;
+      let progressed = true;
+      while (slotsLeft > 0 && budgetLeft > 0 && progressed) {
+        progressed = false;
+        for (const group of ready) {
+          if (slotsLeft <= 0 || budgetLeft <= 0) break;
+          const running = (activePerGroup.get(group.id) ?? 0) + (assignedPerGroup.get(group.id) ?? 0);
+          const remaining = jobsLeft.get(group.id) ?? 0;
+          if (running >= maxWorkersPerGroup || remaining <= 0) continue;
+          const perWorker = jobsPerWorker ?? Math.max(1, Math.ceil(remaining / Math.min(slotsLeft, maxWorkersPerGroup - running)));
+          const take = Math.min(perWorker, remaining, budgetLeft);
+          assignments.push({ group, jobs: take });
+          assignedPerGroup.set(group.id, (assignedPerGroup.get(group.id) ?? 0) + 1);
+          jobsLeft.set(group.id, remaining - take);
+          slotsLeft--;
+          budgetLeft -= take;
+          progressed = true;
+        }
+      }
+    }
+    return assignments.map(({ group, jobs }) => launch(group, jobs));
   }
   async function dispatch(options) {
     if (!progress().pass && !started) await reconcile();
@@ -652,7 +694,9 @@ export function createRootScheduler({
         if (active.size >= concurrency || reserved >= maxJobs) return;
         // Skip active roots in the ordered prefix. Completion signals another
         // pass even when a handler did not mutate its queue.
-        const next = (await first('', active.size + 1)).find(group => !active.has(group.id));
+        const next = (await first('', activePerGroup.size + 1)).find(
+          group => (activePerGroup.get(group.id) ?? 0) < maxWorkersPerGroup,
+        );
         if (next) {
           const wait = Number(next.row.order[0] - now());
           delay = Math.min(delay, wait > 0 ? wait : retryMs);
@@ -678,7 +722,7 @@ export function createRootScheduler({
     clearTimeout(timer);
     return (stopping = Promise.all([chain, maintenance.stop()]).then(async () => {
       for (const group of groups.values()) detach(group);
-      await Promise.allSettled([...active.values()].map(worker => worker.task));
+      await Promise.allSettled([...active].map(worker => worker.task));
       notices.clear();
       indexes.close();
     }));

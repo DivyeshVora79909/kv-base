@@ -1,4 +1,4 @@
-import { createHash, createHmac, createPublicKey, randomBytes, timingSafeEqual, verify } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { prepareCatalog } from './catalog.mjs';
 import { createEngine } from './lifecycle.mjs';
 import { defineWindow } from './constraints.mjs';
@@ -47,7 +47,7 @@ export const AUTH_TENANT_RATE_INDEX = tenantRateWindow.index;
 export const AUTH_OWNER_RATE_INDEX = ownerRateWindow.index;
 
 /** Ordinary private models for decoupled authentication identities, externally
- * provisioned passkey credentials, and indexed login/abuse analytics.
+ * verified passkey credentials, and indexed login/abuse analytics.
  */
 export function authChannelModels() {
   return {
@@ -108,11 +108,9 @@ export function authChannelModels() {
         properties: {
           actor: idField,
           credentialId: idField,
-          publicKeyPem: idField,
-          algorithm: { type: 'string', enum: ['ed25519', 'ecdsa-p256', 'external'] },
           active: { type: 'boolean' },
         },
-        required: ['actor', 'credentialId', 'algorithm', 'active'],
+        required: ['actor', 'credentialId', 'active'],
         additionalProperties: false,
       },
       uniqueness: [{ slot: 'unique_passkey', fields: [{ field: 'credentialId' }] }],
@@ -235,41 +233,7 @@ function normalizeIdentifier(kind, value) {
   invalid(`Unsupported identifier kind ${kind}`);
 }
 
-/** Verify standard WebAuthn assertion payload ({ authenticatorData, clientDataJSON, signature })
- * against expected challenge, origin, UP flag and stored public key.
- */
-function verifyWebAuthnAssertion({ assertion, expectedChallenge, expectedOrigin, publicKeyPem, algorithm }) {
-  if (
-    !assertion ||
-    typeof assertion !== 'object' ||
-    typeof assertion.authenticatorData !== 'string' ||
-    typeof assertion.clientDataJSON !== 'string' ||
-    typeof assertion.signature !== 'string'
-  )
-    return false;
-  let clientData;
-  try {
-    const rawClientData = Buffer.from(assertion.clientDataJSON, 'base64url');
-    clientData = JSON.parse(rawClientData.toString('utf8'));
-  } catch {
-    return false;
-  }
-  if (clientData.type !== 'webauthn.get' || clientData.challenge !== expectedChallenge) return false;
-  if (expectedOrigin && clientData.origin !== expectedOrigin) return false;
-
-  const authData = Buffer.from(assertion.authenticatorData, 'base64url');
-  // Minimum WebAuthn authenticatorData length is 37 bytes; bit 0 of byte 32 is User Present (UP)
-  if (authData.length < 37 || (authData[32] & 0x01) === 0) return false;
-
-  const clientDataHash = createHash('sha256').update(Buffer.from(assertion.clientDataJSON, 'base64url')).digest();
-  const signedPayload = Buffer.concat([authData, clientDataHash]);
-  const sigBytes = Buffer.from(assertion.signature, 'base64url');
-  const pubKey = createPublicKey(publicKeyPem);
-  const alg = algorithm === 'ed25519' ? null : 'sha256';
-  return verify(alg, signedPayload, pubKey, sigBytes);
-}
-
-/** Verify an HMAC-signed attestation from a trusted external passkey/WebAuthn service. */
+/** Sign an HMAC attestation produced by an external WebAuthn/passkey verifier service. */
 export function signExternalPasskeyAttestation(secretKey, payload) {
   const mac = createHmac('sha256', secretKey).update(canonical(payload)).digest('base64url');
   return { payload, mac };
@@ -293,9 +257,13 @@ function verifyExternalAttestation(secretKey, attestation, expected) {
 
 /** Independent authentication channel layered cleanly above createIdentity.
  * - Contacts always start unverified unless explicitly bootstrapped by an operator;
- *   verification requires a trusted proof/OTP callback.
- * - Passkey login supports both signed attestations from an external verifier
- *   (or custom `passkeyVerifier`) and standard WebAuthn assertions.
+ *   verification requires a trusted proof/OTP callback and rechecks actor ownership
+ *   inside the committing transaction.
+ * - Passkey login consumes signed attestations from an external verifier
+ *   (`externalVerifierKey` or custom `passkeyVerifier`); WebAuthn ceremony and
+ *   passkey enrollment remain external to the harness.
+ * - Pending passkey challenges are bounded by `maxPendingChallenges` with eager
+ *   expiry eviction.
  * - LoginEvent recording (with rolling rate limits) and session issuance commit
  *   atomically inside one single transaction.
  */
@@ -306,9 +274,9 @@ export function createAuthChannel({
   contactVerifier,
   passkeyVerifier,
   externalVerifierKey,
-  expectedOrigin,
   clock = Date.now,
   challengeTtlMs = 120000,
+  maxPendingChallenges = 1024,
   rateLimits = {
     tenantWindowMs: 60000,
     tenantLimit: 1000,
@@ -325,6 +293,10 @@ export function createAuthChannel({
     invalid('contactVerifier must be a function');
   if (passkeyVerifier !== undefined && typeof passkeyVerifier !== 'function')
     invalid('passkeyVerifier must be a function');
+  if (!Number.isSafeInteger(maxPendingChallenges) || maxPendingChallenges < 1)
+    invalid('maxPendingChallenges must be a positive integer');
+  if (!Number.isSafeInteger(challengeTtlMs) || challengeTtlMs < 1)
+    invalid('challengeTtlMs must be a positive integer');
 
   const authTenant = `@auth/${tenant}`;
   const catalog = prepareCatalog(
@@ -339,6 +311,12 @@ export function createAuthChannel({
   };
   let seq = 0;
   const nextId = prefix => `${prefix}_${now()}_${++seq}_${randomBytes(6).toString('hex')}`;
+
+  function pruneExpiredChallenges(currentMs) {
+    for (const [id, entry] of challenges) {
+      if (entry.expiresAt < currentMs) challenges.delete(id);
+    }
+  }
 
   /** Register a decoupled email or phone identity. Always starts unverified
    * unless `trustedBootstrap: true` is explicitly passed by an operator.
@@ -372,7 +350,8 @@ export function createAuthChannel({
   }
 
   /** Verify an email or phone identity through the configured trusted proof/OTP
-   * verifier before flipping `verified: true` transactionally.
+   * verifier, rechecking inside the committing transaction that the contact still
+   * belongs to the same actor for whom the proof was verified.
    */
   async function verifyIdentityWithProof({ kind, identifier, proof }) {
     if (!contactVerifier) invalid('A trusted contactVerifier is required to verify identities');
@@ -390,20 +369,18 @@ export function createAuthChannel({
       });
       if (!root) fail('NOT_FOUND', 'Unknown authentication identifier');
       const rec = await tx.get(sourceKey(authTenant, root.sourceId));
+      if (!rec || rec.data.actor !== existing.actor)
+        fail('AUTH_CHANGED', 'Contact ownership changed during proof verification');
       const updated = { ...rec, data: { ...rec.data, verified: true, verifiedAt: ts } };
       await mutateInTransaction(tx, catalog, authTenant, [{ type: 'put', record: updated }]);
       return { id: updated.id, actor: updated.data.actor, kind, identifier: norm, verified: true };
     });
   }
 
-  /** Register an externally provisioned passkey credential (enrollment stays external). */
-  async function attachPasskey({ actor, credentialId, publicKeyPem, algorithm = 'external' }) {
+  /** Register an externally provisioned passkey credential (enrollment & WebAuthn stay external). */
+  async function attachPasskey({ actor, credentialId }) {
     decodeDomain('id', actor);
     decodeDomain('id', credentialId);
-    if (algorithm !== 'external') {
-      if (typeof publicKeyPem !== 'string') invalid('publicKeyPem is required for local WebAuthn verification');
-      createPublicKey(publicKeyPem);
-    }
     const ts = String(now());
     const id = nextId('pk');
     await authEngine.mutate([
@@ -415,17 +392,11 @@ export function createAuthChannel({
           owner: actor,
           model: 'AuthPasskey',
           createdAt: ts,
-          data: {
-            actor,
-            credentialId,
-            ...(publicKeyPem ? { publicKeyPem } : {}),
-            algorithm,
-            active: true,
-          },
+          data: { actor, credentialId, active: true },
         },
       },
     ]);
-    return { id, actor, credentialId, algorithm };
+    return { id, actor, credentialId };
   }
 
   async function resolveIdentifier({ kind, identifier }) {
@@ -515,9 +486,14 @@ export function createAuthChannel({
     }
   }
 
-  /** Issue a one-time cryptographic challenge for passkey login. */
+  /** Issue a bounded, expiring one-time cryptographic challenge for external passkey verification. */
   async function beginPasskeyLogin({ credentialId }) {
     decodeDomain('id', credentialId);
+    const currentMs = now();
+    pruneExpiredChallenges(currentMs);
+    if (challenges.size >= maxPendingChallenges)
+      fail('WORK_LIMIT', 'Passkey challenge admission budget exceeded');
+
     const pk = await authEngine.read(async tx => {
       const root = await readRoot(tx, catalog, {
         tenant: authTenant,
@@ -534,27 +510,26 @@ export function createAuthChannel({
 
     const challengeId = nextId('chg');
     const challenge = randomBytes(32).toString('base64url');
-    const expiresAt = now() + challengeTtlMs;
+    const expiresAt = currentMs + challengeTtlMs;
     challenges.set(challengeId, {
       challenge,
       credentialId,
       actor: pk.actor,
-      publicKeyPem: pk.publicKeyPem,
-      algorithm: pk.algorithm,
       expiresAt,
     });
     return { challengeId, challenge, expiresAt };
   }
 
-  /** Verify passkey assertion (via external verifier attestation OR standard
-   * WebAuthn assertion), then atomically re-check verified contact, enforce
-   * rolling rate limits, record AuthLoginEvent, and issue the session in ONE transaction.
+  /** Verify signed attestation from the external passkey verifier, then atomically
+   * re-check verified contact, enforce rolling rate limits, record AuthLoginEvent,
+   * and issue the session in ONE transaction.
    */
-  async function finishPasskeyLogin({ challengeId, attestation, webauthn }) {
-    if (typeof challengeId !== 'string') denied('Invalid passkey assertion');
+  async function finishPasskeyLogin({ challengeId, attestation }) {
+    if (typeof challengeId !== 'string') denied('Invalid passkey attestation');
+    const at = now();
     const entry = challenges.get(challengeId);
     challenges.delete(challengeId); // One-time challenge consumption
-    const at = now();
+    pruneExpiredChallenges(at);
     if (!entry || entry.expiresAt < at) denied('Challenge missing or expired');
 
     let valid = false;
@@ -566,7 +541,6 @@ export function createAuthChannel({
           credentialId: entry.credentialId,
           challenge: entry.challenge,
           attestation,
-          webauthn,
         })) === true;
     } else if (attestation !== undefined && externalVerifierKey) {
       valid = verifyExternalAttestation(externalVerifierKey, attestation, {
@@ -574,14 +548,6 @@ export function createAuthChannel({
         actor: entry.actor,
         credentialId: entry.credentialId,
         challenge: entry.challenge,
-      });
-    } else if (webauthn !== undefined && entry.publicKeyPem && entry.algorithm !== 'external') {
-      valid = verifyWebAuthnAssertion({
-        assertion: webauthn,
-        expectedChallenge: entry.challenge,
-        expectedOrigin,
-        publicKeyPem: entry.publicKeyPem,
-        algorithm: entry.algorithm,
       });
     }
 
@@ -595,7 +561,7 @@ export function createAuthChannel({
           at,
         }),
       );
-      denied('Invalid passkey assertion');
+      denied('Invalid passkey attestation');
     }
 
     // Single atomic transaction: recheck verified contact + record rate-limited
@@ -656,6 +622,10 @@ export function createAuthChannel({
     beginPasskeyLogin,
     finishPasskeyLogin,
     loginAnalytics,
+    pendingChallenges: () => {
+      pruneExpiredChallenges(now());
+      return challenges.size;
+    },
     check: () => authEngine.check(),
   });
 }

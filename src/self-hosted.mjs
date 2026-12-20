@@ -12,6 +12,8 @@ import { openFoundationDbStore } from './foundationdb.mjs';
 import { createKeyring } from './keyring.mjs';
 import { createIdentity } from './identity.mjs';
 import { createIdentityProofs } from './identity-proofs.mjs';
+import { createAuthChannel } from './auth-channel.mjs';
+import { createDerivedRuntime } from './derived-indexes.mjs';
 import { createWebhookInbox } from './webhooks.mjs';
 import { createRootScheduler } from './root-scheduler.mjs';
 import { indexId } from './index-declaration.mjs';
@@ -57,11 +59,13 @@ export async function writeDeployment({ deploymentFile, descriptor } = {}) {
  * routes use this one prepared catalog and operator-enrolled username mapping. */
 export async function openSelfHosted({ descriptor, deploymentFile, definition, catalog: prepared, keys, activeKey, keyring: suppliedKeyring, keyringFile, logins, contacts, channels, providers,
   deliveryActor = 'admin', deliveryContext: suppliedDeliveryContext, objectModel = 'Object', clock = Date.now,
-  webhooks, passwordPolicy, proofPolicy, objectLimits, objectCheckLimits = {}, engineLimits, serviceLimits = {}, workerLimits = {}, onError = () => {}, applyEffect, onBootstrapPhase = async () => {}, storage: suppliedStorage, ...unknown } = {}) {
+  webhooks, passwordPolicy, proofPolicy, authChannel: authChannelConfig, derived: derivedConfig, schedulerOptions = {},
+  objectLimits, objectCheckLimits = {}, engineLimits, serviceLimits = {}, workerLimits = {}, onError = () => {}, applyEffect, onBootstrapPhase = async () => {}, storage: suppliedStorage, ...unknown } = {}) {
   fields(unknown, [], []);
   if (process.platform !== 'linux') fail('INVALID_DEPLOYMENT', 'Selected self-hosted target is Linux');
   fields(serviceLimits, ['maxBodyBytes', 'maxResponseBytes', 'maxActive', 'maxPageSize', 'requestTimeoutMs', 'maxUploadBytes', 'maxDownloadBytes'], []);
   fields(workerLimits, ['workerId', 'leaseMs','sharedQuota'], []);
+  fields(schedulerOptions, ['concurrency', 'maxWorkersPerGroup', 'executionController', 'reactiveTriggers', 'sampleSystem', 'jobsPerWorker', 'capacity'], []);
   fields(objectCheckLimits, ['maxFiles', 'maxBytes', 'maxSources', 'maxRows'], []);
   if (!Object.values(objectCheckLimits).every(value => Number.isSafeInteger(value) && value > 0)) fail('INVALID_DEPLOYMENT', 'Finite positive object check limits required');
   objectCheckLimits = Object.freeze(cloneData(objectCheckLimits));
@@ -96,15 +100,25 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
     if (!deploymentFile) return descriptor.incarnation; const current = await readDeployment(deploymentFile);
     if (targetFields.some(key => current[key] !== descriptor[key]) || canonical(current.previousIncarnations ?? []) !== canonical(descriptor.previousIncarnations ?? [])) fail('RESTORE_FENCED', 'Runtime is no longer the selected installation'); return current.incarnation;
   };
-  let engine, identity, custody;
+  let engine, identity, custody, authChannel, derivedRuntime;
   let objects, proofs, worker, inbox;
   try {
-    engine = createEngine({ store: storage, catalog, tenant: descriptor.tenant, ...(engineLimits ? { limits: engineLimits } : {}) });
+    if (derivedConfig) {
+      derivedRuntime = typeof derivedConfig.recordSourceTransitions === 'function'
+        ? derivedConfig
+        : createDerivedRuntime({ store: storage, catalog, clock, ...derivedConfig });
+    }
+    engine = createEngine({ store: storage, catalog, tenant: descriptor.tenant, ...(derivedRuntime ? { derived: derivedRuntime } : {}), ...(engineLimits ? { limits: engineLimits } : {}) });
     if (!catalog.indexes[indexId(EFFECT_QUEUE)]) fail('INVALID_DEPLOYMENT','Runtime requires the operation and state effect queue');
     if (webhooks) {
       inbox=createWebhookInbox({engine,providers:webhooks,clock,checkFence:getRestoreFence});
     }
     identity = createIdentity({ engine, keyring, getRestoreFence, clock, ...(passwordPolicy ? { passwordPolicy } : {}) });
+    if (authChannelConfig) {
+      authChannel = typeof authChannelConfig.loginWithIdentifier === 'function'
+        ? authChannelConfig
+        : createAuthChannel({ store: storage, tenant: descriptor.tenant, identity, clock, ...authChannelConfig });
+    }
     custody = createCredentialCustody({ catalog, keyring, getAuthority: tx => identity.getAuthorityInTransaction(tx), getRestoreFence, getPreviousRestoreFence: () => descriptor.previousIncarnations ?? [], clock });
     proofs = createIdentityProofs({ engine, identity, keyring, getRestoreFence, custody, providers, deliveryContext, contacts, channels, clock, ...(proofPolicy ? { proofPolicy } : {}) });
     objects = await openObjectStore({ engine, identity, keyring, getRestoreFence, storage: fileStorage(descriptor.objectRoot), model: objectModel, clock, ...(objectLimits ? { limits: objectLimits } : {}) });
@@ -154,7 +168,7 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
   function stopAdmission() {
     if (!pausePromise) {
       draining = true;
-      pausePromise = (async () => { await startPromise?.catch(() => {}); await stopScheduler?.(); await service?.close(); serving = false; await settle(work); })();
+      pausePromise = (async () => { await startPromise?.catch(() => {}); await derivedRuntime?.stopReconciler?.(); await stopScheduler?.(); await service?.close(); serving = false; await settle(work); })();
     }
     return pausePromise;
   }
@@ -183,15 +197,18 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
         if ((await health()).status !== 'ready') fail('IDENTITY_UNINITIALIZED', 'Bootstrap must complete before service start');
         if (audit) { await identity.checkAuthority(); await engine.check(); await objects.checkFiles(objectCheckLimits); }
         if (closing || draining || closed) fail('SERVICE_CLOSED', 'Startup lost admission');
-        service = createService({ engine: safeEngine, inbox, identity: safeIdentity, objects: safeObjects, logins, operations, getHealth: admittedHealth, admitRequest: callback => admit(callback), clock, onError, ...serviceLimits });
+        service = createService({ engine: safeEngine, inbox, identity: safeIdentity, ...(authChannel ? { authChannel } : {}), objects: safeObjects, logins, operations, getHealth: admittedHealth, admitRequest: callback => admit(callback), clock, onError, ...serviceLimits });
         const address=await service.listen({ host, port });
         try {
           if (closing || draining || closed) fail('SERVICE_CLOSED', 'Startup lost admission');
+          if (derivedRuntime && derivedConfig?.reconciler !== false) {
+            derivedRuntime.startReconciler({ onError, ...(derivedConfig?.reconciler ?? {}) });
+          }
           if (shared || workerIntervalMs) {
             const subscriptions=[...effectSubscriptions(engine,{ drain:drainEffects }),...(inbox?.subscriptions()??[])];
             if (shared) stopScheduler=await shared.register(subscriptions);
             else {
-              const scheduler=createRootScheduler({ subscriptions, clock, onError });
+              const scheduler=createRootScheduler({ subscriptions, clock, onError, ...schedulerOptions });
               stopScheduler=scheduler.stop;
               scheduler.start({ reconcileMs:workerIntervalMs, maxJobs });
             }
@@ -199,6 +216,7 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
           if (closing || draining || closed) fail('SERVICE_CLOSED', 'Startup lost admission');
           serving=true;
         } catch(error) {
+          await derivedRuntime?.stopReconciler?.();
           await stopScheduler?.();
           stopScheduler=undefined;
           await service.close();
@@ -210,5 +228,5 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
   }
   const admittedBootstrap = input => { try { return admit(() => bootstrap(input)); } catch (error) { return Promise.reject(error); } };
   const admittedHealth = () => { if (closed || closing || draining) return Promise.resolve({ status: 'stopped' }); try { return admit(health, true); } catch (error) { return Promise.reject(error); } };
-  return Object.freeze({ descriptor: Object.freeze(descriptor), storage, catalog, engine: safeEngine, identity: safeIdentity, keyring, custody: safeCustody, proofs: safeProofs, objects: safeObjects, worker: safeWorker, ...(inbox?{drainWebhooks:(...args)=>admit(()=>inbox.drain(...args))}:{}), bootstrap: admittedBootstrap, health: admittedHealth, start, drainEffects, quiesce, close });
+  return Object.freeze({ descriptor: Object.freeze(descriptor), storage, catalog, engine: safeEngine, identity: safeIdentity, ...(authChannel ? { authChannel } : {}), ...(derivedRuntime ? { derived: derivedRuntime } : {}), keyring, custody: safeCustody, proofs: safeProofs, objects: safeObjects, worker: safeWorker, ...(inbox?{drainWebhooks:(...args)=>admit(()=>inbox.drain(...args))}:{}), bootstrap: admittedBootstrap, health: admittedHealth, start, drainEffects, quiesce, close });
 }
