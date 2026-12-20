@@ -43,9 +43,20 @@ const text=(a,b)=>Buffer.compare(Buffer.from(a),Buffer.from(b));
 export function createEngine(configuration){
   fields(configuration,['store','catalog','tenant','limits','derived'],['store','catalog','tenant']);
   const {store,catalog,tenant,limits:configured={},derived:derivedOpt}=configuration;
-  const derived = derivedOpt === true
-    ? (catalog?.derivedDefinitions?.length ? createDerivedRuntime({ store, catalog }) : undefined)
-    : derivedOpt;
+  const derived =
+    derivedOpt === false
+      ? undefined
+      : derivedOpt === true || (derivedOpt === undefined && catalog?.derivedDefinitions?.length)
+        ? catalog?.derivedDefinitions?.length
+          ? createDerivedRuntime({
+              store,
+              catalog,
+              tenant,
+              monoids: catalog.derivedMonoids,
+              validators: catalog.derivedValidators,
+            })
+          : undefined
+        : derivedOpt;
   if(derived!==undefined&&typeof derived?.recordSourceTransitions!=='function')fail('INVALID_ENGINE','Invalid derived runtime');
   if(!(store?.capabilities?.serialized||store?.capabilities?.serializable)||typeof store.read!=='function'||typeof store.transact!=='function'||!catalog?.models)fail('INVALID_ENGINE','A serializable transactional store and prepared catalog are required');
   decodeDomain('id',tenant);const caps=limits(configured),tag=canonical(tenant);
@@ -340,7 +351,7 @@ export function createEngine(configuration){
       (plan?.mode !== 'paged' && [batchSize, onProgress, recovery].some(value => value !== undefined))
     ) fail('INVALID_ENGINE','Invalid paged index build options');
     if (plan && plan.mode !== 'generation') {
-      const config = { store, transaction, tenant, catalog, previous: fromCatalog, plan, caps, beforeCommit };
+      const config = { store, transaction, tenant, catalog, previous: fromCatalog, plan, caps, beforeCommit, derived };
       return plan.mode === 'paged'
         ? populateIndexes({ ...config, batchSize, onProgress, recovery })
         : replaceIndexes({ ...config, sources });

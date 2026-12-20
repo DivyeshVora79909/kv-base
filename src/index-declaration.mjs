@@ -59,6 +59,9 @@ function expandGroups(entries, binding) {
         partitionFields.some(field => !Object.hasOwn(roles, field)))
     )
       invalid('Expected one domain per partition field');
+    const packOrderings = packed
+      ? orderings.map(o => [o?.orderFields ?? [], o?.qualifier ?? null]).sort((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1))
+      : undefined;
     return orderings.map(ordering => {
       if (!ordering || typeof ordering !== 'object' || Array.isArray(ordering)) invalid('Invalid ordering');
       if (binding) {
@@ -91,7 +94,7 @@ function expandGroups(entries, binding) {
         roles: { ...roles, ...ordering.roles },
         ...(origin !== undefined && ordering.origin === undefined ? { origin } : {}),
         ...(participants !== undefined && ordering.participants === undefined ? { participants } : {}),
-        ...(packed ? { packGroup: groupIndex } : {}),
+        ...(packed ? { packGroup: packOrderings } : {}),
       };
     });
   });
@@ -203,12 +206,19 @@ export function lowerIndexes(definition) {
         ...(spec.validators === undefined ? {} : { validators: spec.validators }),
       };
       declaration.views[id] = { contract: id };
-      const packKey = spec.packGroup !== undefined ? `${modelId}#${spec.packGroup}` : undefined;
+      // Order-independent packKey derived from the declaring model, partition
+      // signature, and sorted orderings inside the packed class so reordering
+      // unrelated index declarations never shifts physical packed addresses.
+      const packKey =
+        spec.packGroup !== undefined
+          ? `${modelId}#${JSON.stringify([spec.partitionFields, spec.packGroup])}`
+          : undefined;
       indexes[id] = {
         signature,
         view: id,
         ...spec,
         origin,
+        explicitOrigin: spec.origin === true,
         ...(participants ? { participants } : {}),
         ...(packKey !== undefined ? { packKey } : {}),
       };

@@ -2,7 +2,7 @@ import { readBatches } from './kv-data.mjs';
 import { assertJson, fail, fingerprint } from './values.mjs';
 import { activeGenerationKey, catalogKey, definitionsKey, initialGeneration } from './keys.mjs';
 
-export const representationVersion = 6;
+export const representationVersion = 7;
 const mismatch = () => fail('CATALOG_MISMATCH', 'Installed definitions require validation or rebuilding');
 
 /** Build a deterministic, JSON-serializable manifest descriptor for a derived
@@ -37,6 +37,7 @@ export function derivedManifestDescriptor(def) {
     id: def.id,
     version: def.version ?? '1',
     consistency,
+    ...(def.shared === true ? { shared: true } : {}),
     shards,
     source: def.source,
     partitionFields,
@@ -97,12 +98,20 @@ export function catalogManifest(declaration, indexes, versions, { compactIds = t
     entries[fingerprint([kind, id])] = digest;
     return digest;
   }
+  add('format', 'representation', { representationVersion, compactIds });
   for (const [id, model] of Object.entries(declaration.models)) {
     const { variants, ...base } = model;
     if (variants) {
       const { cases, ...names } = variants;
       base.variants = names;
       for (const [tag, schema] of Object.entries(cases)) add('variant', [id, tag], schema);
+    }
+    if (Array.isArray(base.indexes)) {
+      base.indexes = [...base.indexes].sort((a, b) => {
+        const ka = JSON.stringify([a.partitionFields, a.orderFields, a.qualifier ?? null]);
+        const kb = JSON.stringify([b.partitionFields, b.orderFields, b.qualifier ?? null]);
+        return ka < kb ? -1 : ka > kb ? 1 : 0;
+      });
     }
     add('model', id, base);
     for (const binding of model.memberships ?? []) {

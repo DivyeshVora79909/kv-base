@@ -4,15 +4,20 @@
 
 **Verified locally on 2026-12-20** on branch `redesign/v2` (branched from `1a2b871`).
 Node `v26.12.0` ran:
-- `npm test`: **586 passing tests, 0 failures, 0 cancellations** (166 FoundationDB-only
+- `npm test`: **587 passing tests, 0 failures, 0 cancellations** (166 FoundationDB-only
   tests skipped because no local `fdbserver` binary is installed in this environment).
-  Includes 39 new independent tests across Phases 1–6, unified end-to-end integration,
-  deterministic correctness hardening (`test/phase-correctness.test.mjs`), and
-  multi-engine redesign conformance across Memory, SQLite, and SurrealKV
-  (`test/phase-multi-engine.test.mjs`).
+  Includes 40 new independent tests across Phases 1–6, unified end-to-end integration,
+  deterministic correctness hardening (`test/phase-correctness.test.mjs`, including all
+  P0/P1 regressions from the independent architectural audit), and multi-engine redesign
+  conformance across Memory, SQLite, and SurrealKV (`test/phase-multi-engine.test.mjs`).
 - `RUSTUP_TOOLCHAIN=1.95.0 npm run test:surrealkv`: **51 passing native SurrealKV tests,
   0 failures, 0 skips** (including SIGKILL crash recovery, reopen persistence, multi-tenant
   host, identity, reactive settlement, and backfill).
+- Independent audit replay (`review.mjs` across Memory, SQLite, and SurrealKV + all 7
+  independent control suites: 2,048 authority cases, 1,536 causal cases, 108 link cases,
+  4,107 composite queries / 500 pages, 43 rollback interruptions, 25,344 range checks
+  each on SQLite and SurrealKV, and 40 SurrealKV SIGKILL crash recoveries): all P0
+  blockers and targeted P1 correctness bugs verified fixed with 0 control failures.
 
 - **Phase 1 (`test/phase1-schema-identity.test.mjs`)**: origin vs. non-origin index
   declarations, participant allow-lists, 4th-element structural qualifiers, automatic

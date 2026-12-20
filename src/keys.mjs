@@ -60,7 +60,10 @@ export const indexRootsPrefix = (catalog, tenant, view) =>
 
 // Place the common owner dimension last in root keys only. The public
 // partition tuple and the AVL comparison order always stay as declared.
+// Packed classes store a shared container under `pack/<packKey>/`, so owner
+// prefix scans do not apply directly to packed views.
 export function ownerRootsPrefix(catalog, tenant, view, base, position) {
+  if (catalog.indexes[view]?.packKey !== undefined) return;
   if (catalog.indexes[view].rootOwner !== position) return;
   return indexRootsPrefix(catalog, tenant, view) + tuple(base.filter((_, i) => i !== position));
 }
@@ -91,8 +94,30 @@ export function sourcePartFromToken(token) {
 }
 export const packedRootKey = (catalog, tenant, packKey, partition) =>
   `${allRootsPrefix(catalog, tenant)}pack/${part(packKey)}/${tuple(partition)}`;
+export const packedRootsPrefix = (catalog, tenant, packKey) =>
+  `${allRootsPrefix(catalog, tenant)}pack/${part(packKey)}/`;
 export const packedNodeKey = (catalog, tenant, packKey, partition, token) =>
   `${allNodesPrefix(catalog, tenant)}pack/${part(packKey)}/${tuple(partition)}/${sourcePartFromToken(token)}`;
+export const packedNodesPrefix = (catalog, tenant, packKey) =>
+  `${allNodesPrefix(catalog, tenant)}pack/${part(packKey)}/`;
+export function physicalRootKey(catalog, scope) {
+  scope = normalizeScope(catalog, scope);
+  const idx = catalog.indexes?.[scope.view];
+  if (idx?.packKey !== undefined) {
+    const partition = decodeDomain(catalog.views[scope.view].contract.partition, scope.partition);
+    return packedRootKey(catalog, scope.tenant, idx.packKey, partition);
+  }
+  return rootKey(catalog, scope);
+}
+export function readPhysicalHeader(catalog, view, raw) {
+  if (raw === undefined) return undefined;
+  const idx = catalog.indexes?.[view];
+  if (idx?.packKey !== undefined) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) fail('CORRUPT_STATE', 'Invalid packed root container');
+    return Object.hasOwn(raw, view) ? raw[view] : undefined;
+  }
+  return raw;
+}
 export const indexNodesPrefix = (catalog, tenant, view) => allNodesPrefix(catalog, tenant) + viewPart(catalog, view) + '/';
 export function nodeKey(catalog, scope, token) {
   const [view, partition] = scopeParts(catalog, scope);

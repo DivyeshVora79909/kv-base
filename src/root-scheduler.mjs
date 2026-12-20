@@ -1,7 +1,7 @@
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { reconciliation, discoveryBatches } from './reconciliation.mjs';
 import { resolveIndex } from './index-declaration.mjs';
-import { rootKey } from './keys.mjs';
+import { rootKey, physicalRootKey, readPhysicalHeader } from './keys.mjs';
 import { countThrough } from './tree.mjs';
 import { rootIndexes } from './root-indexes.mjs';
 import { canonical, decodeDomain, fail } from './values.mjs';
@@ -271,7 +271,10 @@ export function createRootScheduler({
             for (let i = 0; i < items.length; i += 128)
               heads.push(
                 ...(await Promise.all(
-                  items.slice(i, i + 128).map(({ group }) => tx.get(rootKey(engine.catalog, group.scope))),
+                  items.slice(i, i + 128).map(async ({ group }) => {
+                    const raw = await tx.get(physicalRootKey(engine.catalog, group.scope));
+                    return readPhysicalHeader(engine.catalog, group.scope.view, raw);
+                  }),
                 )),
               );
             return heads;
@@ -486,14 +489,18 @@ export function createRootScheduler({
     group.failures = Math.min(step + 1, 6);
     group.retryAt = now() + (BigInt(retryMs) << BigInt(step));
   }
-  function launch(group, jobs) {
+  function launch(group, jobs, workerIndex = 0) {
     reserved += jobs;
     const outcome = { tenant: group.engine.tenant, resource: group.resource };
     const startedAt = performance.now();
     const slot = { id: group.id, jobs, resource: group.resource, task: null };
     activePerGroup.set(group.id, (activePerGroup.get(group.id) ?? 0) + 1);
     const task = Promise.resolve()
-      .then(() => (group.sparse ? group.run({ maxJobs: jobs }, group) : group.run({ maxJobs: jobs })))
+      .then(() =>
+        group.sparse
+          ? group.run({ maxJobs: jobs, workerIndex }, group)
+          : group.run({ maxJobs: jobs, workerIndex }),
+      )
       .then(
         result => {
           group.failures = 0;
@@ -662,8 +669,9 @@ export function createRootScheduler({
           if (running >= cap || remaining <= 0) continue;
           const perWorker = jobsPerWorker ?? Math.max(1, Math.ceil(remaining / Math.min(slotsLeft, cap - running)));
           const take = Math.min(perWorker, remaining, budgetLeft);
-          assignments.push({ group, jobs: take });
-          assignedPerGroup.set(group.id, (assignedPerGroup.get(group.id) ?? 0) + 1);
+          const workerIndex = assignedPerGroup.get(group.id) ?? 0;
+          assignments.push({ group, jobs: take, workerIndex });
+          assignedPerGroup.set(group.id, workerIndex + 1);
           jobsLeft.set(group.id, remaining - take);
           slotsLeft--;
           budgetLeft -= take;
@@ -671,7 +679,7 @@ export function createRootScheduler({
         }
       }
     }
-    return assignments.map(({ group, jobs }) => launch(group, jobs));
+    return assignments.map(({ group, jobs, workerIndex = 0 }) => launch(group, jobs, workerIndex));
   }
   async function dispatch(options) {
     if (!progress().pass && !started) await reconcile();
@@ -746,7 +754,7 @@ export function createRootScheduler({
       if (hint) return { ...hint, [scannedRoot]: header };
       const group = groups.get(id);
       if (!group?.sparse) return;
-      const { engine, index, scope, resource, due, priority, run } = group;
+      const { engine, index, scope, resource, due, priority, maxWorkers, run } = group;
       return {
         engine,
         index,
@@ -754,6 +762,7 @@ export function createRootScheduler({
         resource,
         due,
         priority: Number(priority),
+        ...(maxWorkers !== undefined ? { maxWorkers } : {}),
         run,
         [scannedRoot]: header,
       };

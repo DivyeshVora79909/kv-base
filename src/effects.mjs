@@ -433,7 +433,7 @@ export function createEffectWorker({engine,custody,providers,workerId='worker',c
       return {effectId:id,error:code};
     });
   }
-  async function drain({maxJobs=100,partition,limits}={}) {
+  async function drain({maxJobs=100,partition,limits,offset=0}={}) {
     const selected=partitions.filter(p=>partition===undefined || same(p,partition));
     if (!selected.length || !Number.isSafeInteger(maxJobs) || maxJobs<0 || (limits && !positive(limits.maxOutput)))
       fail('INVALID_EFFECT','Invalid worker budget or partition');
@@ -442,7 +442,7 @@ export function createEffectWorker({engine,custody,providers,workerId='worker',c
       const handle=state==='succeeded'?applyResult:['started','unknown'].includes(state)?reconcile:runOne;
       try { return await handle(sourceId,{...candidate,operation,state}); }
       catch(error) { return deferJobFailure(sourceId,error); }
-    },{maxJobs,limits,clock:()=>time(clock)});
+    },{maxJobs,limits,offset,clock:()=>time(clock)});
   }
   async function cancel(id){return transaction(async(tx,incarnation)=>{
     const effect=await get(tx,id);if(!effect)return {cancelled:false};

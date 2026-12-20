@@ -311,6 +311,22 @@ export function prepareCatalog(
       object(membership.inputs, 'Membership inputs');
       if (Object.keys(membership.inputs).length !== Object.keys(contract.inputs).length || Object.keys(membership.inputs).some(key => !own(contract.inputs, key))) fail('Membership input mismatch');
       for (const [key, expected] of Object.entries(contract.inputs)) selector(spec, membership.inputs[key], expected, declaration.models, allowsType);
+      // Equal-run `mode`/`stringMode` monoids are exact ONLY when equal values
+      // are contiguous in the index ordering (i.e. input matches order[0]).
+      for (const [aggName, aggSpec] of Object.entries(contract.aggregates)) {
+        if (
+          (aggSpec.monoid === 'mode' && effectiveMonoids.mode === standardMonoids.mode) ||
+          (aggSpec.monoid === 'stringMode' && effectiveMonoids.stringMode === standardMonoids.stringMode)
+        ) {
+          const order0 = Array.isArray(membership.order) ? membership.order[0] : membership.order;
+          const inputSel = membership.inputs[aggSpec.input];
+          if (canonical(order0) !== canonical(inputSel)) {
+            fail(
+              `Exact ${aggSpec.monoid} aggregate "${aggName}" on ${id}.${membership.slot} requires ordering by its input (order[0] must equal inputs.${aggSpec.input})`,
+            );
+          }
+        }
+      }
       if (membership.window && [...membership.partition, ...membership.order, ...Object.values(membership.inputs)].some(s=>s.path))
         fail('Charges must use local immutable inputs');
       if (!['reject', 'skip'].includes(membership.onMissing)) fail('Membership requires onMissing policy');
@@ -363,6 +379,37 @@ export function prepareCatalog(
       }
     }
     for (const view of packViews) indexes[view].packViews = packViews;
+  }
+  // Validate explicit origin indexes: when an index explicitly declares
+  // `origin: true` on a model whose own ID is partitioned (different from a
+  // self-partitioned model), every external participant model contributing a
+  // direct field to the id partition role must declare a reference to the
+  // declaring model so orphan child rows cannot exist without their origin.
+  for (const index of Object.values(indexes)) {
+    if (index.explicitOrigin !== true) continue;
+    const declaringModel = index.signature[0];
+    const contract = views[index.view].contract;
+    const idPositions = index.partitionFields
+      .map((f, i) => (contract.partition[i] === 'id' ? i : -1))
+      .filter(i => i >= 0);
+    for (const [modelId, model] of Object.entries(models)) {
+      if (modelId === declaringModel) continue;
+      for (const binding of model.memberships) {
+        if (binding.view !== index.view) continue;
+        const hasOriginRef = idPositions.some(pos => {
+          const sel = binding.partition[pos];
+          if (!sel || sel.path || !sel.field) return false;
+          return model.references.some(
+            ref => ref.field === sel.field && ref.targets.includes(declaringModel),
+          );
+        });
+        if (!hasOriginRef) {
+          fail(
+            `Origin index ${index.view} requires participant ${modelId} to declare a reference targeting ${declaringModel}`,
+          );
+        }
+      }
+    }
   }
   // Only a complete, dedicated scalar dimension proves exactly the incoming
   // relation. Shared/opening rows, path aliases and skipped projections cannot.
@@ -432,13 +479,17 @@ export function prepareCatalog(
   }
   // Validate and fingerprint derived index definitions so any change to derived
   // projections, subscriptions, consistency, shards, aggregates or versions
-  // updates catalog.manifest and catalog.identity.
+  // updates catalog.manifest and catalog.identity. Also validate acyclicity,
+  // consistency hierarchy (a transactional derived index cannot subscribe to an
+  // eventual parent), and unknown sources at catalog preparation time.
   const derivedDescriptors = [];
   const derivedIds = new Set();
+  const derivedById = new Map();
   for (const def of allDerivedDefinitions) {
     const descriptor = derivedManifestDescriptor(def);
     if (derivedIds.has(descriptor.id)) fail(`Duplicate derived index ${descriptor.id}`);
     derivedIds.add(descriptor.id);
+    derivedById.set(descriptor.id, descriptor);
     if (descriptor.aggregates && typeof descriptor.aggregates === 'object') {
       for (const agg of Object.values(descriptor.aggregates)) {
         const impl = own(effectiveMonoids, agg?.monoid) ? effectiveMonoids[agg.monoid] : undefined;
@@ -455,6 +506,38 @@ export function prepareCatalog(
       usedValidators[rule.use] = { version: impl.version };
     }
     derivedDescriptors.push(descriptor);
+  }
+  if (derivedDescriptors.length) {
+    const inDeg = new Map();
+    const children = new Map();
+    for (const d of derivedDescriptors) inDeg.set(d.id, 0);
+    for (const d of derivedDescriptors) {
+      if (d.source.kind === 'derived') {
+        const parent = derivedById.get(d.source.derivedId);
+        if (!parent) fail(`Unknown upstream derived index ${d.source.derivedId}`, 'INVALID_DERIVED');
+        if (d.consistency === 'transactional' && parent.consistency !== 'transactional') {
+          fail(
+            `Transactional derived index ${d.id} cannot subscribe to eventual derived index ${parent.id}`,
+            'INVALID_DERIVED',
+          );
+        }
+        inDeg.set(d.id, inDeg.get(d.id) + 1);
+        if (!children.has(parent.id)) children.set(parent.id, []);
+        children.get(parent.id).push(d.id);
+      }
+    }
+    const q = [...inDeg.entries()].filter(([, deg]) => deg === 0).map(([id]) => id);
+    let visited = 0;
+    while (q.length) {
+      const cur = q.shift();
+      visited++;
+      for (const nxt of children.get(cur) ?? []) {
+        const nextDeg = inDeg.get(nxt) - 1;
+        inDeg.set(nxt, nextDeg);
+        if (nextDeg === 0) q.push(nxt);
+      }
+    }
+    if (visited !== derivedDescriptors.length) fail('Cyclic derived index dependency detected', 'INVALID_DERIVED');
   }
   const hasReferencePaths = Object.values(models).some(model => model.paths.length);
   const physicalIds = assignPhysicalIds(declared, indexes, previous);
@@ -493,6 +576,9 @@ export function prepareCatalog(
     referentialCoverage,
     derivedDefinitions: allDerivedDefinitions,
     derivedDescriptors,
+    derivedMonoids: effectiveMonoids,
+    derivedValidators: effectiveValidators,
+    stateMachines,
     definition: cloneData(definition),
     compiled: declaration,
     contracts,

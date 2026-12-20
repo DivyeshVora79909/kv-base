@@ -2092,11 +2092,16 @@ are measured local observations, not a general capacity or heap guarantee.
   key tags that never renumber on additive extensions) and `autoReverse: true` (automatic
   deduction of dedicated single-dimension reverse indexes in `catalog.referentialCoverage`,
   falling back to `incoming/` entries whenever coverage is incomplete) are enabled by default.
-  `prepareCatalog(def, { previous, derivedIndexes })` also preserves sequential `catalog.physicalIds`,
-  compiles declarative model `stateHistory` specs, and hashes normalized derived definitions
-  (`derivedManifestDescriptor`) into `catalog.manifest` and `catalog.identity` so changes to
-  derived projections, subscriptions, consistency, shards or versions participate in catalog
-  compatibility and generation checks.
+  `prepareCatalog(def, { previous, derivedIndexes })` bumps `representationVersion` to `7`
+  (incorporating `{ representationVersion, compactIds }` into the catalog manifest so legacy
+  format-6 databases reject safely with `CATALOG_MISMATCH` instead of reading empty roots),
+  preserves sequential `catalog.physicalIds`, enforces origin referential declarations on
+  explicit `origin: true` indexes, enforces `order[0] === input` for exact equal-run
+  `mode`/`stringMode` monoids, compiles declarative model `stateHistory` specs (enforcing
+  append-only state-event history and final-state agreement inside `stage.mjs`), validates
+  derived graph acyclicity and consistency hierarchy (rejecting transactional subscribers of
+  eventual parents), and hashes normalized derived definitions (`derivedManifestDescriptor`)
+  into `catalog.manifest` and `catalog.identity`.
 - **Statistical, state-machine monoids and packed multi-order AVLs**:
   `standardMonoids` adds exact BigInt `variance`, `moments`, `mode` and `stringMode` alongside
   `sum`, `prefix`, `min`, `max` (with optional `remove`/`estimate`/`bounds` hooks).

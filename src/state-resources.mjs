@@ -135,8 +135,10 @@ export function defineStateMachine({
   }
 
   // mode === 'per-state': separate typed resource model per state, sharing the chronological index
+  const stateModelNames = Object.create(null);
   for (const state of states) {
     const modelName = stateModels?.[state]?.name ?? `${targetModel}_${state}`;
+    stateModelNames[state] = modelName;
     participantNames.push(modelName);
     const extraProps = stateModels?.[state]?.properties ?? {};
     const extraRequired = stateModels?.[state]?.required ?? [];
@@ -169,6 +171,7 @@ export function defineStateMachine({
   return freezeDeep({
     index,
     eventModel: null,
+    stateModelNames,
     rateIndex: null,
     targetIndexes: [historyIndexDecl],
     models,
@@ -221,8 +224,23 @@ export async function assertAuthoritativeState(
   record,
   { stateField = 'state', timeField = 'at' } = {},
 ) {
-  if (!catalog.models?.[`${record.model}StateEvent`]) return null;
-  const history = await readStateHistory(tx, catalog, tenant, record.model, record.id, { timeField });
+  const sm = catalog.stateMachines?.[record.model];
+  const hasSingleEvent = Boolean(catalog.models?.[`${record.model}StateEvent`]);
+  if (!sm && !hasSingleEvent) return null;
+  const index = sm ? sm.index : stateHistoryIndex(record.model, timeField);
+  const header = await tx.get(rootKey(catalog, { tenant, index, partition: [record.id] }));
+  const history = header
+    ? {
+        exists: true,
+        size: header.size,
+        valid: Boolean(header.aggregates.history?.valid),
+        first: header.aggregates.history?.first ?? null,
+        last: header.aggregates.history?.last ?? null,
+        total: header.aggregates.total ?? 0n,
+        lastAt: header.aggregates.lastAt ?? null,
+        counts: header.aggregates.counts ?? null,
+      }
+    : { exists: false, size: 0, valid: false, first: null, last: null, total: 0n, lastAt: null, counts: null };
   const currentState = record.data?.[stateField];
   if (!history.exists || !history.valid || history.last !== currentState) {
     throw Object.assign(
@@ -235,18 +253,30 @@ export async function assertAuthoritativeState(
   return history;
 }
 
-/** Build a new chronological StateEvent record whose `at` timestamp is derived
- * durably from the committed AVL root's `lastAt` aggregate (surviving process
- * restarts and backward clock jumps with zero process-local sequence counters).
+/** Build a new chronological StateEvent record (supporting both `single` and
+ * `per-state` stateHistory modes) whose `at` timestamp is derived durably from
+ * the committed AVL root's `lastAt` aggregate (surviving process restarts and
+ * backward clock jumps with zero process-local sequence counters).
  */
 export async function buildStateEventInTransaction(
   tx,
   catalog,
   tenant,
   record,
-  { now, stateField = 'state', timeField = 'at', detail, batchLastAt } = {},
+  { now, stateField = 'state', timeField = 'at', detail, extraData, batchLastAt } = {},
 ) {
-  const eventModel = `${record.model}StateEvent`;
+  const sm = catalog.stateMachines?.[record.model];
+  const state = record.data[stateField];
+  let eventModel = `${record.model}StateEvent`;
+  let isPerState = false;
+  if (sm) {
+    if (sm.eventModel) {
+      eventModel = sm.eventModel;
+    } else {
+      isPerState = true;
+      eventModel = sm.stateModelNames?.[state] ?? `${record.model}_${state}`;
+    }
+  }
   if (!catalog.models?.[eventModel]) return null;
   const nowBig = typeof now === 'bigint' ? now : BigInt(now);
   let prevLastAt = batchLastAt?.get(record.id) ?? null;
@@ -258,7 +288,6 @@ export async function buildStateEventInTransaction(
   const nextAt = prevLastAt !== null && prevLastAt >= scaled ? prevLastAt + 1n : scaled;
   if (batchLastAt) batchLastAt.set(record.id, nextAt);
   const at = String(nextAt);
-  const state = record.data[stateField];
   const id = `@system/state-event/${fingerprint([record.model, record.id, at, state])}`;
   return {
     id,
@@ -266,11 +295,8 @@ export async function buildStateEventInTransaction(
     owner: record.owner,
     model: eventModel,
     createdAt: String(nowBig),
-    data: {
-      targetId: record.id,
-      [timeField]: at,
-      state,
-      ...(detail !== undefined ? { detail } : {}),
-    },
+    data: isPerState
+      ? { targetId: record.id, [timeField]: at, ...(extraData ?? {}) }
+      : { targetId: record.id, [timeField]: at, state, ...(detail !== undefined ? { detail } : {}) },
   };
 }

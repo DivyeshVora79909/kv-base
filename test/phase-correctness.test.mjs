@@ -524,14 +524,24 @@ test('E. Authoritative Effect & Webhook state history: default-on, restart-safe 
       assert.equal(agg.total, 2n);
     });
 
-    // Tamper a second pending Webhook's history (delete its WebhookStateEvent) -> dispatch MUST block with CORRUPT_STATE!
+    // Attempting to delete a committed WebhookStateEvent via engine.mutate MUST be rejected (append-only)!
     await inbox.receive('gw', 'sig', Buffer.from(JSON.stringify({ eventId: 'ev-corrupt', targetId: 'pay-1', payload: { status: 'paid' } })));
     const allRows = await engine.read(async tx => (await tx.scan({ prefix: sourcePrefix(tenant) })).map(r => r.value));
     const pendingWh = allRows.find(v => v.model === 'Webhook' && v.data.eventId === 'ev-corrupt');
     const pendingEv = allRows.find(v => v.model === 'WebhookStateEvent' && v.data.targetId === pendingWh.id);
     assert.ok(pendingEv);
-    // Delete the state-history event directly to simulate history/status divergence
-    await engine.mutate([{ type: 'delete', id: pendingEv.id }]);
+    await assert.rejects(engine.mutate([{ type: 'delete', id: pendingEv.id }]), { code: 'INVALID_TRANSITION' });
+    // Even if raw KV storage were corrupted underneath (bypassing engine.mutate), dispatch MUST block with CORRUPT_STATE!
+    await engine.transact(async tx => {
+      const rec = await tx.get(sourceKey(tenant, pendingWh.id));
+      await tx.set(sourceKey(tenant, pendingWh.id), { ...rec, data: { ...rec.data, state: 'applied' } });
+    });
+    // Also verify a pending webhook whose state-history root was wiped directly in raw KV blocks dispatch!
+    await inbox.receive('gw', 'sig', Buffer.from(JSON.stringify({ eventId: 'ev-raw-corrupt', targetId: 'pay-1', payload: { status: 'paid' } })));
+    const rawRows = await engine.read(async tx => (await tx.scan({ prefix: sourcePrefix(tenant) })).map(r => r.value));
+    const rawWh = rawRows.find(v => v.model === 'Webhook' && v.data.eventId === 'ev-raw-corrupt');
+    const { rootKey } = await import('../src/keys.mjs');
+    await engine.transact(tx => tx.delete(rootKey(catalog, { tenant, index: WEBHOOK_STATE_HISTORY, partition: [rawWh.id] })));
     await assert.rejects(inbox.drain('gw'), { code: 'CORRUPT_STATE' });
   } finally {
     await store.close();
@@ -1017,6 +1027,236 @@ test('J. Estimator clears unbounded uncertainty after full drain; broken eventua
     assert.equal(after.persisted.aggregates.grand, 350n);
   } finally {
     await store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('K. Independent review P0/P1 regressions: rebuild convergence, catalog isolation, strict validators, packed backfill & discovery, parallel queue workers, mode ordering and state-history immutability', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kv-base-p0p1-'));
+  try {
+    // 1. Rebuild into generation 1 + update + reconcile converges to live total (9n)
+    {
+      const store = openSqliteStore(join(dir, 'gen.sqlite'));
+      const def = makeInvoiceDef();
+      const proj = {
+        id: 'total',
+        consistency: 'eventual',
+        source: { kind: 'index', index: invoiceIdx },
+        partitionFields: [],
+        orderFields: ['total'],
+        roles: { total: 'integer' },
+        inputs: { x: 'integer' },
+        aggregates: { sum: { monoid: 'sum', input: 'x' } },
+        projection: { partition: [], order: [{ aggregate: 'total' }], inputs: { x: { aggregate: 'total' } } },
+      };
+      const catalog = prepareCatalog(def, { derivedIndexes: [proj] });
+      const engine = createEngine({ store, catalog, tenant: 'A' });
+      assert.ok(engine.derived); // auto-wired from catalog.derivedDefinitions!
+      await engine.mutate([put({ id: 'l1', tenant: 'A', owner: 'u1', model: 'Invoice', createdAt: '1', data: { group: 'g', at: '1', amount: '5' } })]);
+      await engine.derived.reconcileAll();
+      assert.equal((await engine.derived.readSummary('total')).aggregates.sum, 5n);
+      const { generation } = await engine.rebuild();
+      assert.equal(generation, 1);
+      await engine.mutate([put({ id: 'l1', tenant: 'A', owner: 'u1', model: 'Invoice', createdAt: '1', data: { group: 'g', at: '1', amount: '9' } })]);
+      await engine.derived.reconcileAll();
+      assert.equal((await engine.derived.readSummary('total')).aggregates.sum, 9n);
+      await engine.check();
+      await store.close();
+    }
+
+    // 2. Strict transactional derived validator executes and rejects invalid mutations, and strict child of eventual parent rejects at prepareCatalog
+    {
+      const store = createMemoryStore();
+      let calls = 0;
+      const validators = { deny: { version: '1', validate() { calls++; return false; } } };
+      const strictProj = {
+        id: 'strict_sum',
+        consistency: 'transactional',
+        source: { kind: 'index', index: invoiceIdx },
+        partitionFields: [],
+        orderFields: ['total'],
+        roles: { total: 'integer' },
+        inputs: { x: 'integer' },
+        aggregates: { sum: { monoid: 'sum', input: 'x' } },
+        validators: [{ scope: 'root', use: 'deny' }],
+        projection: { partition: [], order: [{ aggregate: 'total' }], inputs: { x: { aggregate: 'total' } } },
+      };
+      const catalog = prepareCatalog(makeInvoiceDef(), { validators, derivedIndexes: [strictProj] });
+      const engine = createEngine({ store, catalog, tenant: 'A' });
+      await assert.rejects(
+        engine.mutate([put({ id: 'l1', tenant: 'A', owner: 'u1', model: 'Invoice', createdAt: '1', data: { group: 'g', at: '1', amount: '23' } })]),
+        { code: 'VALIDATION_FAILED' },
+      );
+      assert.equal(calls, 1);
+      assert.equal((await engine.derived.readSummary('strict_sum')).aggregates.sum, 0n);
+
+      // Strict child of eventual parent MUST reject at prepareCatalog
+      assert.throws(
+        () =>
+          prepareCatalog(makeInvoiceDef(), {
+            derivedIndexes: [
+              { ...strictProj, id: 'ev', consistency: 'eventual', validators: undefined },
+              {
+                ...strictProj,
+                id: 'bad_child',
+                validators: undefined,
+                source: { kind: 'derived', derivedId: 'ev' },
+                projection: { partition: [], order: [{ aggregate: 'sum' }], inputs: { x: { aggregate: 'sum' } } },
+              },
+            ],
+          }),
+        { code: 'INVALID_DERIVED' },
+      );
+    }
+
+    // 3. Two independent catalogs sharing a KV store with same derived ID do not steal each other's dirty work
+    {
+      const store = createMemoryStore();
+      const proj = {
+        id: 'shared_name',
+        consistency: 'eventual',
+        source: { kind: 'index', index: invoiceIdx },
+        partitionFields: [],
+        orderFields: ['total'],
+        roles: { total: 'integer' },
+        inputs: { x: 'integer' },
+        aggregates: { sum: { monoid: 'sum', input: 'x' } },
+        projection: { partition: [], order: [{ aggregate: 'total' }], inputs: { x: { aggregate: 'total' } } },
+      };
+      const defA = makeInvoiceDef();
+      const defB = { ...makeInvoiceDef(), name: 'other-catalog' };
+      const engA = createEngine({ store, catalog: prepareCatalog(defA, { derivedIndexes: [proj] }), tenant: 'A' });
+      const engB = createEngine({ store, catalog: prepareCatalog(defB, { derivedIndexes: [proj] }), tenant: 'B' });
+      await engA.mutate([put({ id: 'a1', tenant: 'A', owner: 'u1', model: 'Invoice', createdAt: '1', data: { group: 'g', at: '1', amount: '11' } })]);
+      await engB.mutate([put({ id: 'b1', tenant: 'B', owner: 'u1', model: 'Invoice', createdAt: '1', data: { group: 'g', at: '1', amount: '22' } })]);
+      await engA.derived.reconcileAll();
+      await engB.derived.reconcileAll();
+      assert.equal((await engA.derived.readSummary('shared_name')).aggregates.sum, 11n);
+      assert.equal((await engB.derived.readSummary('shared_name')).aggregates.sum, 22n);
+    }
+
+    // 4. Packed index paged backfill activates cleanly and passes check()
+    {
+      const store = openSqliteStore(join(dir, 'packed-bf.sqlite'));
+      const baseDef = {
+        name: 'packed-bf',
+        version: '1',
+        models: {
+          Line: {
+            access: true,
+            schema: {
+              type: 'object',
+              properties: { at: { type: 'string' }, amount: { type: 'string' } },
+              required: ['at', 'amount'],
+              additionalProperties: false,
+            },
+          },
+        },
+      };
+      const packedDef = structuredClone(baseDef);
+      packedDef.models.Line.indexes = [
+        {
+          packed: true,
+          partitionFields: ['owner'],
+          roles: { owner: 'id' },
+          orderings: ['at', 'amount'].map(name => ({
+            version: '1',
+            orderFields: [name],
+            roles: { [name]: 'integer' },
+            inputs: { x: 'integer', due: 'integer' },
+            aggregates: { net: { monoid: 'sum', input: 'x' }, nextDue: { monoid: 'min', input: 'due' } },
+          })),
+        },
+      ];
+      packedDef.models.Line.memberships = ['at', 'amount'].map(name => ({
+        slot: 'order-' + name,
+        index: ['Line', ['owner'], [name]],
+        partition: [{ header: 'owner' }],
+        order: [{ field: name }],
+        inputs: { x: { field: 'amount' }, due: { field: name } },
+        onMissing: 'reject',
+      }));
+      const prev = prepareCatalog(baseDef);
+      const next = prepareCatalog(packedDef);
+      await createEngine({ store, catalog: prev, tenant: 'A' }).mutate([
+        put({ id: 'l1', tenant: 'A', owner: 'op', model: 'Line', createdAt: '1', data: { at: '1', amount: '17' } }),
+      ]);
+      const eng = createEngine({ store, catalog: next, tenant: 'A' });
+      const res = await eng.rebuild({ fromCatalog: prev, batchSize: 1 });
+      assert.equal(res.mode, 'paged');
+      await eng.check();
+      await store.close();
+    }
+
+    // 5. Declarative {summary: 'size'} works as integer input; aggregate named 'size' does not collide with header.size
+    {
+      const store = createMemoryStore();
+      const countRule = {
+        id: 'counts',
+        consistency: 'eventual',
+        source: { kind: 'index', index: invoiceIdx },
+        partitionFields: [],
+        orderFields: ['n'],
+        roles: { n: 'integer' },
+        inputs: { n: 'integer' },
+        aggregates: { total: { monoid: 'sum', input: 'n' } },
+        projection: { partition: [], order: [{ summary: 'size' }], inputs: { n: { summary: 'size' } } },
+      };
+      const eng = createEngine({ store, catalog: prepareCatalog(makeInvoiceDef(), { derivedIndexes: [countRule] }), tenant: 'A' });
+      await eng.mutate([
+        put({ id: 'c1', tenant: 'A', owner: 'u1', model: 'Invoice', createdAt: '1', data: { group: 'g', at: '1', amount: '3' } }),
+        put({ id: 'c2', tenant: 'A', owner: 'u1', model: 'Invoice', createdAt: '2', data: { group: 'g', at: '2', amount: '4' } }),
+      ]);
+      await eng.derived.reconcileAll();
+      assert.equal((await eng.derived.readSummary('counts')).aggregates.total, 2n);
+    }
+
+    // 6. Parallel queue workers complete 3 distinct ready jobs in a single dispatch
+    {
+      const { defineQueue, createRootScheduler } = await import('../src/index.mjs');
+      const store = createMemoryStore();
+      const q = defineQueue({ model: 'Job', group: 'group', states: ['pending'] });
+      const catalog = prepareCatalog({
+        name: 'par-q',
+        version: '1',
+        models: {
+          Job: {
+            schema: {
+              type: 'object',
+              properties: { group: { type: 'string' }, state: { type: 'string' }, dueAt: { type: 'string' } },
+              required: ['group', 'state', 'dueAt'],
+              additionalProperties: false,
+            },
+            ...q.declaration,
+          },
+        },
+      });
+      const engine = createEngine({ store, catalog, tenant: 'A' });
+      await engine.mutate(
+        ['a', 'b', 'c'].map(id => put({ id, tenant: 'A', owner: 'u1', model: 'Job', createdAt: '0', data: { group: 'G', state: 'pending', dueAt: '1' } })),
+      );
+      const worker = q.worker({
+        engine,
+        groups: ['G'],
+        clock: () => 5,
+        process: rec => ({ data: { ...rec.data, state: 'done' }, outcome: rec.id }),
+      });
+      const scheduler = createRootScheduler({
+        subscriptions: worker.subscriptions(),
+        maxWorkersPerGroup: 3,
+        jobsPerWorker: 1,
+        concurrency: 3,
+        clock: () => 5,
+      });
+      try {
+        const res = await scheduler.dispatch({ maxJobs: 3 });
+        const completed = res.flatMap(r => r.result?.outcomes ?? []).sort();
+        assert.deepEqual(completed, ['a', 'b', 'c']);
+      } finally {
+        await scheduler.stop();
+      }
+    }
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

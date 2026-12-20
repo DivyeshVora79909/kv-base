@@ -83,13 +83,15 @@ export function defineQueue({
       index,
       partition,
       resource: resource(partition[0]),
-      run: ({ maxJobs }) => run({ partition, maxJobs }),
+      run: ({ maxJobs, workerIndex = 0 }) => run({ partition, maxJobs, offset: workerIndex * maxJobs }),
     }));
   }
-  async function drain(engine, selected, handle, { clock = Date.now, maxJobs = 32, limits = defaults } = {}) {
+  async function drain(engine, selected, handle, { clock = Date.now, maxJobs = 32, limits = defaults, offset = 0 } = {}) {
     if (
       !Number.isSafeInteger(maxJobs) ||
       maxJobs < 0 ||
+      !Number.isSafeInteger(offset) ||
+      offset < 0 ||
       !Number.isSafeInteger(limits.maxOutput) ||
       limits.maxOutput < 1 ||
       !Array.isArray(selected) ||
@@ -103,9 +105,12 @@ export function defineQueue({
     for (const tuple of choices)
       if (!Array.isArray(tuple) || tuple.length !== 2 || !active.includes(tuple[1])) invalid();
     if (new Set(choices.map(p => canonical(p))).size !== choices.length) invalid();
+    let skip = offset;
     while (outcomes.length < maxJobs) {
       const now = decodeDomain('integer', String(clock()));
-      const end = choices.length === 1 ? Math.min(limits.maxOutput, maxJobs - outcomes.length) : 1;
+      const count = choices.length === 1 ? Math.min(limits.maxOutput, maxJobs - outcomes.length) : 1;
+      const startRank = choices.length === 1 ? skip : 0;
+      const endRank = startRank + count;
       const candidates = await engine.read(async tx => {
         const pages = await Promise.all(
           choices.map(async partition => {
@@ -114,7 +119,7 @@ export function defineQueue({
               catalog,
               { tenant, index, partition },
               {
-                ranks: { start: 0, end },
+                ranks: { start: startRank, end: endRank },
                 ...(priority === undefined ? { range: { upper: { value: [now] } } } : {}),
                 limits,
               },
@@ -131,8 +136,18 @@ export function defineQueue({
           )
           .slice(0, 1);
       });
-      if (!candidates.length) break;
-      for (const candidate of candidates) outcomes.push(await handle(candidate));
+      if (!candidates.length) {
+        if (skip > 0) {
+          skip = 0;
+          continue;
+        }
+        break;
+      }
+      skip = 0;
+      for (const candidate of candidates) {
+        const res = await handle(candidate);
+        if (res !== undefined) outcomes.push(res);
+      }
     }
     return { outcomes };
   }
@@ -188,7 +203,7 @@ export function defineQueue({
         checkFence ? { beforeCommit: checkFence } : {},
       );
     }
-    async function run({ partition, maxJobs, limits } = {}) {
+    async function run({ partition, maxJobs, limits, offset = 0 } = {}) {
       if (partition !== undefined && (!Array.isArray(partition) || !allowed.includes(partition[0]))) invalid();
       if (checkFence) await checkFence();
       return drain(
@@ -204,7 +219,7 @@ export function defineQueue({
             return apply(candidate, handle);
           }
         },
-        { clock, maxJobs, limits },
+        { clock, maxJobs, limits, offset },
       );
     }
     return Object.freeze({ drain: run, subscriptions: () => subscriptions(engine, allowed, run, resource) });

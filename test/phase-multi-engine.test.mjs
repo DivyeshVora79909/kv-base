@@ -220,8 +220,8 @@ for (const backend of ['memory', 'sqlite', 'surrealkv']) {
         });
         await engine.check();
 
-        // Transactional derived index is immediately consistent; eventual estimator tracks 600n before reconciliation
-        assert.equal((await derived.readSummary('live_tx_sum')).aggregates.grand, 600n);
+        // Transactional derived index is immediately consistent (tenant-scoped by default); eventual estimator tracks 600n before reconciliation
+        assert.equal((await derived.readSummary('live_tx_sum', [], { tenant })).aggregates.grand, 600n);
         assert.equal(derived.estimate('tenant_balance', [tenant]).estimated.aggregates.total, 600n);
 
         // Reconcile eventual derived index via adaptive reconcileStep
@@ -361,7 +361,7 @@ for (const backend of ['memory', 'sqlite', 'surrealkv']) {
           const reopenedDerived = createDerivedRuntime({ store: reopenedStore, catalog, clock });
 
           assert.equal((await reopenedDerived.readSummary('tenant_balance', [tenant])).aggregates.total, 600n);
-          assert.equal((await reopenedDerived.readSummary('live_tx_sum')).aggregates.grand, 600n);
+          assert.equal((await reopenedDerived.readSummary('live_tx_sum', [], { tenant })).aggregates.grand, 600n);
           await reopenedEngine.read(async tx => {
             const effHist = await treeAggregate(tx, catalog, { tenant, index: EFFECT_STATE_HISTORY, partition: ['eff-multi'] });
             assert.equal(effHist.history.valid, true);

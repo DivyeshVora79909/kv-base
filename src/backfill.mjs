@@ -3,7 +3,7 @@ import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { backfillGeneration, metadataOnly, writeCatalog } from './catalog-storage.mjs';
 import { projectRecord } from './catalog.mjs';
 import { checkTrees, checkValidators } from './check.mjs';
-import { catalogKey, indexNodesPrefix, indexRootsPrefix, rootKey, sourceKey, sourcePrefix } from './keys.mjs';
+import { catalogKey, indexNodesPrefix, indexRootsPrefix, packedRootsPrefix, packedNodesPrefix, packedRootKey, rootKey, sourceKey, sourcePrefix } from './keys.mjs';
 import { readBatches } from './kv-data.mjs';
 import { oracleMembers, sourceOracle } from './oracle.mjs';
 import { readWindow } from './read-window.mjs';
@@ -21,7 +21,13 @@ const limited = () => fail('WORK_LIMIT', 'Index backfill budget exceeded');
 // An added slot on an existing contributor can leave its index identity
 // unchanged. Compare bindings as well as the contract and contributor IDs.
 export function indexPlan(previous, catalog) {
-  if (metadataOnly(previous, catalog)) return { mode: 'install', views: [] };
+  const prevDerived = new Map((previous.derivedDescriptors ?? []).map(d => [d.id, d]));
+  const newDerivedIds = [];
+  for (const d of catalog.derivedDescriptors ?? []) {
+    const old = prevDerived.get(d.id);
+    if (!old || !same(old, d)) newDerivedIds.push(d.id);
+  }
+  if (metadataOnly(previous, catalog)) return { mode: 'install', views: [], derivedIds: newDerivedIds };
   const views = new Set();
   for (const [id, spec] of Object.entries(catalog.indexes))
     if (spec.identity !== previous.indexes[id]?.identity) views.add(id);
@@ -30,7 +36,7 @@ export function indexPlan(previous, catalog) {
     for (const binding of model.memberships)
       if (!before.has(binding.slot) || !same(before.get(binding.slot), binding)) views.add(binding.view);
   }
-  if (!views.size) return { mode: 'install', views: [] };
+  if (!views.size) return { mode: 'install', views: [], derivedIds: newDerivedIds };
   const replaces = [...views].some(view => previous.indexes[view]);
   // A changed existing range may have generated dependants. Their output
   // and subscriptions must still agree with a complete replay.
@@ -57,6 +63,7 @@ export function indexPlan(previous, catalog) {
   return {
     mode: replaces || window ? 'atomic' : 'paged',
     views: [...views],
+    derivedIds: newDerivedIds,
     selected: {
       ...catalog,
       models,
@@ -66,10 +73,17 @@ export function indexPlan(previous, catalog) {
   };
 }
 
-const prefixes = (catalog, tenant, view) => [
-  indexRootsPrefix(catalog, tenant, view),
-  indexNodesPrefix(catalog, tenant, view),
-];
+function prefixes(catalog, tenant, view) {
+  const packKey = catalog.indexes?.[view]?.packKey;
+  if (packKey !== undefined) {
+    return [packedRootsPrefix(catalog, tenant, packKey), packedNodesPrefix(catalog, tenant, packKey)];
+  }
+  return [indexRootsPrefix(catalog, tenant, view), indexNodesPrefix(catalog, tenant, view)];
+}
+
+function uniquePrefixes(catalog, tenant, views) {
+  return [...new Set(views.flatMap(view => prefixes(catalog, tenant, view)))];
+}
 
 const oracleSources = (paths, tenant) =>
   new Map(Array.from(paths, ([id, value]) => [canonical([tenant, id]), value]));
@@ -111,11 +125,15 @@ export async function replaceIndexes({
   sources,
   caps,
   beforeCommit,
+  derived,
 }) {
   return store.transact(
     async raw => {
       const current = await backfillGeneration(raw, tenant, previous, catalog);
       if (plan.mode === 'install') {
+        if (derived && plan.derivedIds?.length) {
+          await derived.seedTenantInTransaction(transaction(raw, current.generation), tenant, plan.derivedIds);
+        }
         await writeCatalog(raw, catalog, tenant, current);
         return { mode: plan.mode, indexes: 0, generation: current.generation, retirement: { removed: 0 } };
       }
@@ -134,8 +152,13 @@ export async function replaceIndexes({
       const roots = new Map(),
         nodes = new Map();
       let candidateBytes = 0;
+      const seenRootPrefixes = new Set(),
+        seenNodePrefixes = new Set();
       for (const view of plan.views) {
         for (const [i, prefix] of prefixes(catalog, tenant, view).entries()) {
+          const seen = i === 0 ? seenRootPrefixes : seenNodePrefixes;
+          if (seen.has(prefix)) continue;
+          seen.add(prefix);
           const remaining = caps.maxCandidateKeys - roots.size - nodes.size;
           const page = await tx.scan({ prefix, limit: remaining + 1 });
           if (page.length > remaining) limited();
@@ -148,6 +171,9 @@ export async function replaceIndexes({
       }
       const { trees } = sourceOracle(plan.selected, witness.records);
       checkTrees(plan.selected, rows, trees, roots, nodes);
+      if (derived && plan.derivedIds?.length) {
+        await derived.seedTenantInTransaction(tx, tenant, plan.derivedIds);
+      }
       await writeCatalog(raw, catalog, tenant, current);
       const publicationCheck = { sources: rows.length, trees: roots.size, occurrences: nodes.size };
       return {
@@ -241,12 +267,13 @@ export async function populateIndexes({
   batchSize = 128,
   onProgress,
   recovery,
+  derived,
 }) {
   const limit = Math.min(batchSize, caps.maxSources);
   if (!limit) limited();
   const key = catalogKey(tenant),
     owner = randomUUID();
-  const spaces = plan.views.flatMap(view => prefixes(catalog, tenant, view));
+  const spaces = uniquePrefixes(catalog, tenant, plan.views);
   const { current, initial } = await store.transact(async raw => {
     const lock = await raw.get(key);
     const pending =
@@ -348,6 +375,7 @@ export async function populateIndexes({
       nodes = 0,
       occurrences = 0;
     for (const view of plan.views) {
+      const packKey = catalog.indexes?.[view]?.packKey;
       const [roots, entries] = prefixes(catalog, tenant, view);
       for await (const page of pages(roots)) {
         // Pack small partitions together. Large trees advance by rank.
@@ -366,10 +394,16 @@ export async function populateIndexes({
           checks = [];
           size = 0;
         }
-        for (const { key: physical, value: header } of page) {
+        for (const { key: physical, value: raw } of page) {
+          const header = packKey !== undefined ? raw?.[view] : raw;
+          if (packKey !== undefined && header === undefined) continue;
           const scope = { tenant, view, partition: header.partition };
+          const expectedKey =
+            packKey !== undefined
+              ? packedRootKey(catalog, tenant, packKey, header.partition)
+              : rootKey(catalog, scope);
           ensure(
-            rootKey(catalog, scope) === physical &&
+            expectedKey === physical &&
               Number.isSafeInteger(header.size) &&
               header.size > 0 &&
               typeof header.revision === 'string' &&
@@ -388,12 +422,23 @@ export async function populateIndexes({
         }
         if (size) await verify();
       }
-      for await (const page of pages(entries)) nodes += page.length;
+      for await (const page of pages(entries)) {
+        if (packKey !== undefined) {
+          for (const { value: container } of page) {
+            if (container && typeof container === 'object' && Object.hasOwn(container, view)) nodes++;
+          }
+        } else {
+          nodes += page.length;
+        }
+      }
     }
     ensure(nodes === occurrences && occurrences === state.occurrences, 'Index inventory size');
     const activation = await store.transact(
       async raw => {
-        await guarded(raw);
+        const tx = await guarded(raw);
+        if (derived && plan.derivedIds?.length) {
+          await derived.seedTenantInTransaction(tx, tenant, plan.derivedIds);
+        }
         await writeCatalog(raw, catalog, tenant, current);
         return raw.inspect();
       },

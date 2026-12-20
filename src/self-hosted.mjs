@@ -106,7 +106,22 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
     if (derivedConfig) {
       derivedRuntime = typeof derivedConfig.recordSourceTransitions === 'function'
         ? derivedConfig
-        : createDerivedRuntime({ store: storage, catalog, clock, ...derivedConfig });
+        : createDerivedRuntime({
+            store: storage,
+            catalog,
+            monoids: catalog.derivedMonoids,
+            validators: catalog.derivedValidators,
+            clock,
+            ...derivedConfig,
+          });
+    } else if (catalog.derivedDefinitions?.length) {
+      derivedRuntime = createDerivedRuntime({
+        store: storage,
+        catalog,
+        monoids: catalog.derivedMonoids,
+        validators: catalog.derivedValidators,
+        clock,
+      });
     }
     engine = createEngine({ store: storage, catalog, tenant: descriptor.tenant, ...(derivedRuntime ? { derived: derivedRuntime } : {}), ...(engineLimits ? { limits: engineLimits } : {}) });
     if (!catalog.indexes[indexId(EFFECT_QUEUE)]) fail('INVALID_DEPLOYMENT','Runtime requires the operation and state effect queue');

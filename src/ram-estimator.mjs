@@ -49,8 +49,9 @@ export function createRamEstimator({
   let processingBuffer = new Map();
   let overflowCount = 0;
 
-  function observe(sourceKey, { oldContrib = null, newContrib = null, at = Date.now(), sourceDigest = null } = {}) {
+  function observe(sourceKey, { oldContrib = null, newContrib = null, at = Date.now(), sourceDigest = null, unbounded = false } = {}) {
     if (typeof sourceKey !== 'string' || !sourceKey.length) invalid('sourceKey must be a nonempty string');
+    if (unbounded) isUnboundedUnknown = true;
     const existing = activeBuffer.get(sourceKey);
     if (existing) {
       existing.newContrib = newContrib ? structuredClone(newContrib) : null;

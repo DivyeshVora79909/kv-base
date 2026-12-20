@@ -246,6 +246,7 @@ test('Phase 3: multi-level acyclic propagation, oldest-first partial reconciliat
       {
         id: 'tx_live_sum',
         consistency: 'transactional',
+        shared: true,
         source: { kind: 'index', index: invoiceIdx },
         subscribeFields: ['balance'],
         partitionFields: [],

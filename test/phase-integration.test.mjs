@@ -144,7 +144,7 @@ test('Unified integration: engine.mutate auto-tracks derived indexes + RAM estim
       put({ id: 'i2', tenant, owner: 'u1', model: 'Invoice', createdAt: '2', data: { group: 'g2', effectiveAt: '20', amount: '250' } }),
     ]);
 
-    assert.equal((await derived.readSummary('global_tx')).aggregates.liveTotal, 350n);
+    assert.equal((await derived.readSummary('global_tx', [], { tenant })).aggregates.liveTotal, 350n);
     assert.equal((await derived.discoverDirty('global_eventual')).length, 2);
     assert.equal(estimator.estimate().estimated.aggregates.grandTotal, 350n);
 
@@ -156,7 +156,7 @@ test('Unified integration: engine.mutate auto-tracks derived indexes + RAM estim
       ),
       /abort-tx/,
     );
-    assert.equal((await derived.readSummary('global_tx')).aggregates.liveTotal, 350n);
+    assert.equal((await derived.readSummary('global_tx', [], { tenant })).aggregates.liveTotal, 350n);
     assert.equal((await derived.discoverDirty('global_eventual')).length, 2);
     assert.equal(estimator.estimate().estimated.aggregates.grandTotal, 350n);
 

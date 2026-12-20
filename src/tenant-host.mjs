@@ -13,7 +13,7 @@ import { discoveryPage } from './reconciliation.mjs';
 import { createRootScheduler, scannedRoot, knownRoot, validateSubscriptions } from './root-scheduler.mjs';
 import { mutateInTransaction } from './mutate.mjs';
 import { namespace } from './namespace.mjs';
-import { rootKey, sourceKey, sourcePrefix, timedRootsPrefix } from './keys.mjs';
+import { rootKey, sourceKey, sourcePrefix, timedRootsPrefix, packedRootsPrefix } from './keys.mjs';
 import { assertJson, canonical, cloneData, decodeDomain, fail } from './values.mjs';
 
 // The ordered primary keys of these private sources form the directory.
@@ -73,9 +73,23 @@ export function createTenantHost({
   const derivedRuntime = derivedConfig
     ? typeof derivedConfig.recordSourceTransitions === 'function'
       ? derivedConfig
-      : createDerivedRuntime({ store, catalog, clock, ...derivedConfig })
+      : createDerivedRuntime({
+          store,
+          catalog,
+          monoids: catalog.derivedMonoids,
+          validators: catalog.derivedValidators,
+          clock,
+          ...derivedConfig,
+        })
     : catalog.derivedDefinitions?.length
-      ? createDerivedRuntime({ store, catalog, clock, definitions: catalog.derivedDefinitions })
+      ? createDerivedRuntime({
+          store,
+          catalog,
+          monoids: catalog.derivedMonoids,
+          validators: catalog.derivedValidators,
+          clock,
+          definitions: catalog.derivedDefinitions,
+        })
       : undefined;
   const tenants = new Map(),
     pending = new Set();
@@ -267,10 +281,19 @@ export function createTenantHost({
     const key = (index, partition) => rootKey(catalog, { tenant: runtime.tenant, index, partition });
     for (const entry of runtime.subscriptions) {
       const signature = canonical(entry.index);
-      const { index, partition, resource, priority, due } = entry;
+      const { index, partition, resource, priority, due, maxWorkers } = entry;
       byRoot.set(key(index, partition), {
         actual: entry,
-        route: { engine, index, partition, resource, priority, due, run: runQueue },
+        route: {
+          engine,
+          index,
+          partition,
+          resource,
+          priority,
+          due,
+          ...(maxWorkers !== undefined ? { maxWorkers } : {}),
+          run: runQueue,
+        },
       });
       if (watched.has(signature)) continue;
       watched.add(signature);
@@ -313,47 +336,65 @@ export function createTenantHost({
     }
   }
   const timed = Object.values(catalog.indexes).some(index => index.timed);
+  const timedPackKeys = [...new Set(
+    Object.values(catalog.indexes)
+      .filter(index => index.timed && index.packKey !== undefined)
+      .map(index => index.packKey),
+  )];
   // One transaction per page. A rebuild between pages invalidates the
   // coverage proof, so an interrupted tenant can never cause a removal sweep.
   async function* populated(id, limit, signal) {
     if (!timed) return;
-    const prefix = timedRootsPrefix(catalog, id);
-    let lease, gt, generation;
+    const scanSpecs = [
+      { prefix: timedRootsPrefix(catalog, id), packed: false },
+      ...timedPackKeys.map(packKey => ({ prefix: packedRootsPrefix(catalog, id, packKey), packed: true })),
+    ];
+    let lease, generation;
     try {
       if (tenants.has(id)) lease = await acquire(id);
       const engine = lease?.runtime.engine ?? createEngine({ store, catalog, tenant: id });
-      while (!signal?.aborted) {
-        const scan = engine =>
-          engine.read(async (tx, state) => ({
-            generation: state.generation,
-            rows: await tx.scan({ prefix, limit, ...(gt ? { gt } : {}) }),
-          }));
-        let page;
-        try {
-          page = await scan(engine);
-        } catch (error) {
-          if (error.code !== 'CATALOG_MISMATCH' || lease) throw error;
-          lease = await acquire(id);
-          page = await scan(lease.runtime.engine);
-        }
-        if (generation !== undefined && generation !== page.generation)
-          fail('GENERATION_CHANGED', 'Queue generation changed during discovery');
-        generation = page.generation;
-        if (!page.rows.length) return;
-        const entries = [];
-        for (const { key, value } of page.rows) {
-          const known = scheduler[knownRoot](key, value);
-          if (known) {
-            entries.push(known);
-            continue;
+      for (const { prefix, packed } of scanSpecs) {
+        let gt;
+        while (!signal?.aborted) {
+          const scan = engine =>
+            engine.read(async (tx, state) => ({
+              generation: state.generation,
+              rows: await tx.scan({ prefix, limit, ...(gt ? { gt } : {}) }),
+            }));
+          let page;
+          try {
+            page = await scan(engine);
+          } catch (error) {
+            if (error.code !== 'CATALOG_MISMATCH' || lease) throw error;
+            lease = await acquire(id);
+            page = await scan(lease.runtime.engine);
           }
-          lease ??= await acquire(id);
-          const entry = routes.get(lease.runtime).byRoot.get(key);
-          if (entry) entries.push({ ...entry.route, [scannedRoot]: value });
+          if (generation !== undefined && generation !== page.generation)
+            fail('GENERATION_CHANGED', 'Queue generation changed during discovery');
+          generation = page.generation;
+          if (!page.rows.length) break;
+          const entries = [];
+          for (const { key, value } of page.rows) {
+            const logicalItems = packed
+              ? Object.entries(value ?? {})
+                  .filter(([view]) => catalog.indexes?.[view]?.timed)
+                  .map(([view, header]) => [rootKey(catalog, { tenant: id, view, partition: header.partition }), header])
+              : [[key, value]];
+            for (const [logicalKey, header] of logicalItems) {
+              const known = scheduler[knownRoot](logicalKey, header);
+              if (known) {
+                entries.push(known);
+                continue;
+              }
+              lease ??= await acquire(id);
+              const entry = routes.get(lease.runtime).byRoot.get(logicalKey);
+              if (entry) entries.push({ ...entry.route, [scannedRoot]: header });
+            }
+          }
+          if (entries.length) yield entries;
+          if (page.rows.length < limit) break;
+          gt = page.rows.at(-1).key;
         }
-        yield entries;
-        if (page.rows.length < limit) return;
-        gt = page.rows.at(-1).key;
       }
     } finally {
       lease?.release();

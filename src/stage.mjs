@@ -296,6 +296,44 @@ export async function createMutation(tx, catalog, tenant, beforeTrees) {
           if (result !== true) fail('VALIDATION_FAILED', `Summary validator ${rule.use} rejected scope`);
         }
       }
+      // Enforce authoritative state-machine history invariants:
+      // 1. State-event models for declared stateHistory machines are append-only
+      //    (cannot be deleted or mutated once committed).
+      // 2. When a target model has a compiled stateHistory machine, its final
+      //    state field must agree with the committed chronological history.
+      if (!tx[rebuilding] && catalog.stateMachines && Object.keys(catalog.stateMachines).length) {
+        const smEventModels = new Set();
+        for (const sm of Object.values(catalog.stateMachines)) {
+          for (const evModel of Object.keys(sm.models ?? {})) smEventModels.add(evModel);
+        }
+        const affectedTargets = new Map(); // `${model}:${id}` -> { model, id }
+        for (const entry of touched) {
+          const prev = entry.old;
+          const cur = entry.next;
+          if (prev && smEventModels.has(prev.model)) {
+            if (!cur || !equal(prev, cur)) {
+              fail('INVALID_TRANSITION', `Authoritative state-history event ${prev.model} is append-only`);
+            }
+          }
+          if (cur && catalog.stateMachines[cur.model]) {
+            affectedTargets.set(`${cur.model}:${cur.id}`, { model: cur.model, id: cur.id, record: cur });
+          }
+        }
+        for (const { model, id, record } of affectedTargets.values()) {
+          const sm = catalog.stateMachines[model];
+          const stateField = catalog.models[model]?.transitions?.field ?? 'state';
+          if (record.data && Object.hasOwn(record.data, stateField)) {
+            const agg = await treeAggregate(tx, catalog, { tenant, index: sm.index, partition: [id] });
+            const history = agg?.history;
+            if (!history || history.count === 0n || !history.valid || history.last !== record.data[stateField]) {
+              fail(
+                'CORRUPT_STATE',
+                `Authoritative ${model} state history (${history?.count ? history.last : 'missing'}) disagrees with current status (${record.data[stateField]})`,
+              );
+            }
+          }
+        }
+      }
       // Counts describe committed old-to-final differences, not transient staging work.
       const changedSources = touched.filter(entry => entry.changed).length;
       if (tx[stagedRoots]) for (const [key, scope] of scopes) tx[stagedRoots].set(key, scope);

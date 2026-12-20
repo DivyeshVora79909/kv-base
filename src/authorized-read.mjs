@@ -4,7 +4,7 @@ import { minHeap } from './min-heap.mjs';
 import { ownerScan, resolveRequestAuthority, permits, permitsRecord } from './authority.mjs';
 import { discloseSource } from './disclosure.mjs';
 import { createOrderedStream } from './ordered-stream.mjs';
-import { catalogKey, ownerRootsPrefix, rootKey, incomingPrefix, incomingKey, sourceKey } from './keys.mjs';
+import { catalogKey, ownerRootsPrefix, rootKey, physicalRootKey, readPhysicalHeader, incomingPrefix, incomingKey, sourceKey } from './keys.mjs';
 import { loadPathSources } from './reference-path.mjs';
 import { validateRecord, projectRecord } from './catalog.mjs';
 import { resolveIndex } from './index-declaration.mjs';
@@ -242,8 +242,8 @@ function ownerDirectory(tx, catalog, scope, model, limits, meter) {
     // When direct probes are cheaper, count only populated streams against
     // the open-stream budget for a wide permission set.
     if (result.length <= directLimit) return result;
-    const roots = await fetch(result.map(t => rootKey(catalog, t)));
-    return result.filter((_, i) => roots[i] !== undefined);
+    const roots = await fetch(result.map(t => physicalRootKey(catalog, t)));
+    return result.filter((t, i) => readPhysicalHeader(catalog, t.view, roots[i]) !== undefined);
   }
   return { targets, fetch };
 }
@@ -343,9 +343,10 @@ async function chooseIndex(catalog, directory, model, query, meter, pinned) {
   }
   for (const choice of choices) {
     choice.targets = await directory.targets(choice.plan, choice.values);
-    const headers = await directory.fetch(choice.targets.map(target => rootKey(catalog, target)));
+    const headers = await directory.fetch(choice.targets.map(target => physicalRootKey(catalog, target)));
     choice.size = 0n;
-    for (const header of headers) {
+    for (let i = 0; i < headers.length; i++) {
+      const header = readPhysicalHeader(catalog, choice.targets[i].view, headers[i]);
       if (header === undefined) continue;
       if (typeof header?.head !== 'string' || !Number.isSafeInteger(header.size) || header.size < 1)
         corrupt();
