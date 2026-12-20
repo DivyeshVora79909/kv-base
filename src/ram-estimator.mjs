@@ -120,13 +120,14 @@ export function createRamEstimator({
    */
   function commitReconcile(
     newPersisted,
-    { clearedOverflow = 0, clearedExternalDirty = 0, reconciledKeys } = {},
+    { clearedOverflow = 0, clearedExternalDirty = 0, clearUnbounded = false, reconciledKeys } = {},
   ) {
     if (!newPersisted || !Number.isSafeInteger(newPersisted.size) || newPersisted.size < 0)
       invalid('Invalid persisted summary');
     persisted = structuredClone(newPersisted);
     isHydrated = true;
     reconcileEpoch++;
+    if (clearUnbounded) isUnboundedUnknown = false;
 
     if (reconciledKeys instanceof Map) {
       for (const [key, persistedEntry] of reconciledKeys) {

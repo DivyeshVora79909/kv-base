@@ -3,11 +3,16 @@
 ## Phases 1–6 architectural redesign (`redesign/v2`)
 
 **Verified locally on 2026-12-20** on branch `redesign/v2` (branched from `1a2b871`).
-Node `v26.12.0` ran `npm test` with **532 passing tests, 0 failures, 0 cancellations**
-(166 FoundationDB-only tests skipped because no local `fdbserver` binary is installed
-in this environment). Includes 35 new independent tests across Phases 1–6, unified
-end-to-end integration, deterministic correctness hardening, and concurrent SQLite
-reconciliation stress (`test/phase-correctness.test.mjs`):
+Node `v26.12.0` ran:
+- `npm test`: **586 passing tests, 0 failures, 0 cancellations** (166 FoundationDB-only
+  tests skipped because no local `fdbserver` binary is installed in this environment).
+  Includes 39 new independent tests across Phases 1–6, unified end-to-end integration,
+  deterministic correctness hardening (`test/phase-correctness.test.mjs`), and
+  multi-engine redesign conformance across Memory, SQLite, and SurrealKV
+  (`test/phase-multi-engine.test.mjs`).
+- `RUSTUP_TOOLCHAIN=1.95.0 npm run test:surrealkv`: **51 passing native SurrealKV tests,
+  0 failures, 0 skips** (including SIGKILL crash recovery, reopen persistence, multi-tenant
+  host, identity, reactive settlement, and backfill).
 
 - **Phase 1 (`test/phase1-schema-identity.test.mjs`)**: origin vs. non-origin index
   declarations, participant allow-lists, 4th-element structural qualifiers, automatic
@@ -89,8 +94,9 @@ tracked partitions (recording `936` dirty evictions cleanly); single-pass adapti
 reconciliation with fair shard discovery drained all 200 partitions in `8` controller
 steps (`294.9 ms`).
 
-Limits: FoundationDB tests were skipped (no local `fdbserver` binary) and native
-SurrealKV build failed on this host's Cargo `1.83.0` (`block-buffer 0.12.2` requires
+Limits: FoundationDB tests were skipped (no local `fdbserver` binary installed on
+this host). Native SurrealKV built and passed cleanly using `RUSTUP_TOOLCHAIN=1.95.0`
+(default system Cargo `1.83.0` cannot compile `block-buffer 0.12.2` which requires
 `edition2024` / Cargo >= `1.85`). Multi-host contention, million-record scale, and
 deferred developer tools (incremental maintainer, constraint-aware faker, cloner,
 neural-network scheduler) remain outside scope.

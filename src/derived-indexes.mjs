@@ -925,17 +925,25 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     reconcilerActive = false,
     reconcilerInFlight = null,
     reconcilerConfig = null;
+  const derivedBackoffUntil = new Map(); // derivedId -> timestamp ms until retry
+  const derivedErrors = new Map(); // derivedId -> { code, message, at, failures }
 
   /** Execute one adaptive reconciliation step using the feedback controller:
    * discovers candidate dirty keys ONCE per derived index (with fair shard traversal),
    * scores by urgency/age/backlog, reconciles the exact selected batch in one
    * serializable transaction, and synchronizes per-partition RAM estimators.
+   * When `isolateOnError` is true (default in `startReconciler`), a failing
+   * derived projection is reported via `onError` and backed off so it cannot
+   * obstruct unrelated derived indexes.
    */
   async function reconcileStep({
     controller = reconcilerConfig?.controller ?? createReconciliationController(),
     estimators = reconcilerConfig?.estimators ?? {},
     sampleSystem = reconcilerConfig?.sampleSystem,
     policies = reconcilerConfig?.policies ?? {},
+    isolateOnError = false,
+    onError = reconcilerConfig?.onError,
+    errorBackoffMs = 5000,
   } = {}) {
     const sys = sampleSystem ? sampleSystem() : {};
     controller.observeSystem(sys);
@@ -946,6 +954,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     for (const id of topoOrder) {
       const spec = byId.get(id);
       if (spec.consistency !== 'eventual') continue;
+      if (isolateOnError && (derivedBackoffUntil.get(id) ?? 0) > nowMs) continue;
       const policy = policies[id] ?? {};
       const maxBatch = policy.maxBatch ?? 64;
       const sample = await discoverDirty(id, { limit: maxBatch + 1 });
@@ -963,69 +972,91 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     const ranked = controller.selectNext(candidates, nowMs);
     if (!ranked.length) return { reconciled: false, processed: 0 };
 
-    const top = ranked[0];
-    const batch = discoveredById.get(top.id).slice(0, top.batchSize);
-    const pickedKeys = batch.map(c => c.srcKey);
-    const extEst = estimators[top.id];
-    const partMap = autoEstimators.get(top.id);
-    if (extEst && pickedKeys.length) extEst.beginReconcile(pickedKeys);
-    if (partMap && pickedKeys.length) {
-      for (const est of partMap.values()) est.beginReconcile(pickedKeys);
-    }
-
-    const t0 = performance.now();
-    try {
-      const res = await reconcileBatch(top.id, { candidates: batch });
-      const durationMs = performance.now() - t0;
-      controller.recordBatch({ itemsProcessed: res.processed, durationMs });
-      const spec = byId.get(top.id);
-      const identityAgg = () =>
-        Object.fromEntries(Object.entries(spec.contract.aggregates).map(([k, a]) => [k, a.implementation.identity()]));
-      // Synchronize each touched partition's auto-compiled RAM estimator with
-      // revision-aware rebasing so concurrent updates already absorbed by
-      // reconciliation are never double-counted.
-      for (const change of res.changes) {
-        const pKey = canonical(change.partition);
-        const est = getPartitionEstimator(top.id, change.partition);
-        if (est) {
-          est.commitReconcile(
-            {
-              size: change.after?.size ?? 0,
-              aggregates: change.after?.aggregates ?? identityAgg(),
-            },
-            {
-              clearedExternalDirty: res.remaining ? res.processed : Number.MAX_SAFE_INTEGER,
-              reconciledKeys: res.persistedByPartition?.get(pKey) ?? new Map(),
-            },
-          );
-        }
+    for (const top of ranked) {
+      const batch = discoveredById.get(top.id).slice(0, top.batchSize);
+      const pickedKeys = batch.map(c => c.srcKey);
+      const extEst = estimators[top.id];
+      const partMap = autoEstimators.get(top.id);
+      if (extEst && pickedKeys.length) extEst.beginReconcile(pickedKeys);
+      if (partMap && pickedKeys.length) {
+        for (const est of partMap.values()) est.beginReconcile(pickedKeys);
       }
-      // Clear processing buffer for untouched partitions that held any picked keys
-      if (partMap) {
-        const touchedKeys = new Set(res.changes.map(c => canonical(c.partition)));
-        for (const [pKey, est] of partMap) {
-          if (!touchedKeys.has(pKey) && est.estimate().processingCount > 0) {
-            est.commitReconcile(est.estimate().persisted, {
-              reconciledKeys: res.persistedByPartition?.get(pKey) ?? new Map(),
-            });
+
+      const t0 = performance.now();
+      try {
+        const res = await reconcileBatch(top.id, { candidates: batch });
+        const durationMs = performance.now() - t0;
+        controller.recordBatch({ itemsProcessed: res.processed, durationMs });
+        derivedBackoffUntil.delete(top.id);
+        derivedErrors.delete(top.id);
+        const spec = byId.get(top.id);
+        const identityAgg = () =>
+          Object.fromEntries(Object.entries(spec.contract.aggregates).map(([k, a]) => [k, a.implementation.identity()]));
+        // Synchronize each touched partition's auto-compiled RAM estimator with
+        // revision-aware rebasing so concurrent updates already absorbed by
+        // reconciliation are never double-counted, and clear unbounded uncertainty
+        // once all dirty markers have been drained.
+        for (const change of res.changes) {
+          const pKey = canonical(change.partition);
+          const est = getPartitionEstimator(top.id, change.partition);
+          if (est) {
+            est.commitReconcile(
+              {
+                size: change.after?.size ?? 0,
+                aggregates: change.after?.aggregates ?? identityAgg(),
+              },
+              {
+                clearedExternalDirty: res.remaining ? res.processed : Number.MAX_SAFE_INTEGER,
+                clearUnbounded: !res.remaining,
+                reconciledKeys: res.persistedByPartition?.get(pKey) ?? new Map(),
+              },
+            );
           }
         }
-      }
-      if (extEst && pickedKeys.length) {
-        const targetPart = res.changes.length === 1 ? res.changes[0].partition : [];
-        const persisted = await readSummary(top.id, targetPart);
-        extEst.commitReconcile(persisted, {
-          reconciledKeys: res.persistedByPartition?.get(canonical(targetPart)) ?? new Map(),
+        // Clear processing buffer for untouched partitions that held any picked keys
+        if (partMap) {
+          const touchedKeys = new Set(res.changes.map(c => canonical(c.partition)));
+          for (const [pKey, est] of partMap) {
+            if (!touchedKeys.has(pKey) && est.estimate().processingCount > 0) {
+              est.commitReconcile(est.estimate().persisted, {
+                clearUnbounded: !res.remaining,
+                reconciledKeys: res.persistedByPartition?.get(pKey) ?? new Map(),
+              });
+            }
+          }
+        }
+        if (extEst && pickedKeys.length) {
+          const targetPart = res.changes.length === 1 ? res.changes[0].partition : [];
+          const persisted = await readSummary(top.id, targetPart);
+          extEst.commitReconcile(persisted, {
+            clearedExternalDirty: res.remaining ? res.processed : Number.MAX_SAFE_INTEGER,
+            clearUnbounded: !res.remaining,
+            reconciledKeys: res.persistedByPartition?.get(canonical(targetPart)) ?? new Map(),
+          });
+        }
+        return { reconciled: true, derivedId: top.id, ...res, durationMs, controllerState: controller.state() };
+      } catch (error) {
+        if (extEst && pickedKeys.length) extEst.abortReconcile();
+        if (partMap) {
+          for (const est of partMap.values()) est.abortReconcile();
+        }
+        if (!isolateOnError) throw error;
+        const prev = derivedErrors.get(top.id);
+        const failures = (prev?.failures ?? 0) + 1;
+        derivedErrors.set(top.id, {
+          code: error?.code ?? 'DERIVED_ERROR',
+          message: error?.message ?? String(error),
+          at: nowMs,
+          failures,
         });
+        derivedBackoffUntil.set(top.id, nowMs + Math.min(60000, errorBackoffMs * failures));
+        try {
+          onError?.({ derivedId: top.id, code: error?.code ?? 'DERIVED_ERROR', error });
+        } catch {}
+        // Continue to next healthy derived index so one broken projection never blocks others.
       }
-      return { reconciled: true, derivedId: top.id, ...res, durationMs, controllerState: controller.state() };
-    } catch (error) {
-      if (extEst && pickedKeys.length) extEst.abortReconcile();
-      if (partMap) {
-        for (const est of partMap.values()) est.abortReconcile();
-      }
-      throw error;
     }
+    return { reconciled: false, processed: 0, isolated: Object.fromEntries(derivedErrors) };
   }
 
   function scheduleReconciler(delayMs) {
@@ -1034,7 +1065,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     reconcilerTimer = setTimeout(() => {
       if (!reconcilerActive || reconcilerRunning) return;
       reconcilerRunning = true;
-      reconcilerInFlight = reconcileStep(reconcilerConfig)
+      reconcilerInFlight = reconcileStep({ isolateOnError: true, ...reconcilerConfig })
         .then(res => {
           const nextDelay = res.reconciled && res.remaining ? 10 : reconcilerConfig.intervalMs;
           reconcilerRunning = false;
@@ -1097,6 +1128,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     estimate,
     readEstimate,
     estimatorStats,
+    reconcilerErrors: () => Object.fromEntries(derivedErrors),
     readSummary,
     readRange,
     selectRank,

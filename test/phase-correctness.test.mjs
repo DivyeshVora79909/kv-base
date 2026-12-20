@@ -939,3 +939,84 @@ test('I. Sustained concurrent mutations + adaptive reconciliation match independ
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('J. Estimator clears unbounded uncertainty after full drain; broken eventual projection is isolated without blocking healthy derived indexes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kv-base-iso-'));
+  const store = openSqliteStore(join(dir, 'iso.sqlite'));
+  const catalog = prepareCatalog(makeInvoiceDef());
+  let now = 80000;
+  const defs = [
+    {
+      id: 'broken_eventual',
+      consistency: 'eventual',
+      source: { kind: 'index', index: invoiceIdx },
+      subscribeFields: ['minimum'],
+      partitionFields: [],
+      orderFields: ['val'],
+      roles: { val: 'integer' },
+      inputs: { val: 'integer' },
+      aggregates: { sum: { monoid: 'sum', input: 'val' } },
+      // Undeclared field access on `total` will throw INVALID_DERIVED during eventual reconciliation
+      project: ({ aggregates }) => ({
+        partition: [],
+        order: [aggregates.total],
+        inputs: { val: aggregates.total },
+      }),
+    },
+    {
+      id: 'healthy_eventual',
+      consistency: 'eventual',
+      source: { kind: 'index', index: invoiceIdx },
+      partitionFields: [],
+      orderFields: ['total'],
+      roles: { total: 'integer' },
+      inputs: { total: 'integer' },
+      aggregates: { grand: { monoid: 'sum', input: 'total' } },
+      projection: {
+        partition: [],
+        order: [{ aggregate: 'total' }],
+        inputs: { total: { aggregate: 'total' } },
+      },
+    },
+  ];
+  try {
+    const derived = createDerivedRuntime({ store, catalog, clock: () => now, definitions: defs });
+    const engine = createEngine({ store, catalog, tenant: 'T1', derived });
+    // Write 70 distinct groups so cold hydration truncates (> 64)
+    const batch = [];
+    for (let i = 0; i < 70; i++) {
+      batch.push(
+        put({ id: `k${i}`, tenant: 'T1', owner: 'u1', model: 'Invoice', createdAt: String(i), data: { group: `grp${i}`, at: String(i + 1), amount: '5' } }),
+      );
+    }
+    await engine.mutate(batch);
+
+    // Cold runtime sees truncated dirty markers -> uncertain & unbounded
+    const cold = createDerivedRuntime({ store, catalog, clock: () => now, definitions: defs });
+    const before = await cold.readEstimate('healthy_eventual');
+    assert.equal(before.uncertain, true);
+    assert.equal(before.unknownDirtyBounded, false);
+
+    // Reconcile with isolateOnError: true -> broken_eventual is isolated & reported, while healthy_eventual drains completely!
+    const reported = [];
+    for (let step = 0; step < 10; step++) {
+      const res = await cold.reconcileStep({
+        isolateOnError: true,
+        onError: err => reported.push(err),
+      });
+      if (!res.reconciled) break;
+    }
+    assert.ok(reported.some(e => e.derivedId === 'broken_eventual' && e.code === 'INVALID_DERIVED'));
+    assert.equal(cold.reconcilerErrors().broken_eventual.code, 'INVALID_DERIVED');
+    assert.equal((await cold.readSummary('healthy_eventual')).aggregates.grand, 350n);
+
+    // Once all dirty markers for healthy_eventual are drained, unbounded uncertainty MUST clear!
+    const after = cold.estimate('healthy_eventual');
+    assert.equal(after.uncertain, false);
+    assert.equal(after.unknownDirtyBounded, true);
+    assert.equal(after.persisted.aggregates.grand, 350n);
+  } finally {
+    await store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
