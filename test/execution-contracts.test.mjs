@@ -1,0 +1,453 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  createAuthChannel, createEngine, createIdentity, createKeyring, createMemoryStore, mutate,
+  openSqliteStore, openSurrealKvStore, prepareCatalog, readStateHistory, treeAggregate, treeReadWindow,
+} from '../src/index.mjs';
+import { sourceKey, sourcePrefix } from '../src/keys.mjs';
+
+const tenant = 'shop';
+const openers = { memory: createMemoryStore, sqlite: openSqliteStore, surrealkv: openSurrealKvStore };
+const hasNative = existsSync(new URL('../.local/surrealkv.node', import.meta.url));
+
+// Each case owns its database. Recreate the runtime on every adapter and actually
+// close/reopen both persistent stores before making the second observation.
+function contract(name, run, { durableOnly = false } = {}) {
+  for (const [adapter, open] of Object.entries(openers)) {
+    if (durableOnly && adapter === 'memory') continue;
+    const skip = adapter === 'surrealkv' && !hasNative && 'Build with npm run build:surrealkv';
+    test(adapter + ' | ' + name, { timeout: 15_000, skip }, async t => {
+      const dir = await mkdtemp(join(tmpdir(), 'kv-contract-'));
+      const path = join(dir, 'store');
+      let store;
+      try {
+        store = await open(path);
+        const reopen = async () => {
+          if (store.capabilities.durable) {
+            await store.close();
+            store = await open(path);
+          }
+          return store;
+        };
+        await run(t, store, reopen);
+      } finally {
+        await store?.close?.();
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+  }
+}
+
+const engineFor = (store, catalog) => createEngine({ store, catalog, tenant });
+const schema = (...keys) => ({
+  type: 'object', additionalProperties: false, required: keys,
+  properties: Object.fromEntries(keys.map(key => [key, { type: 'string' }])),
+});
+const put = (model, id, data) => ({
+  type: 'put', record: { tenant, owner: 'user', model, id, createdAt: '0', data },
+});
+const entry = (id, group, amount, at = 1) =>
+  put('Entry', id, { group: String(group), amount: String(amount), at: String(at) });
+const sum = rows => rows.reduce((acc, { record }) => acc + BigInt(record.data.amount), 0n);
+const snapshot = store => store.read(tx => tx.scan());
+const sourceIndex = ['Entry', ['group'], ['at']];
+const total = async (e, id) => (await e.derived.readSummary(id)).aggregates.total;
+const pending = async (e, id) => (await e.derived.discoverDirty(id, { limit: 16 })).length;
+const drain = e => e.derived.reconcileAll({ batchSize: 1, maxRounds: 16 });
+
+// Keep the independently computed assertion even when the built-in audit
+// disagrees with it. A successful audit alone cannot establish convergence.
+async function compare(t, engine, actual, expected) {
+  const audit = await engine.check().then(() => 'accepted', err => err.code ?? err.message);
+  t.diagnostic('Store audit: ' + audit);
+  assert.deepEqual(actual, expected);
+  assert.equal(audit, 'accepted');
+}
+
+function projection(id, parent) {
+  return {
+    id, consistency: id === 'strict' ? 'transactional' : 'eventual',
+    source: parent ? { kind: 'derived', derivedId: parent } : { kind: 'index', index: sourceIndex },
+    partitionFields: [], orderFields: ['value'], roles: { value: 'integer' },
+    inputs: { x: 'integer' }, aggregates: { total: { monoid: 'sum', input: 'x' } },
+    projection: { partition: [], order: [{ aggregate: 'total' }], inputs: { x: { aggregate: 'total' } } },
+  };
+}
+
+function entries({ projections = [], positive = false, packed, extend = false } = {}) {
+  const orders = packed === undefined ? ['at'] : ['at', 'amount'];
+  const definition = {
+    name: 'postings', version: '1',
+    models: { Entry: {
+      schema: schema('group', 'amount', 'at'),
+      indexes: [{
+        partitionFields: ['group'], roles: { group: 'integer' }, packed: packed ?? false,
+        orderings: orders.map(field => ({
+          version: '1', orderFields: [field], roles: { [field]: 'integer' }, inputs: { x: 'integer' },
+          aggregates: {
+            total: { monoid: 'sum', input: 'x' },
+            ...(extend && field === 'at' ? { smallest: { monoid: 'min', input: 'x' } } : {}),
+          },
+        })),
+      }],
+      memberships: orders.map(field => ({
+        slot: field, index: ['Entry', ['group'], [field]], onMissing: 'reject',
+        partition: [{ field: 'group' }], order: [{ field }], inputs: { x: { field: 'amount' } },
+      })),
+    } },
+  };
+  const derivedIndexes = projections.map(id => projection(id, id === 'child' ? 'parent' : undefined));
+  const validators = {};
+  if (positive) {
+    validators.positive = { version: '1', validate: ({ total }) => total > 0n };
+    derivedIndexes.find(p => p.id === 'strict').validators = [{ scope: 'root', use: 'positive' }];
+  }
+  return prepareCatalog(definition, { derivedIndexes, validators });
+}
+
+async function balances(e, rows) {
+  return e.read(async tx => {
+    const records = await tx.getMany(rows.map(({ record }) => sourceKey(tenant, record.id)));
+    const roots = [];
+    for (const { record } of rows) {
+      const scope = { tenant, index: sourceIndex, partition: [BigInt(record.data.group)] };
+      roots.push((await treeAggregate(tx, e.catalog, scope)).total);
+    }
+    return { amounts: records.map(r => r?.data.amount), roots };
+  });
+}
+
+function expectedBalances(rows) {
+  const amounts = rows.map(r => r.record.data.amount);
+  return { amounts, roots: amounts.map(BigInt) }; // One independently authored row per group.
+}
+
+// A strict rule concerns the final sum across groups. The first edit alone
+// would temporarily put the sum below zero, the second restores it.
+contract('writer / offsetting normal batch', async (t, store) => {
+  const e = engineFor(store, entries({ projections: ['strict', 'parent'], positive: true }));
+  await e.mutate([entry('a', 1, 13), entry('b', 2, 2)]);
+  await drain(e);
+  const rows = [entry('a', 1, -5), entry('b', 2, 20)];
+  await e.mutate(rows);
+  assert.deepEqual(await balances(e, rows), expectedBalances(rows));
+  assert.equal(await total(e, 'strict'), sum(rows));
+  assert.equal(await pending(e, 'parent'), 2);
+  await drain(e);
+  assert.equal(await total(e, 'parent'), sum(rows));
+  assert.equal(await pending(e, 'parent'), 0);
+});
+
+const writers = {
+  normal: (e, store, changes) => e.mutate(changes),
+  privileged: (e, store, changes) => mutate(store, e.catalog, tenant, changes),
+  disabled: (e, store, changes) => createEngine({ store, tenant, catalog: e.catalog, derived: false }).mutate(changes),
+};
+
+for (const [name, write] of Object.entries(writers)) {
+  contract('writer / reject negative via ' + name, async (t, store, reopen) => {
+    const catalog = entries({ projections: ['strict', 'parent'], positive: true });
+    const e = engineFor(store, catalog);
+    const rows = [entry('a', 1, 15)];
+    await e.mutate(rows);
+    await drain(e);
+    assert.equal(await total(e, 'strict'), sum(rows));
+    const before = await snapshot(store);
+    let rejected = false;
+    try {
+      await write(e, store, [entry('a', 1, -1)]);
+    } catch (err) {
+      if (err.code !== 'VALIDATION_FAILED') {
+        if (name === 'normal' || !['INVALID_ENGINE', 'INVALID_MUTATION', 'INVALID_DERIVED'].includes(err.code)) throw err;
+        t.diagnostic('Writer explicitly refused: ' + err.code);
+      }
+      rejected = true;
+    }
+    const reopened = await reopen();
+    const live = engineFor(reopened, catalog);
+    await compare(t, live, {
+      rejected, ...await balances(live, rows), strict: await total(live, 'strict'),
+      eventual: await total(live, 'parent'), pending: await pending(live, 'parent'),
+    }, { rejected: true, ...expectedBalances(rows), strict: sum(rows), eventual: sum(rows), pending: 0 });
+    assert.deepEqual(await snapshot(reopened), before);
+  });
+}
+
+// Refusing an unsafe rollout is a separate outcome. It must leave the old
+// database exactly as it was, including the active catalog and pending work.
+async function activate(t, store, old, operation) {
+  const before = await snapshot(store);
+  try {
+    await operation();
+    return true;
+  } catch (err) {
+    if (!['CATALOG_MISMATCH', 'REBUILD_REQUIRED'].includes(err.code)) throw err;
+    assert.deepEqual(await snapshot(store), before);
+    await old.check();
+    t.diagnostic('Safe refusal before activation: ' + err.code);
+    return false;
+  }
+}
+
+for (const method of ['fresh', 'install', 'rebuild']) {
+  contract('rollout / ' + method + ' with strict and eventual totals', async (t, store, reopen) => {
+    const rows = [entry('a', 1, 11), entry('b', 2, -6)];
+    const catalog = entries({ projections: ['strict', 'parent'] });
+    const e = engineFor(store, catalog);
+    if (method === 'fresh') {
+      await e.install();
+      await e.mutate(rows);
+    } else {
+      const old = engineFor(store, entries());
+      await old.mutate(rows);
+      if (!await activate(t, store, old, () => method === 'install'
+        ? e.install() : e.rebuild({ fromCatalog: old.catalog }))) return;
+    }
+    const immediate = await total(e, 'strict');
+    const live = engineFor(await reopen(), catalog);
+    await drain(live);
+    assert.deepEqual(await balances(live, rows), expectedBalances(rows));
+    await compare(t, live, {
+      immediate, strict: await total(live, 'strict'), eventual: await total(live, 'parent'),
+      pending: await pending(live, 'parent'),
+    }, { immediate: sum(rows), strict: sum(rows), eventual: sum(rows), pending: 0 });
+  });
+}
+
+const parentCatalog = () => entries({ projections: ['parent'] });
+const graphCatalog = () => entries({ projections: ['parent', 'child'] });
+
+async function drainedGraph(e) {
+  await drain(e);
+  return {
+    parent: await total(e, 'parent'), child: await total(e, 'child'),
+    pendingParent: await pending(e, 'parent'), pendingChild: await pending(e, 'child'),
+  };
+}
+
+const expectedGraph = rows => ({ parent: sum(rows), child: sum(rows), pendingParent: 0, pendingChild: 0 });
+
+for (const fresh of [true, false]) {
+  contract('rollout / child over ' + (fresh ? 'fresh' : 'settled') + ' parent', async (t, store, reopen) => {
+    const rows = [entry('a', 1, 17)];
+    const catalog = graphCatalog();
+    const e = engineFor(store, catalog);
+    if (fresh) {
+      await e.mutate(rows);
+    } else {
+      const old = engineFor(store, parentCatalog());
+      await old.mutate(rows);
+      await drain(old);
+      assert.equal(await total(old, 'parent'), sum(rows));
+      assert.equal(await pending(old, 'parent'), 0);
+      if (!await activate(t, store, old, () => e.rebuild({ fromCatalog: old.catalog }))) return;
+    }
+    const live = engineFor(await reopen(), catalog);
+    assert.deepEqual(await balances(live, rows), expectedBalances(rows));
+    await compare(t, live, await drainedGraph(live), expectedGraph(rows));
+  });
+}
+
+for (const resume of [false, true]) {
+  contract('generation / ' + (resume ? 'resume retired worker' : 'current worker only'), async (t, store, reopen) => {
+    const old = engineFor(store, parentCatalog());
+    await old.mutate([entry('a', 1, 5)]);
+    // The API splits discovery from commit. This await is the barrier. Keep
+    // the exact discovered candidate across both graph and generation changes.
+    const candidates = await old.derived.discoverDirty('parent');
+    assert.equal(candidates.length, 1);
+    const current = engineFor(store, graphCatalog());
+    await current.rebuild({ fromCatalog: old.catalog });
+    const switched = await current.rebuild();
+    assert.equal(switched.generation, 1);
+    const rows = [entry('a', 1, 9)];
+    await current.mutate(rows);
+    assert.equal(await pending(current, 'parent'), 1);
+    if (resume) {
+      try {
+        await old.derived.reconcileBatch('parent', { candidates });
+      } catch (err) {
+        if (!['CATALOG_MISMATCH', 'STALE_GENERATION', 'STORAGE_CONFLICT'].includes(err.code)) throw err;
+        t.diagnostic('Retired worker refused: ' + err.code);
+      }
+    }
+    const live = engineFor(await reopen(), current.catalog);
+    assert.deepEqual(await balances(live, rows), expectedBalances(rows));
+    await compare(t, live, await drainedGraph(live), expectedGraph(rows));
+  });
+}
+
+const postings = [entry('x', 7, 30, 2), entry('z', 7, 10, 1), entry('y', 7, 10, 3)];
+const limits = { maxNodes: 32, maxBatches: 16, maxBytes: 65536, maxOutput: 8, batchKeys: 4 };
+
+function expectedPage(field) {
+  const ordered = postings.map(({ record }) => [record.id, BigInt(record.data[field])]);
+  ordered.sort(([a, x], [b, y]) => x < y ? -1 : x > y ? 1 : a < b ? -1 : a > b ? 1 : 0);
+  return { count: ordered.length, total: sum(postings), ordered };
+}
+
+function pages(e, field, group) {
+  return e.read(async tx => {
+    const scope = { tenant, index: ['Entry', ['group'], [field]], partition: [group] };
+    const { total } = await treeAggregate(tx, e.catalog, scope);
+    const { total: count, occurrences } = await treeReadWindow(tx, e.catalog, scope, { limits });
+    return { count, total, ordered: occurrences.map(o => [o.sourceId, o.order[0]]) };
+  });
+}
+
+for (const packed of [false, true]) {
+  const layout = packed ? 'packed' : 'separate';
+  for (const group of [7n, '7']) {
+    contract('layout / ' + layout + ' lookup with ' + typeof group, async (t, store, reopen) => {
+      const catalog = entries({ packed });
+      const e = engineFor(store, catalog);
+      await e.mutate(postings);
+      const first = await pages(e, 'amount', group);
+      const live = engineFor(await reopen(), catalog);
+      const second = await pages(live, 'amount', group);
+      await compare(t, live, [first, second], [expectedPage('amount'), expectedPage('amount')]);
+    });
+  }
+
+  contract('layout / ' + layout + ' sibling after changing one order', async (t, store, reopen) => {
+    const old = engineFor(store, entries({ packed }));
+    await old.mutate(postings);
+    assert.deepEqual(await pages(old, 'amount', 7n), expectedPage('amount'));
+    const catalog = entries({ packed, extend: true });
+    const current = engineFor(store, catalog);
+    if (!await activate(t, store, old, () => current.rebuild({ fromCatalog: old.catalog }))) return;
+    const observe = async e => ({
+      changed: await pages(e, 'at', 7n),
+      sibling: await pages(e, 'amount', 7n),
+      siblingString: await pages(e, 'amount', '7'),
+    });
+    const first = await observe(current);
+    const live = engineFor(await reopen(), catalog);
+    const second = await observe(live);
+    const expected = () => ({
+      changed: expectedPage('at'), sibling: expectedPage('amount'), siblingString: expectedPage('amount'),
+    });
+    await compare(t, live, [first, second], [expected(), expected()]);
+  });
+}
+
+const job = state => put('Job', 'j', { state });
+const states = ['ready', 'active', 'done'];
+const stateMachine = mode => prepareCatalog({
+  name: 'dispatch', version: '1',
+  models: { Job: {
+    schema: schema('state'),
+    stateHistory: { mode, states, initial: ['ready'], allow: { ready: ['active'], active: ['done'], done: [] } },
+  } },
+});
+
+// Replay the authored event rows in chronological order, independent of both
+// the stored status and the AVL validation monoid. Event IDs sort backwards.
+async function history(e, mode) {
+  return e.read(async tx => {
+    const current = await tx.get(sourceKey(tenant, 'j'));
+    const events = (await tx.scan({ prefix: sourcePrefix(tenant) }))
+      .map(row => row.value)
+      .filter(row => row.data.targetId === 'j')
+      .sort((a, b) => Number(a.data.at) - Number(b.data.at));
+    const replay = events.map(row => mode === 'single' ? row.data.state : row.model.slice('Job_'.length));
+    const { last, size, valid } = await readStateHistory(tx, e.catalog, tenant, 'Job', 'j');
+    return { replay, current: current.data.state, last, size, valid };
+  });
+}
+
+const expectedHistory = replay => ({
+  replay, current: replay.at(-1), last: replay.at(-1), size: replay.length, valid: true,
+});
+
+for (const mode of ['single', 'per-state']) {
+  const event = (state, at, id) => put(mode === 'single' ? 'JobStateEvent' : 'Job_' + state, id, {
+    targetId: 'j', at: String(at), ...(mode === 'single' ? { state } : {}),
+  });
+  const ready = event('ready', 1, 'z');
+  const active = event('active', 2, 'y');
+  const done = event('done', 3, 'x');
+  for (const paired of [true, false]) {
+    contract('history / ' + mode + (paired ? ' paired' : ' event alone'), async (t, store, reopen) => {
+      const catalog = stateMachine(mode);
+      const e = engineFor(store, catalog);
+      await e.mutate([job('ready'), ready]);
+      assert.deepEqual(await history(e, mode), expectedHistory(['ready']));
+      const before = await snapshot(store);
+      let expected = ['ready', 'active'];
+      try {
+        await e.mutate(paired ? [active, job('active')] : [active]);
+      } catch (err) {
+        if (paired || !['INVALID_TRANSITION', 'CORRUPT_STATE', 'VALIDATION_FAILED'].includes(err.code)) throw err;
+        assert.deepEqual(await snapshot(store), before);
+        expected = ['ready'];
+        t.diagnostic('Event-only transaction rejected atomically: ' + err.code);
+      }
+      const live = engineFor(await reopen(), catalog);
+      await compare(t, live, await history(live, mode), expectedHistory(expected));
+    });
+  }
+
+  for (const edit of [true, false]) {
+    contract('history / ' + mode + (edit ? ' terminal edit' : ' terminal deletion'), async (t, store, reopen) => {
+      const catalog = stateMachine(mode);
+      const e = engineFor(store, catalog);
+      await e.mutate([job('done'), done, ready, active]);
+      assert.deepEqual(await history(e, mode), expectedHistory(states));
+      const before = await snapshot(store);
+      const change = edit ? event('done', 4, 'x') : { type: 'delete', id: 'x' };
+      await assert.rejects(e.mutate([change]), { code: 'INVALID_TRANSITION' });
+      const reopened = await reopen();
+      assert.deepEqual(await snapshot(reopened), before);
+      assert.deepEqual(await history(engineFor(reopened, catalog), mode), expectedHistory(states));
+    });
+  }
+}
+
+for (const parallel of [false, true]) {
+  contract('challenges / ' + (parallel ? 'three simultaneous starts' : 'serial capacity and expiry'), async (t, store) => {
+    let now = 1000;
+    const clock = () => now;
+    const identity = createIdentity({
+      engine: engineFor(store, entries()), clock, getRestoreFence: () => 'test',
+      keyring: createKeyring({ activeKey: 'local', keys: { local: randomBytes(32) } }),
+      passwordPolicy: { N: 1024, maxN: 1024 },
+    });
+    const actor = 'user';
+    const principal = (id, kind, parents) => ({
+      id, kind, parents, active: true, grants: { admin: kind === 'user', resources: {} },
+    });
+    await identity.initialize({
+      policy: { tenant, principals: [principal(tenant, 'tenant', []), principal(actor, 'user', [tenant])] },
+      credentials: [{ actor, password: randomBytes(24).toString('hex') }],
+    });
+    const channel = createAuthChannel({
+      store, tenant, identity, clock, challengeTtlMs: 50, maxPendingChallenges: 1,
+      externalVerifierKey: randomBytes(32),
+    });
+    await channel.registerIdentity({ actor, kind: 'email', identifier: 'user@example.test', trustedBootstrap: true });
+    const credentialId = 'test-passkey';
+    await channel.attachPasskey({ actor, credentialId });
+    const begin = () => channel.beginPasskeyLogin({ credentialId });
+    const start = Promise.withResolvers();
+    const calls = Array.from({ length: parallel ? 3 : 1 }, () => start.promise.then(begin));
+    start.resolve();
+    const results = await Promise.allSettled(calls);
+    const admitted = results.filter(r => r.status === 'fulfilled').length;
+    const refused = results.filter(r => r.status === 'rejected').map(r => r.reason.code);
+    const pending = channel.pendingChallenges();
+    await assert.rejects(begin(), { code: 'WORK_LIMIT' });
+    now += 51;
+    assert.equal(channel.pendingChallenges(), 0);
+    await begin();
+    assert.equal(channel.pendingChallenges(), 1);
+    assert.deepEqual({ admitted, pending, refused }, {
+      admitted: 1, pending: 1, refused: parallel ? ['WORK_LIMIT', 'WORK_LIMIT'] : [],
+    });
+  }, { durableOnly: true });
+}
