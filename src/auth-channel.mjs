@@ -583,9 +583,15 @@ export function createAuthChannel({
     const verified = await authEngine.read(tx => hasVerifiedContactInTx(tx, pk.actor));
     if (!verified) denied('A verified email or phone identity is required even for passkey login');
 
+    // Concurrent starts may have filled the channel during the awaited reads.
+    // Check and publish in one synchronous turn, with a fresh expiry clock.
+    const issuedAt = now();
+    pruneExpiredChallenges(issuedAt);
+    if (challenges.size >= maxPendingChallenges)
+      fail('WORK_LIMIT', 'Passkey challenge admission budget exceeded');
     const challengeId = nextId('chg');
     const challenge = randomBytes(32).toString('base64url');
-    const expiresAt = currentMs + challengeTtlMs;
+    const expiresAt = issuedAt + challengeTtlMs;
     challenges.set(challengeId, {
       challenge,
       credentialId,

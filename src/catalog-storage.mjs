@@ -230,7 +230,7 @@ export function metadataOnly(previous, next) {
     const { indexes: newer = [], memberships: bindings = [], ...base } = next.compiled.models[name];
     if (fingerprint(schema) !== fingerprint(base)) mismatch();
     changed.add(fingerprint(['model', name]));
-    const key = index => fingerprint([index.partitionFields, index.orderFields]);
+    const key = index => fingerprint([index.partitionFields, index.orderFields, index.qualifier ?? null]);
     const ordered = new Map(newer.map(item => [key(item), item]));
     const slots = new Map(bindings.map(item => [item.slot, item]));
     for (const index of indexes) retain(index, ordered.get(key(index)), ['inputs', 'aggregates', 'validators']);
@@ -264,7 +264,7 @@ export async function backfillGeneration(tx, tenant, previous, next, owner) {
 
 // A deployment operation. Regular readers and writers check only the compact
 // revision. Old writers cannot continue across an installation.
-export async function installCatalog(store, catalog, tenant, { beforeCommit, existingOnly = false } = {}) {
+export async function installCatalog(store, catalog, tenant, { beforeCommit, existingOnly = false } = {}, seed) {
   if (typeof existingOnly !== 'boolean' || (beforeCommit !== undefined && typeof beforeCommit !== 'function'))
     fail('INVALID_ENGINE', 'Invalid catalog installation options');
   const key = catalogKey(tenant);
@@ -291,6 +291,16 @@ export async function installCatalog(store, catalog, tenant, { beforeCommit, exi
           mismatch();
         const next = Object.assign({}, ...catalog.manifest.pages);
         if (!includesDefinitions(next, previous)) mismatch();
+        if (catalog.derivedDescriptors?.length) {
+          const installed = Object.assign({}, ...previous.pages);
+          const added = catalog.derivedDescriptors
+            .filter(d => !Object.hasOwn(installed, fingerprint(['derived', d.id])))
+            .map(d => d.id);
+          if (added.length) {
+            if (!seed) mismatch();
+            await seed(tx, current.generation, added);
+          }
+        }
       }
       await writeCatalog(tx, catalog, tenant, current);
       return { changed: true };

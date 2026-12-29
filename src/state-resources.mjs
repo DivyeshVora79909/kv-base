@@ -31,6 +31,7 @@ export function defineStateMachine({
   version = '1',
 } = {}) {
   if (typeof targetModel !== 'string' || !targetModel.length) invalid('targetModel is required');
+  if (['targetId', 'state', 'detail'].includes(timeField)) invalid('Reserved history timestamp field');
   if (!['single', 'per-state'].includes(mode)) invalid('mode must be "single" or "per-state"');
   if (!Array.isArray(states) || !states.length) invalid('states must be a nonempty array');
   if (maxAttempts !== undefined && (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1))
@@ -138,9 +139,11 @@ export function defineStateMachine({
   const stateModelNames = Object.create(null);
   for (const state of states) {
     const modelName = stateModels?.[state]?.name ?? `${targetModel}_${state}`;
+    if (Object.hasOwn(models, modelName)) invalid('Duplicate state event model');
     stateModelNames[state] = modelName;
     participantNames.push(modelName);
     const extraProps = stateModels?.[state]?.properties ?? {};
+    if (Object.hasOwn(extraProps, targetField) || Object.hasOwn(extraProps, timeField)) invalid('Reserved history event property');
     const extraRequired = stateModels?.[state]?.required ?? [];
     models[modelName] = {
       schema: {
@@ -186,7 +189,7 @@ export function defineStateMachine({
 
 /** O(1) root read of authoritative chronological state history for a target record. */
 export async function readStateHistory(tx, catalog, tenant, targetModel, targetId, { timeField = 'at' } = {}) {
-  const index = stateHistoryIndex(targetModel, timeField);
+  const index = catalog.stateMachines?.[targetModel]?.index ?? stateHistoryIndex(targetModel, timeField);
   const header = await tx.get(rootKey(catalog, { tenant, index, partition: [targetId] }));
   if (!header) {
     return {
@@ -222,25 +225,12 @@ export async function assertAuthoritativeState(
   catalog,
   tenant,
   record,
-  { stateField = 'state', timeField = 'at' } = {},
+  { stateField = catalog.models[record.model]?.transitions?.field ?? 'state', timeField = 'at' } = {},
 ) {
   const sm = catalog.stateMachines?.[record.model];
   const hasSingleEvent = Boolean(catalog.models?.[`${record.model}StateEvent`]);
   if (!sm && !hasSingleEvent) return null;
-  const index = sm ? sm.index : stateHistoryIndex(record.model, timeField);
-  const header = await tx.get(rootKey(catalog, { tenant, index, partition: [record.id] }));
-  const history = header
-    ? {
-        exists: true,
-        size: header.size,
-        valid: Boolean(header.aggregates.history?.valid),
-        first: header.aggregates.history?.first ?? null,
-        last: header.aggregates.history?.last ?? null,
-        total: header.aggregates.total ?? 0n,
-        lastAt: header.aggregates.lastAt ?? null,
-        counts: header.aggregates.counts ?? null,
-      }
-    : { exists: false, size: 0, valid: false, first: null, last: null, total: 0n, lastAt: null, counts: null };
+  const history = await readStateHistory(tx, catalog, tenant, record.model, record.id, { timeField });
   const currentState = record.data?.[stateField];
   if (!history.exists || !history.valid || history.last !== currentState) {
     throw Object.assign(
@@ -263,9 +253,10 @@ export async function buildStateEventInTransaction(
   catalog,
   tenant,
   record,
-  { now, stateField = 'state', timeField = 'at', detail, extraData, batchLastAt } = {},
+  { now, stateField = catalog.models[record.model]?.transitions?.field ?? 'state', timeField = 'at', detail, extraData, batchLastAt } = {},
 ) {
   const sm = catalog.stateMachines?.[record.model];
+  timeField = sm?.index[2][0] ?? timeField;
   const state = record.data[stateField];
   let eventModel = `${record.model}StateEvent`;
   let isPerState = false;
@@ -296,7 +287,7 @@ export async function buildStateEventInTransaction(
     model: eventModel,
     createdAt: String(nowBig),
     data: isPerState
-      ? { targetId: record.id, [timeField]: at, ...(extraData ?? {}) }
+      ? { ...(extraData ?? {}), targetId: record.id, [timeField]: at }
       : { targetId: record.id, [timeField]: at, state, ...(detail !== undefined ? { detail } : {}) },
   };
 }

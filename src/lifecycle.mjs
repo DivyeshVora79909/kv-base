@@ -4,7 +4,7 @@ import { createMemoryStore } from './memory.mjs';
 import { backfillGeneration, installCatalog, writeCatalog, validGeneration } from './catalog-storage.mjs';
 import { rebuilding } from './constraints.mjs';
 import { stagedRoots, derivedHook } from './stage.mjs';
-import { createDerivedRuntime } from './derived-indexes.mjs';
+import { createDerivedRuntime, assertDerivedRuntime } from './derived-indexes.mjs';
 import { mutate } from './mutate.mjs';
 import { mutateAuthorized } from './authorized-mutate.mjs';
 import { readAuthorized, readDistinctAuthorized, mergeAuthorized, ownerQueryFields } from './authorized-read.mjs';
@@ -58,6 +58,7 @@ export function createEngine(configuration){
           : undefined
         : derivedOpt;
   if(derived!==undefined&&typeof derived?.recordSourceTransitions!=='function')fail('INVALID_ENGINE','Invalid derived runtime');
+  if (catalog?.derivedDefinitions?.length) assertDerivedRuntime(derived, catalog, store);
   if(!(store?.capabilities?.serialized||store?.capabilities?.serializable)||typeof store.read!=='function'||typeof store.transact!=='function'||!catalog?.models)fail('INVALID_ENGINE','A serializable transactional store and prepared catalog are required');
   decodeDomain('id',tenant);const caps=limits(configured),tag=canonical(tenant);
   const {storageId}=catalog;
@@ -133,7 +134,7 @@ export function createEngine(configuration){
   }
   async function transact(callback, options = {}) {
     const touched = subscribers.size ? new Map() : undefined;
-    const derivedState = derived ? { recordSourceTransitions: derived.recordSourceTransitions, observed: [] } : undefined;
+    const derivedState = derived ? { catalog, tenant, recordSourceTransitions: derived.recordSourceTransitions, observed: [] } : undefined;
     const result = await store.transact(async tx => {
       const current = await state(tx,true);
       const mapped = transaction(tx, current.generation);
@@ -371,10 +372,12 @@ export function createEngine(configuration){
       if(canonical(original)!==canonical(candidate))fail('REBUILD_SOURCE_MISMATCH','Rebuild changes authoritative source records');
       const generation=current.generation+1;if(!natural(generation))fail('GENERATION_OVERFLOW','Generation counter exhausted');
       if((await tx.scan({prefix:prefix(generation),limit:1})).length)fail('CORRUPT_STATE','Candidate generation namespace is occupied');
-      const derived=snapshot.filter(row=>isOwned(row.key));for(const row of derived)await tx.set(prefix(generation)+row.key,row.value);
+      const builtKeys=snapshot.filter(row=>isOwned(row.key));for(const row of builtKeys)await tx.set(prefix(generation)+row.key,row.value);
+      if (derived && catalog.derivedDescriptors?.length)
+        await derived.seedTenantInTransaction(transaction(tx,generation),tenant,undefined,caps);
       await writeCatalog(tx,catalog,tenant,{generation,retired:[...current.retired,current.generation]});
       const publicationCheck=await checkStore({read:callback=>callback(transaction(tx,generation))},catalog,tenant);
-      return {generation,check:checked,publicationCheck,sourceDigest:fingerprint(original),sources:original.length,sourceBytes:witness.sourceBytes,candidateKeys:derived.length,candidateBytes,build:built.metrics,activation:tx.inspect()};
+      return {generation,check:checked,publicationCheck,sourceDigest:fingerprint(original),sources:original.length,sourceBytes:witness.sourceBytes,candidateKeys:builtKeys.length,candidateBytes,build:built.metrics,activation:tx.inspect()};
     },{beforeCommit});
     let retirement;try{retirement=await retire();}catch(error){retirement={pending:true,error:{code:error.code??'ERROR',message:error.message}};}
     return { ...result, retirement, ...(plan ? { mode: plan.mode } : {}) };
@@ -401,7 +404,8 @@ export function createEngine(configuration){
       readAuthorized(activeStore, catalog, fixedContext(context), query, options),
     distinctAuthorized: async (context, query, options) =>
       readDistinctAuthorized(activeStore, catalog, fixedContext(context), query, options),
-    install: options => installCatalog(store, catalog, tenant, options),
+    install: options => installCatalog(store, catalog, tenant, options, (tx, generation, ids) =>
+      derived.seedTenantInTransaction(transaction(tx, generation), tenant, ids, caps)),
     planBackfill: previous => {
       const { mode, views = [] } = indexPlan(previous, catalog);
       return {

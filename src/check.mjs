@@ -59,6 +59,17 @@ export async function checkStore(store, catalog, tenant) {
     const manifest = await readManifest(tx,tenant,first,catalog.manifest.pages.length);
     ensure(identity === undefined ? first === undefined : manifest && same(manifest,catalog.manifest),'Catalog definitions');
     const expected = sourceOracle(catalog, sources.map(row => row.value));
+    if (Object.keys(catalog.stateMachines ?? {}).length) {
+      const histories = new Map(expected.trees.map(tree => [rootKey(catalog, tree), tree.aggregates.history]));
+      for (const { value: record } of sources) {
+        const sm = catalog.stateMachines[record.model];
+        if (!sm) continue;
+        const field = catalog.models[record.model].transitions?.field ?? 'state';
+        if (!Object.hasOwn(record.data, field)) continue;
+        const history = histories.get(rootKey(catalog, { tenant, index: sm.index, partition: [record.id] }));
+        ensure(history?.valid && history.last === record.data[field], 'State-history mismatch for ' + record.id);
+      }
+    }
     const load = async prefix => new Map((await tx.scan({ prefix })).map(row => [row.key, row.value]));
     inventory(await load(ownersPrefix(catalog, tenant)),
       new Map(sources.map(({ value }) => [ownerKey(catalog, value), value.model])), 'Owner');

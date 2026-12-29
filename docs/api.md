@@ -2131,6 +2131,19 @@ are measured local observations, not a general capacity or heap guarantee.
   absorbed by reconciliation are never double-counted, and explicitly report `hydrated`,
   `uncertain`, and `unknownDirtyBounded` (`bounds.size.upper: null` whenever dirty-marker
   sampling was truncated or unverified).
+  Catalog-declared projections require a runtime bound to that prepared catalog
+  and store. Use the engine mutation APIs. Disabling the runtime or calling raw
+  `mutate(store, ...)` outside the matching engine transaction is rejected.
+  Additive installation seeds existing source roots and settled upstream
+  projections in the activation transaction. Strict validators see the final
+  batch. Eventual projections receive durable work. The candidate key and byte
+  limits bound seed inputs. A failed validation or exceeded limit aborts
+  activation. A worker rereads the direct source catalog and active generation
+  before consuming pending work.
+  A packed ordering rebuild includes all siblings sharing its physical keys.
+  State-history events are append-only. A transaction that appends an event
+  must also leave any materialized parent state equal to the chronological
+  tail. The store audit checks that agreement from the source rows.
 - **RAM estimators, adaptive controllers and reactive triggers**:
   `createRamEstimator` maintains bounded `activeBuffer` and `processingBuffer` overlays with
   hydration epochs (`hydrate`), revision-aware rebasing (`reconciledKeys`), explicit

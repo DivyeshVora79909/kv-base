@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
 import { prepareCatalog } from './catalog.mjs';
-import { derivedManifestDescriptor } from './catalog-storage.mjs';
+import { derivedManifestDescriptor, validGeneration } from './catalog-storage.mjs';
 import { resolveIndex } from './index-declaration.mjs';
 import { standardMonoids } from './monoids.mjs';
-import { rootKey, physicalRootKey, readPhysicalHeader, activeGenerationKey, indexRootsPrefix, packedRootsPrefix } from './keys.mjs';
+import { rootKey, physicalRootKey, readPhysicalHeader, activeGenerationKey, catalogKey, indexRootsPrefix, packedRootsPrefix } from './keys.mjs';
 import { partitionEdits, treeAggregate, treeSelect } from './tree.mjs';
 import { treeReadWindow } from './read-window.mjs';
 import { assertJson, canonical, decodeDomain, fail, fingerprint, freezeDeep } from './values.mjs';
@@ -13,6 +13,14 @@ import { createRamEstimator } from './ram-estimator.mjs';
 export { derivedManifestDescriptor };
 
 const invalid = msg => fail('INVALID_DERIVED', msg);
+// A writer may share an actual runtime across tenants. It cannot replace the
+// catalog's required graph with a partial or unrelated callback.
+const bindings = new WeakMap();
+export function assertDerivedRuntime(runtime, catalog, store) {
+  const binding = bindings.get(runtime);
+  if (binding?.catalog !== catalog || binding.store !== store)
+    fail('INVALID_ENGINE', 'Declared projections require a matching derived runtime');
+}
 const padTime = ms => String(BigInt(ms)).padStart(20, '0');
 const own = (o, k) => Object.hasOwn(o, k);
 
@@ -56,10 +64,13 @@ export function computeChangedMask(before, after, fieldBits) {
   return mask;
 }
 
-async function readSourceHeader(tx, catalog, scope) {
+async function readSourceHeader(tx, catalog, scope, required = false) {
   const rawKey = physicalRootKey(catalog, scope);
-  const gen = await tx.get(activeGenerationKey(catalog, scope.tenant));
-  const generation = Number.isSafeInteger(gen?.generation) ? gen.generation : 0;
+  const [gen, identity] = await tx.getMany([activeGenerationKey(catalog, scope.tenant), catalogKey(scope.tenant)]);
+  if ((required || gen !== undefined || identity !== undefined) &&
+      (identity !== catalog.identity || !validGeneration(gen, identity)))
+    fail('CATALOG_MISMATCH', 'Projection source catalog changed');
+  const generation = gen?.generation ?? 0;
   const key = generation > 0
     ? `generation/v1/${canonical(scope.tenant)}/${catalog.storageId}/${generation}/${rawKey}`
     : rawKey;
@@ -164,6 +175,14 @@ export function createDerivedRuntime({
     invalid('Store with read/transact is required');
   if (!catalog?.indexes) invalid('Prepared source catalog is required');
   if (!Array.isArray(definitions) || !definitions.length) invalid('Expected nonempty derived index definitions');
+  if (catalog.derivedDefinitions?.length) {
+    if (definitions !== catalog.derivedDefinitions &&
+        canonical(definitions.map(derivedManifestDescriptor)) !== canonical(catalog.derivedDescriptors))
+      invalid('Runtime definitions differ from the prepared catalog');
+    definitions = catalog.derivedDefinitions;
+    monoids = catalog.derivedMonoids;
+    validators = catalog.derivedValidators;
+  }
   if (!Number.isSafeInteger(maxEstimatorPartitions) || maxEstimatorPartitions < 1)
     invalid('maxEstimatorPartitions must be a positive integer');
   if (!Number.isSafeInteger(maxPendingPerPartition) || maxPendingPerPartition < 1)
@@ -915,6 +934,15 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     const spec = byId.get(derivedId);
     if (!spec) invalid(`Unknown derived index ${derivedId}`);
     const candidates = preselected ?? (await discoverDirty(derivedId, { limit }));
+    if (preselected !== undefined) {
+      const keys = new Set();
+      for (const c of candidates) {
+        if (typeof c?.srcKey !== 'string' || c.shard !== shardOf(c.srcKey, spec.shards) ||
+            c.pendingKey !== pendingKey(derivedId, c.shard, c.srcKey) || keys.has(c.srcKey))
+          invalid('Expected distinct dirty candidates from this projection');
+        keys.add(c.srcKey);
+      }
+    }
     if (!candidates.length) return { processed: 0, remaining: false, changes: [], persistedByPartition: new Map() };
 
     const pickedKeys = candidates.map(c => c.srcKey);
@@ -937,7 +965,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
         for (const { marker } of active) {
           let header;
           if (spec.source.kind === 'index') {
-            header = await readSourceHeader(tx, catalog, marker.sourceScope);
+            header = await readSourceHeader(tx, catalog, marker.sourceScope, true);
           } else {
             header = await tx.get(rootKey(derivedCatalog, marker.sourceScope));
           }
@@ -1004,24 +1032,35 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
    * (used during additive catalog backfill/rebuild when new derived definitions
    * are installed over existing data).
    */
-  async function seedTenantInTransaction(tx, tenant, derivedIds) {
+  async function seedTenantInTransaction(tx, tenant, derivedIds, caps = {}) {
     const targetIds = derivedIds ? new Set(derivedIds) : null;
+    let remaining = caps.maxCandidateKeys ?? Infinity;
+    let bytes = caps.maxCandidateBytes ?? Infinity;
     for (const id of topoOrder) {
       if (targetIds && !targetIds.has(id)) continue;
       const spec = byId.get(id);
-      if (spec.source.kind !== 'index') continue;
-      const srcIdx = catalog.indexes[spec.sourceView];
+      // A newly installed subscriber can depend on a parent which has
+      // already drained all of its work and may never change again.
+      const parent = spec.source.kind === 'derived' && byId.get(spec.source.derivedId);
+      const source = parent ? derivedCatalog : catalog;
+      const owner = parent && (parent.consistency === 'eventual' || parent.shared) ? '__derived__' : tenant;
+      const view = parent ? parent.view : spec.sourceView;
+      const srcIdx = source.indexes[view];
       const prefix =
         srcIdx.packKey !== undefined
-          ? packedRootsPrefix(catalog, tenant, srcIdx.packKey)
-          : indexRootsPrefix(catalog, tenant, spec.sourceView);
-      const rows = await tx.scan({ prefix });
+          ? packedRootsPrefix(source, owner, srcIdx.packKey)
+          : indexRootsPrefix(source, owner, view);
+      const rows = await tx.scan({ prefix, limit: remaining + 1 });
+      remaining -= rows.length;
+      if (remaining < 0) fail('WORK_LIMIT', 'Projection seed root budget exceeded');
       const items = [];
-      for (const { value: raw } of rows) {
-        const header = readPhysicalHeader(catalog, spec.sourceView, raw);
+      for (const { key, value: raw } of rows) {
+        bytes -= Buffer.byteLength(key) + Buffer.byteLength(canonical(raw));
+        if (bytes < 0) fail('WORK_LIMIT', 'Projection seed byte budget exceeded');
+        const header = readPhysicalHeader(source, view, raw);
         if (!header) continue;
-        const scope = { tenant, view: spec.sourceView, partition: header.partition };
-        const srcKey = rootKey(catalog, scope);
+        const scope = { tenant: owner, view, partition: header.partition };
+        const srcKey = parent ? `${parent.id}:${canonical([owner, scope.partition])}` : rootKey(source, scope);
         if (spec.consistency === 'transactional') {
           items.push({ srcKey, sourceScope: scope, header });
         } else {
@@ -1282,7 +1321,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     if (reconcilerActive && observed?.length && !reconcilerRunning) scheduleReconciler(1);
   }
 
-  return freezeDeep({
+  const runtime = freezeDeep({
     derivedCatalog,
     topoOrder,
     specs: Object.fromEntries(byId),
@@ -1305,4 +1344,6 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     selectRank,
     readWindow,
   });
+  bindings.set(runtime, { store, catalog });
+  return runtime;
 }

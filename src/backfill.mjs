@@ -37,6 +37,11 @@ export function indexPlan(previous, catalog) {
       if (!before.has(binding.slot) || !same(before.get(binding.slot), binding)) views.add(binding.view);
   }
   if (!views.size) return { mode: 'install', views: [], derivedIds: newDerivedIds };
+  // Retirement clears physical containers. Rebuild every ordering sharing
+  // those keys, while leaving unrelated classes untouched.
+  for (const view of views) {
+    for (const sibling of catalog.indexes[view].packViews ?? []) views.add(sibling);
+  }
   const replaces = [...views].some(view => previous.indexes[view]);
   // A changed existing range may have generated dependants. Their output
   // and subscriptions must still agree with a complete replay.
@@ -132,7 +137,7 @@ export async function replaceIndexes({
       const current = await backfillGeneration(raw, tenant, previous, catalog);
       if (plan.mode === 'install') {
         if (derived && plan.derivedIds?.length) {
-          await derived.seedTenantInTransaction(transaction(raw, current.generation), tenant, plan.derivedIds);
+          await derived.seedTenantInTransaction(transaction(raw, current.generation), tenant, plan.derivedIds, caps);
         }
         await writeCatalog(raw, catalog, tenant, current);
         return { mode: plan.mode, indexes: 0, generation: current.generation, retirement: { removed: 0 } };
@@ -172,7 +177,7 @@ export async function replaceIndexes({
       const { trees } = sourceOracle(plan.selected, witness.records);
       checkTrees(plan.selected, rows, trees, roots, nodes);
       if (derived && plan.derivedIds?.length) {
-        await derived.seedTenantInTransaction(tx, tenant, plan.derivedIds);
+        await derived.seedTenantInTransaction(tx, tenant, plan.derivedIds, caps);
       }
       await writeCatalog(raw, catalog, tenant, current);
       const publicationCheck = { sources: rows.length, trees: roots.size, occurrences: nodes.size };
@@ -437,7 +442,7 @@ export async function populateIndexes({
       async raw => {
         const tx = await guarded(raw);
         if (derived && plan.derivedIds?.length) {
-          await derived.seedTenantInTransaction(tx, tenant, plan.derivedIds);
+          await derived.seedTenantInTransaction(tx, tenant, plan.derivedIds, caps);
         }
         await writeCatalog(raw, catalog, tenant, current);
         return raw.inspect();

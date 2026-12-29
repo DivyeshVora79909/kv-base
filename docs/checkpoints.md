@@ -1,5 +1,24 @@
 # Checkpoints and acceptance gates
 
+## V2 write and rollout contracts, 2026-12-29 UTC
+
+The six independent controls in `test/execution-contracts.test.mjs` at
+`f661fd67618a21df00d01cb7e2c3b66484ff8c39` exposed 29 failures against
+`2cf164b9f7a2020f0067a9efc7d6f32c62bdc21f`. With the engine changes in
+this checkpoint the same 79 cases passed, including close and reopen on
+SQLite and SurrealKV. The cases exercise privileged write rejection,
+installation and projection seeding, retired direct workers, packed integer
+partitions and sibling rebuild, state history, and passkey challenge admission.
+
+Node v24.22.1, SQLite 3.53.4 and SurrealKV 1.4.0 on Linux.
+
+- `node --test --test-reporter=tap test/execution-contracts.test.mjs` passed 79 of 79.
+- `node --test --test-concurrency=4 --test-reporter=tap test/*.test.mjs` passed 666,
+  failed 0, skipped 166 FoundationDB cases in the local run.
+
+The new controls use temporary local stores. This run does not cover a
+distributed cluster, live providers or a production rollout.
+
 ## Phases 1–6 architectural redesign (`redesign/v2`)
 
 **Verified locally on 2026-12-20** on branch `redesign/v2` (branched from `1a2b871`).

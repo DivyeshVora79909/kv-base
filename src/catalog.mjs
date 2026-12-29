@@ -52,7 +52,7 @@ export function prepareCatalog(
   const expandedDefinition = cloneData(definition);
   const effectiveMonoids = { ...monoids };
   const effectiveValidators = { ...validators };
-  const stateMachines = Object.create(null);
+  const stateMachines = Object.create(null), stateEventTargets = Object.create(null);
   if (expandedDefinition?.models && typeof expandedDefinition.models === 'object' && !Array.isArray(expandedDefinition.models)) {
     for (const [modelId, spec] of Object.entries(expandedDefinition.models)) {
       if (!spec || typeof spec !== 'object' || Array.isArray(spec) || spec.stateHistory === undefined) continue;
@@ -70,7 +70,8 @@ export function prepareCatalog(
           allow: spec.transitions.allow,
         };
       } else if (sh && typeof sh === 'object' && !Array.isArray(sh)) {
-        cfg = { targetModel: modelId, ...sh };
+        if (sh.targetModel !== undefined && sh.targetModel !== modelId) fail('Mismatched stateHistory target');
+        cfg = { ...sh, targetModel: modelId };
       } else {
         fail(`Model ${modelId} stateHistory must be a boolean or object`);
       }
@@ -78,7 +79,9 @@ export function prepareCatalog(
       stateMachines[modelId] = sm;
       spec.indexes = [...(spec.indexes ?? []), ...sm.targetIndexes];
       for (const [evName, evModel] of Object.entries(sm.models)) {
-        if (!own(expandedDefinition.models, evName)) expandedDefinition.models[evName] = cloneData(evModel);
+        if (own(expandedDefinition.models, evName)) fail('State-history model name collision: ' + evName);
+        stateEventTargets[evName] = modelId;
+        expandedDefinition.models[evName] = cloneData(evModel);
       }
       for (const [mName, mImpl] of Object.entries(sm.monoids)) {
         if (!own(effectiveMonoids, mName)) effectiveMonoids[mName] = mImpl;
@@ -578,7 +581,7 @@ export function prepareCatalog(
     derivedDescriptors,
     derivedMonoids: effectiveMonoids,
     derivedValidators: effectiveValidators,
-    stateMachines,
+    stateMachines, stateEventTargets,
     definition: cloneData(definition),
     compiled: declaration,
     contracts,

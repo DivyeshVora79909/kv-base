@@ -1,4 +1,4 @@
-import { fail } from './values.mjs';
+import { decodeDomain, fail } from './values.mjs';
 import { packedRootKey, packedNodeKey, rootKey, nodeKey } from './keys.mjs';
 
 const isContainer = v =>
@@ -18,13 +18,14 @@ export function packedReadTx(tx, catalog, scope) {
   const view = scope.view;
   const logicalRoot = rootKey(catalog, scope);
   const logicalNodePrefix = nodeKey(catalog, scope, '');
-  const pRoot = packedRootKey(catalog, scope.tenant, packKey, scope.partition);
+  const partition = decodeDomain(index.contract.partition, scope.partition);
+  const pRoot = packedRootKey(catalog, scope.tenant, packKey, partition);
 
   function mapKey(key) {
     if (key === logicalRoot) return pRoot;
     if (key.startsWith(logicalNodePrefix)) {
       const token = key.slice(logicalNodePrefix.length);
-      return packedNodeKey(catalog, scope.tenant, packKey, scope.partition, token);
+      return packedNodeKey(catalog, scope.tenant, packKey, partition, token);
     }
     return null;
   }
