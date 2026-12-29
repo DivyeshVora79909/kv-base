@@ -1,5 +1,23 @@
 # Checkpoints and acceptance gates
 
+## Recursive activation and recovery, 2026-12-29 UTC
+
+The native package verification at
+`df46cd109d0f24002c8c81bb4323c39d44c9a113` passed 916 tests with zero skips
+on Node v24.22.1 using `node test/helpers/verified-environment.mjs` and an
+isolated local FoundationDB 7.3.81 server. Extending the controls then exposed
+nine additional failures on Memory, SQLite and SurrealKV. The new tests
+reproduce intermediate marker loss, compatible mixed-tenant rollout blockage
+and an unchanged projection over a newly added contributor.
+
+The repairs in this checkpoint passed all 128 focused cases with
+`KV_BASE_FDB_CLUSTER_FILE` set for a temporary FoundationDB server and
+`node --test --test-reporter=tap test/execution-contracts.test.mjs`.
+Two of those cases commit a source update or a catalog upgrade while another
+transaction has staged a repair. Both repairs conflicted and retained their
+work. Local execution without FoundationDB passed all 94 focused tests and
+681 tests overall, with 166 backend-specific skips. These runs cover one host.
+
 ## V2 write and rollout contracts, 2026-12-29 UTC
 
 The six independent controls in `test/execution-contracts.test.mjs` at

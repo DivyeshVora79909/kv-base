@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { prepareCatalog } from './catalog.mjs';
-import { derivedManifestDescriptor, validGeneration } from './catalog-storage.mjs';
+import { checkProjectionSource, checkSharedProjection, derivedManifestDescriptor, validGeneration } from './catalog-storage.mjs';
 import { resolveIndex } from './index-declaration.mjs';
 import { standardMonoids } from './monoids.mjs';
 import { rootKey, physicalRootKey, readPhysicalHeader, activeGenerationKey, catalogKey, indexRootsPrefix, packedRootsPrefix } from './keys.mjs';
@@ -64,13 +64,19 @@ export function computeChangedMask(before, after, fieldBits) {
   return mask;
 }
 
-async function readSourceHeader(tx, catalog, scope, required = false) {
-  const rawKey = physicalRootKey(catalog, scope);
-  const [gen, identity] = await tx.getMany([activeGenerationKey(catalog, scope.tenant), catalogKey(scope.tenant)]);
-  if ((required || gen !== undefined || identity !== undefined) &&
-      (identity !== catalog.identity || !validGeneration(gen, identity)))
+async function sourceGeneration(tx, catalog, tenant, projectionId) {
+  const [gen, identity] = await tx.getMany([activeGenerationKey(catalog, tenant), catalogKey(tenant)]);
+  if (projectionId === undefined && gen === undefined && identity === undefined) return 0;
+  if (typeof identity !== 'string' || !validGeneration(gen, identity))
     fail('CATALOG_MISMATCH', 'Projection source catalog changed');
-  const generation = gen?.generation ?? 0;
+  if (identity !== catalog.identity)
+    await checkProjectionSource(tx, catalog, tenant, identity, projectionId);
+  return gen.generation;
+}
+
+async function readSourceHeader(tx, catalog, scope, generation) {
+  const rawKey = physicalRootKey(catalog, scope);
+  generation ??= await sourceGeneration(tx, catalog, scope.tenant);
   const key = generation > 0
     ? `generation/v1/${canonical(scope.tenant)}/${catalog.storageId}/${generation}/${rawKey}`
     : rawKey;
@@ -451,7 +457,9 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     return true;
   }
 
-  async function applyDerivedBatchInTx(tx, spec, items) {
+  async function applyDerivedBatchInTx(tx, spec, items, seeding = false) {
+    if (spec.consistency === 'eventual' || spec.shared)
+      await checkSharedProjection(tx, catalog, spec.id, seeding);
     // items: [{ srcKey, sourceScope, header }]
     const edits = partitionEdits(derivedCatalog, new Map());
     const touchedPartitions = new Map();
@@ -537,7 +545,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
       }
     }
     for (const { child, items } of downstreamByChild.values()) {
-      await applyDerivedBatchInTx(tx, child, items);
+      await applyDerivedBatchInTx(tx, child, items, seeding);
     }
     return { changes: changedResults, persistedByPartition };
   }
@@ -961,11 +969,13 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
         }
         if (!active.length) return { processed: 0, changes: [], persistedByPartition: new Map() };
 
-        const items = [];
+        const items = [], generations = new Map();
         for (const { marker } of active) {
           let header;
           if (spec.source.kind === 'index') {
-            header = await readSourceHeader(tx, catalog, marker.sourceScope, true);
+            const { tenant } = marker.sourceScope;
+            if (!generations.has(tenant)) generations.set(tenant, await sourceGeneration(tx, catalog, tenant, spec.id));
+            header = await readSourceHeader(tx, catalog, marker.sourceScope, generations.get(tenant));
           } else {
             header = await tx.get(rootKey(derivedCatalog, marker.sourceScope));
           }
@@ -1068,7 +1078,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
         }
       }
       if (items.length) {
-        await applyDerivedBatchInTx(tx, spec, items);
+        await applyDerivedBatchInTx(tx, spec, items, true);
       }
     }
   }

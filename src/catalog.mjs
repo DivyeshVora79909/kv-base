@@ -1,4 +1,4 @@
-import { assignPhysicalIds, catalogManifest, derivedManifestDescriptor, representationVersion } from './catalog-storage.mjs';
+import { assignPhysicalIds, sharedProjections, catalogManifest, derivedManifestDescriptor, representationVersion } from './catalog-storage.mjs';
 import { validatePath, selectPath } from './reference-path.mjs';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { canonical, cloneData, freezeDeep, fingerprint, decodeDomain, assertJson, selectValue } from './values.mjs';
@@ -577,6 +577,7 @@ export function prepareCatalog(
     physicalIds,
     packGroups,
     referentialCoverage,
+    sharedProjections: sharedProjections(derivedDescriptors, usedMonoids, usedValidators),
     derivedDefinitions: allDerivedDefinitions,
     derivedDescriptors,
     derivedMonoids: effectiveMonoids,

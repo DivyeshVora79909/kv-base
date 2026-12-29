@@ -7,12 +7,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   createAuthChannel, createEngine, createIdentity, createKeyring, createMemoryStore, mutate,
-  openSqliteStore, openSurrealKvStore, prepareCatalog, readStateHistory, treeAggregate, treeReadWindow,
+  openFoundationDbStore, openSqliteStore, openSurrealKvStore, prepareCatalog, readStateHistory, treeAggregate, treeReadWindow,
 } from '../src/index.mjs';
 import { sourceKey, sourcePrefix } from '../src/keys.mjs';
 
 const tenant = 'shop';
 const openers = { memory: createMemoryStore, sqlite: openSqliteStore, surrealkv: openSurrealKvStore };
+const clusterFile = process.env.KV_BASE_FDB_CLUSTER_FILE;
+if (clusterFile) openers.foundationdb = prefix => openFoundationDbStore({ clusterFile, prefix });
 const hasNative = existsSync(new URL('../.local/surrealkv.node', import.meta.url));
 
 // Each case owns its database. Recreate the runtime on every adapter and actually
@@ -450,4 +452,120 @@ for (const parallel of [false, true]) {
       admitted: 1, pending: 1, refused: parallel ? ['WORK_LIMIT', 'WORK_LIMIT'] : [],
     });
   }, { durableOnly: true });
+}
+
+// Shared projections have no single tenant at deeper levels. The middle
+// worker was dispatched before a third level was installed.
+const threeLevels = () => prepareCatalog(entries().definition, {
+  derivedIndexes: [projection('parent'), projection('child', 'parent'), projection('tail', 'child')],
+});
+
+contract('recursive recovery / outstanding intermediate work survives graph extension', async (t, store, reopen) => {
+  const old = engineFor(store, graphCatalog());
+  await old.mutate([entry('a', 1, 11), entry('b', 2, -6)]);
+  await old.derived.reconcileBatch('parent');
+  const candidates = await old.derived.discoverDirty('child');
+  assert.equal(candidates.length, 1);
+  const updated = engineFor(store, threeLevels());
+  await updated.install();
+  const before = await snapshot(store);
+  try {
+    await old.derived.reconcileBatch('child', { candidates });
+  } catch (error) {
+    assert.equal(error.code, 'CATALOG_MISMATCH');
+    assert.deepEqual(await snapshot(store), before);
+  }
+  const current = engineFor(await reopen(), updated.catalog);
+  await drain(current);
+  for (const id of ['parent', 'child', 'tail']) {
+    assert.equal(await total(current, id), 5n, id);
+    assert.equal(await pending(current, id), 0);
+  }
+});
+
+contract('recursive recovery / compatible tenants at different rollout points', async (t, store, reopen) => {
+  const old = parentCatalog();
+  const a = engineFor(store, old);
+  const b = createEngine({ store, tenant: 'b', catalog: old });
+  await a.mutate([entry('a', 1, 11)]);
+  const other = entry('a', 1, -6);
+  other.record.tenant = 'b';
+  await b.mutate([other]);
+  const next = engineFor(store, graphCatalog());
+  await next.install();
+  const current = engineFor(await reopen(), next.catalog);
+  await drain(current);
+  assert.equal(await total(current, 'parent'), 5n);
+  assert.equal(await total(current, 'child'), 5n);
+});
+
+contract('upgrade / validator and root limits roll back activation', async (t, store, reopen) => {
+  const old = engineFor(store, entries());
+  await old.mutate([entry('a', 1, 4), entry('b', 2, -6)]);
+  const catalog = entries({ projections: ['parent', 'strict'], positive: true });
+  const before = await snapshot(store);
+  await assert.rejects(engineFor(store, catalog).install(), { code: 'VALIDATION_FAILED' });
+  assert.deepEqual(await snapshot(store), before);
+  const limited = createEngine({ store, catalog, tenant, limits: { maxCandidateKeys: 1 } });
+  await assert.rejects(limited.install(), { code: 'WORK_LIMIT' });
+  assert.deepEqual(await snapshot(await reopen()), before);
+});
+
+contract('upgrade / new contributor changes an existing projection', async (t, store, reopen) => {
+  const definition = structuredClone(entries().definition);
+  const model = definition.models.Entry;
+  definition.models.Adjustment = { schema: structuredClone(model.schema) };
+  const options = { derivedIndexes: [projection('parent'), projection('strict')] };
+  const old = engineFor(store, prepareCatalog(definition, options));
+  const other = entry('b', 1, -6);
+  other.record.model = 'Adjustment';
+  await old.mutate([entry('a', 1, 11), other]);
+  await drain(old);
+  assert.equal(await total(old, 'strict'), 11n);
+  definition.models.Adjustment.memberships = structuredClone(model.memberships);
+  const updated = engineFor(store, prepareCatalog(definition, options));
+  await updated.rebuild({ fromCatalog: old.catalog });
+  assert.equal(await total(updated, 'strict'), 5n);
+  const current = engineFor(await reopen(), updated.catalog);
+  await drain(current);
+  assert.equal(await total(current, 'parent'), 5n);
+});
+
+contract('recursive recovery / candidates cannot be reassigned or applied twice', async (t, store) => {
+  const current = engineFor(store, graphCatalog());
+  await current.mutate([entry('a', 1, 9)]);
+  const candidates = await current.derived.discoverDirty('parent');
+  const before = await snapshot(store);
+  await assert.rejects(current.derived.reconcileBatch('child', { candidates }), { code: 'INVALID_DERIVED' });
+  await assert.rejects(current.derived.reconcileBatch('parent', { candidates: [...candidates, ...candidates] }), { code: 'INVALID_DERIVED' });
+  assert.deepEqual(await snapshot(store), before);
+  await drain(current);
+  assert.equal(await total(current, 'child'), 9n);
+});
+
+if (clusterFile) for (const takeover of ['graph activation', 'concurrent source change']) {
+  test('foundationdb | protected repair conflicts with ' + takeover, { timeout: 15000 }, async t => {
+    const store = await openers.foundationdb('projection-' + randomBytes(16).toString('hex'));
+    t.after(() => store.close());
+    const original = engineFor(store, graphCatalog());
+    await original.mutate([entry('a', 1, 5)]);
+    const upgrade = takeover === 'graph activation';
+    if (upgrade) await original.derived.reconcileBatch('parent');
+    const current = upgrade ? engineFor(store, threeLevels()) : original;
+    // The second commit lands after the worker has read and staged all of
+    // its changes, and before FoundationDB sees the worker's commit.
+    const staged = Promise.withResolvers();
+    const competing = staged.promise.then(() => upgrade ? current.install() : current.mutate([entry('a', 1, 9)]));
+    const racing = engineFor({
+      ...store,
+      transact: run => store.transact(run, {
+        beforeCommit: () => { staged.resolve(); return competing; },
+      }),
+    }, original.catalog);
+    const id = upgrade ? 'child' : 'parent';
+    await assert.rejects(racing.derived.reconcileBatch(id), { code: 'STORAGE_CONFLICT' });
+    assert.equal(await pending(current, id), 1);
+    await drain(current);
+    assert.equal(await total(current, upgrade ? 'tail' : 'child'), upgrade ? 5n : 9n);
+  });
 }

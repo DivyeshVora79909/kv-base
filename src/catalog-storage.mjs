@@ -182,7 +182,63 @@ export function validGeneration(value, identity) {
   );
 }
 
+// Shared roots outlive individual tenant generations. Publish the compatible
+// definition and its subscribers once, only changing it during activation.
+// A worker must read this key in the transaction that consumes its markers.
+export function sharedProjections(descriptors, monoids, validators) {
+  const contracts = Object.create(null);
+  for (const d of descriptors) {
+    if (d.consistency !== 'eventual' && !d.shared) continue;
+    const versions = Object.keys(d.aggregates).sort().map(key => monoids[d.aggregates[key].monoid]);
+    const rules = (d.validators ?? []).map(rule => validators[rule.use]);
+    contracts[d.id] = { identity: fingerprint([d, versions, rules]), children: [] };
+  }
+  for (const d of descriptors)
+    if (d.source.kind === 'derived') contracts[d.source.derivedId]?.children.push(d.id);
+  for (const contract of Object.values(contracts)) contract.children.sort();
+  return contracts;
+}
+
+const contractKey = (catalog, id) => 'derived/v1/' + catalog.storageId + '/graph/' + id;
+
+function matchesContract(installed, proposed, extending) {
+  if (!installed || installed.identity !== proposed?.identity || !Array.isArray(installed.children)) mismatch();
+  if (installed.children.every((child, i) => proposed.children[i] === child) &&
+      installed.children.length === proposed.children.length) return true;
+  const additions = new Set(proposed.children);
+  if (!extending || !installed.children.every(child => additions.has(child))) mismatch();
+  return false;
+}
+
+export async function checkSharedProjection(tx, catalog, id, seeding) {
+  const existing = await tx.get(contractKey(catalog, id));
+  // Older format-7 databases predate this deployment key. The first
+  // extension registers it atomically with the new subscribers.
+  if (existing !== undefined) matchesContract(existing, catalog.sharedProjections[id], seeding);
+}
+
+// The only cross-revision case accepted for direct work is an older tenant
+// manifest contained in the worker catalog, with this projection installed.
+export async function checkProjectionSource(tx, catalog, tenant, identity, id) {
+  const first = await tx.get(definitionsKey(tenant));
+  const installed = await readManifest(tx, tenant, first, catalog.manifest.pages.length);
+  const key = fingerprint(['derived', id]);
+  if (!installed || installed.storageId !== catalog.storageId || fingerprint(installed) !== identity ||
+      !installed.pages.some(page => Object.hasOwn(page, key)) ||
+      !includesDefinitions(Object.assign({}, ...catalog.manifest.pages), installed)) mismatch();
+}
+
 export async function writeCatalog(tx, catalog, tenant, current = initialGeneration(catalog)) {
+  const shared = Object.entries(catalog.sharedProjections ?? {});
+  if (shared.length) {
+    const keys = shared.map(([id]) => contractKey(catalog, id));
+    const saved = await readBatches(tx, keys);
+    const extending = current.catalog !== undefined && current.catalog !== catalog.identity;
+    for (const [i, [, proposed]] of shared.entries()) {
+      if (saved[i] === undefined || !matchesContract(saved[i], proposed, extending))
+        await tx.set(keys[i], proposed);
+    }
+  }
   const { storageId, pages } = catalog.manifest;
   await tx.set(definitionsKey(tenant), { storageId, count: pages.length, entries: pages[0] });
   for (let i = 1; i < pages.length; i++) await tx.set(pageKey(tenant, i), pages[i]);

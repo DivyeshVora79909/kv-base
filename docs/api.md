@@ -2140,6 +2140,15 @@ are measured local observations, not a general capacity or heap guarantee.
   limits bound seed inputs. A failed validation or exceeded limit aborts
   activation. A worker rereads the direct source catalog and active generation
   before consuming pending work.
+  A worker can process an older tenant when the installed manifest is an
+  unchanged subset of its catalog and includes the requested projection.
+  Shared projection contracts bind the definition, implementation versions
+  and required immediate subscribers. A repair checks that contract in the
+  same transaction as its writes, including at intermediate levels where
+  the original tenant is no longer available. Extend a shared graph through
+  installation or rebuild on an existing tenant before initializing another
+  tenant with that graph. Deploy the updated workers before changing graphs.
+  Preselected candidate lists must contain distinct entries for one projection.
   A packed ordering rebuild includes all siblings sharing its physical keys.
   State-history events are append-only. A transaction that appends an event
   must also leave any materialized parent state equal to the chronological

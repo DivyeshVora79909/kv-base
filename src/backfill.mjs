@@ -1,3 +1,4 @@
+import { indexId } from './index-declaration.mjs';
 import { randomUUID } from 'node:crypto';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { backfillGeneration, metadataOnly, writeCatalog } from './catalog-storage.mjs';
@@ -41,6 +42,12 @@ export function indexPlan(previous, catalog) {
   // those keys, while leaving unrelated classes untouched.
   for (const view of views) {
     for (const sibling of catalog.indexes[view].packViews ?? []) views.add(sibling);
+  }
+  // Existing projections also consume new membership slots on old indexes.
+  // Re-evaluate only projections whose input ordering was rebuilt.
+  for (const d of catalog.derivedDescriptors ?? []) {
+    if (d.source.kind === 'index' && views.has(indexId(d.source.index)) && !newDerivedIds.includes(d.id))
+      newDerivedIds.push(d.id);
   }
   const replaces = [...views].some(view => previous.indexes[view]);
   // A changed existing range may have generated dependants. Their output
