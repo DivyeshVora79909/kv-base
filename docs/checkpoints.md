@@ -1,5 +1,18 @@
 # Checkpoints and acceptance gates
 
+## Shared runtime and private strict reads, 2026-12-30 UTC
+
+The native package suite at `f0dff775a74ca129c6f2c90cf14fbfbafe45b496` passed
+1007 tests with zero skips. New tests then found tenant B observing 7 instead
+of 13 when reusing a runtime created with tenant A, a raw writer using retired
+keys, unsafe implicit shared inputs and duplicated summary lookups. The first
+guard also blocked eight valid composed authentication cases. After scoping
+the guard to the active generation and catalog, Node v24.22.1 passed 722
+tests locally with 166 FoundationDB skips via
+`node --test --test-concurrency=4 --test-reporter=tap test/*.test.mjs`.
+The extended `node --test --test-name-pattern='tenant safety' test/execution-contracts.test.mjs`
+passed all ten local cases, including explicit foreign reads and runtime binding.
+
 ## Remote estimate refresh and interrupted repairs, 2026-12-30 UTC
 
 The native package verification at

@@ -4,7 +4,7 @@ import { checkProjectionSource, checkSharedProjection, derivedManifestDescriptor
 import { resolveIndex } from './index-declaration.mjs';
 import { standardMonoids } from './monoids.mjs';
 import { rootKey, physicalRootKey, readPhysicalHeader, activeGenerationKey, catalogKey, indexRootsPrefix, packedRootsPrefix } from './keys.mjs';
-import { partitionEdits, treeAggregate, treeSelect } from './tree.mjs';
+import { partitionEdits, readTreeSummary, treeAggregate, treeSelect } from './tree.mjs';
 import { treeReadWindow } from './read-window.mjs';
 import { assertJson, canonical, decodeDomain, fail, fingerprint, freezeDeep } from './values.mjs';
 import { createReconciliationController } from './feedback-controller.mjs';
@@ -21,6 +21,29 @@ export function assertDerivedRuntime(runtime, catalog, store) {
   if (binding?.catalog !== catalog || binding.store !== store)
     fail('INVALID_ENGINE', 'Declared projections require a matching derived runtime');
 }
+// Hosts reuse the compiled graph, reconciler and bounded caches across tenants.
+// Only the four privileged read methods need the calling engine's tenant.
+export function tenantDerived(runtime, tenant) {
+  const binding = bindings.get(runtime);
+  if (!binding || !binding.local) return runtime;
+  function scope(id, options) {
+    const spec = runtime.specs[id];
+    if (!spec || spec.shared || spec.consistency !== 'transactional') return options;
+    if (options?.tenant !== undefined && options.tenant !== tenant)
+      fail('INVALID_SCOPE', 'Private projection belongs to another tenant');
+    return { tenant };
+  }
+  const scoped = Object.freeze({
+    ...runtime,
+    readSummary: (id, partition, options) => binding.runtime.readSummary(id, partition, scope(id, options)),
+    readRange: (id, partition, range, options) => binding.runtime.readRange(id, partition, range, scope(id, options)),
+    selectRank: (id, partition, rank, options) => binding.runtime.selectRank(id, partition, rank, scope(id, options)),
+    readWindow: (id, partition, page, options) => binding.runtime.readWindow(id, partition, page, scope(id, options)),
+  });
+  bindings.set(scoped, binding);
+  return scoped;
+}
+
 const padTime = ms => String(BigInt(ms)).padStart(20, '0');
 const own = (o, k) => Object.hasOwn(o, k);
 
@@ -182,6 +205,8 @@ export function createDerivedRuntime({
   if (!catalog?.indexes) invalid('Prepared source catalog is required');
   if (!Array.isArray(definitions) || !definitions.length) invalid('Expected nonempty derived index definitions');
   if (catalog.derivedDefinitions?.length) {
+    if (namespace !== 'derived/v1/' + catalog.storageId)
+      invalid('Catalog projections require the installed durable namespace');
     if (definitions !== catalog.derivedDefinitions &&
         canonical(definitions.map(derivedManifestDescriptor)) !== canonical(catalog.derivedDescriptors))
       invalid('Runtime definitions differ from the prepared catalog');
@@ -252,6 +277,8 @@ export function createDerivedRuntime({
     } else {
       if (!rawDefs.has(def.source.derivedId)) invalid(`Unknown upstream derived index ${def.source.derivedId}`);
       const parentDef = rawDefs.get(def.source.derivedId);
+      if (def.consistency === 'transactional' && !def.shared && parentDef.shared)
+        invalid('A strict subscriber of a shared projection must declare shared scope');
       if (def.consistency === 'transactional' && parentDef.consistency !== 'transactional') {
         invalid(`Transactional derived index ${id} cannot subscribe to eventual derived index ${parentDef.id}`);
       }
@@ -1137,12 +1164,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
   async function readSummary(derivedId, partition = [], { tenant } = {}) {
     const spec = byId.get(derivedId);
     if (!spec) invalid(`Unknown derived index ${derivedId}`);
-    return store.read(async tx => {
-      const scope = derivedScope(spec, partition, tenant);
-      const header = await tx.get(rootKey(derivedCatalog, scope));
-      const aggregates = await treeAggregate(tx, derivedCatalog, scope);
-      return { size: header?.size ?? 0, aggregates };
-    });
+    return store.read(tx => readTreeSummary(tx, derivedCatalog, derivedScope(spec, partition, tenant)));
   }
 
   async function readRange(derivedId, partition = [], range = {}, { tenant } = {}) {
@@ -1335,6 +1357,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     selectRank,
     readWindow,
   });
-  bindings.set(runtime, { store, catalog });
+  const local = definitions.some(d => d.consistency === 'transactional' && !d.shared);
+  bindings.set(runtime, { store, catalog, runtime, local });
   return runtime;
 }

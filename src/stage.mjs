@@ -12,6 +12,7 @@ import { affectedPathContributors, loadPathSources } from './reference-path.mjs'
 // owner knows whether publication succeeded.
 export const stagedRoots = Symbol('staged roots');
 export const derivedHook = Symbol('derived hook');
+export const mappedTenant = Symbol('mapped tenant');
 const readHeader = async (tx, catalog, scope) => {
   const idx = catalog.indexes?.[scope.view];
   if (idx?.packKey !== undefined) {
@@ -134,11 +135,12 @@ function membershipTransitions(oldRows, nextRows) {
 /** Attempt-local internal workspace. Caller must propagate errors to abort its transaction. */
 export async function createMutation(tx, catalog, tenant, beforeTrees) {
   decodeDomain('id', tenant);
-  const hook = tx[derivedHook];
-  if (catalog.derivedDefinitions?.length && !tx[rebuilding] &&
-      (hook?.catalog !== catalog || hook.tenant !== tenant)) {
+  // A trusted composition may also write a separate catalog in generation
+  // zero (for example, a protected login event in the session transaction).
+  const hook = tx[derivedHook]?.tenant === tenant && tx[derivedHook].catalog === catalog
+    ? tx[derivedHook] : undefined;
+  if (catalog.derivedDefinitions?.length && !tx[rebuilding] && !hook)
     fail('INVALID_MUTATION', 'A catalog with projections requires its engine transaction');
-  }
   const identityKey = catalogKey(tenant), identity = await tx.get(identityKey);
   if (identity === undefined) {
     // A first write can also come through a raw adapter transaction with a
@@ -148,7 +150,13 @@ export async function createMutation(tx, catalog, tenant, beforeTrees) {
     if (active !== undefined || manifest !== undefined) fail('CORRUPT_STATE', 'Missing catalog for active generation');
     await writeCatalog(tx,catalog,tenant);
   } else if (identity !== catalog.identity) fail('CATALOG_MISMATCH', 'Store catalog identity differs');
-  const entries = new Map(), originalRevisions = new Map(), beforeDerivedHeaders = tx[derivedHook] ? new Map() : undefined;
+  else if (tx[mappedTenant] !== tenant) {
+    // An unwrapped adapter transaction only knows the generation-zero keys.
+    const active = await tx.get(activeGenerationKey(catalog, tenant));
+    if (active?.generation !== 0 || active.catalog !== catalog.identity)
+      fail('INVALID_MUTATION', 'An active generation requires its engine transaction');
+  }
+  const entries = new Map(), originalRevisions = new Map(), beforeDerivedHeaders = hook ? new Map() : undefined;
   let stages = 0;
   const referenceWork = { pathReads: 0, reverseVisits: 0, scannedKeys: 0 };
   let state = 'open';
@@ -326,8 +334,8 @@ export async function createMutation(tx, catalog, tenant, beforeTrees) {
       }
       // Counts describe committed old-to-final differences, not transient staging work.
       const changedSources = touched.filter(entry => entry.changed).length;
-      if (tx[stagedRoots]) for (const [key, scope] of scopes) tx[stagedRoots].set(key, scope);
-      if (tx[derivedHook] && scopes.size) {
+      if (tx[stagedRoots] && tx[mappedTenant] === tenant) for (const [key, scope] of scopes) tx[stagedRoots].set(key, scope);
+      if (hook && scopes.size) {
         const transitions = [];
         for (const [key, scope] of scopes) {
           const afterHeader = await readHeader(tx, catalog, scope);
@@ -337,8 +345,8 @@ export async function createMutation(tx, catalog, tenant, beforeTrees) {
             afterHeader,
           });
         }
-        const marked = await tx[derivedHook].recordSourceTransitions(tx, transitions);
-        if (marked?.length) tx[derivedHook].observed.push(...marked);
+        const marked = await hook.recordSourceTransitions(tx, transitions);
+        if (marked?.length) hook.observed.push(...marked);
       }
       state = 'finished';
       return { changedSources, changedMemberships, trees: [...scopes.values()], metrics: tx.inspect(), referenceWork };

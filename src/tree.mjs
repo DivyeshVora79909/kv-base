@@ -90,16 +90,19 @@ export async function readRoot(tx,catalog,scope) {
 }
 // Persistent roots carry the complete fold. Pointer-only trees (including
 // the volatile forest) still keep that information in the first node.
-async function fullSummary(tx, catalog, scope, c) {
+export async function readTreeSummary(tx, catalog, scope, c = context(tx, catalog, scope)) {
   scope = normalizeScope(catalog, scope);
   if (catalog.indexes?.[scope.view]?.packKey) tx = packedReadTx(tx, catalog, scope);
   const key = rootKey(catalog, scope),
     header = await tx.get(key);
-  if (header === undefined) return c.identity();
+  if (header === undefined) return { size: 0, aggregates: c.identity() };
   const corrupt = () => fail('CORRUPT_STATE', 'Invalid root summary');
   if (!header || typeof header.head !== 'string' || !header.head.length) corrupt();
   const fields = Object.keys(header).length;
-  if (fields === 1) return (await c.get(header.head)).aggregates;
+  if (fields === 1) {
+    const node = await c.get(header.head);
+    return { size: node.size, aggregates: node.aggregates };
+  }
   const { aggregates, partition, revision, size } = header;
   if (
     fields !== 5 ||
@@ -119,7 +122,7 @@ async function fullSummary(tx, catalog, scope, c) {
   } catch {
     corrupt();
   }
-  return aggregates;
+  return { size, aggregates };
 }
 
 async function setHead(tx,catalog,scope,before,after) {
@@ -367,7 +370,7 @@ export async function treeAggregate(tx,catalog,scope,options={}) {
   // all subtrees between those spines contribute their stored summaries.
   async function suffix(n) { if(!n)return c.identity(); enter(seen,occurrenceToken(n)); if(below(n))return suffix(await c.get(n.right)); return c.combine(c.combine(await suffix(await c.get(n.left)),n.contributions),(await c.get(n.right))?.aggregates??c.identity()); }
   async function prefix(n) { if(!n)return c.identity(); enter(seen,occurrenceToken(n)); if(above(n))return prefix(await c.get(n.left)); return c.combine(c.combine((await c.get(n.left))?.aggregates??c.identity(),n.contributions),await prefix(await c.get(n.right))); }
-  if(lower===undefined&&upper===undefined)return fullSummary(tx,catalog,scope,c);
+  if(lower===undefined&&upper===undefined)return (await readTreeSummary(tx,catalog,scope,c)).aggregates;
   let n=await readRoot(tx,catalog,scope);
   while(n) { enter(seen,occurrenceToken(n)); if(below(n))n=await c.get(n.right);else if(above(n))n=await c.get(n.left);else return c.combine(c.combine(await suffix(await c.get(n.left)),n.contributions),await prefix(await c.get(n.right))); }
   return c.identity();

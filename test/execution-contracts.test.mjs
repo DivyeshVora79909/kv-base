@@ -788,3 +788,83 @@ test('estimates / a removed minimum cannot be inferred from the previous minimum
   assert.equal(e.derived.estimate('minimum').estimated.aggregates.least, 9n);
   assert.equal(e.derived.estimate('minimum').uncertain, false);
 });
+
+contract('tenant safety / one runtime serves two private strict roots', async (t, store) => {
+  const catalog = entries({ projections: ['strict'] });
+  const derived = createDerivedRuntime({ store, catalog, tenant });
+  const a = createEngine({ store, catalog, tenant, derived });
+  const b = createEngine({ store, catalog, tenant: 'b', derived });
+  const other = entry('a', 1, 13);
+  other.record.tenant = 'b';
+  await a.mutate([entry('a', 1, 7)]);
+  await b.mutate([other]);
+  for (const [e, amount] of [[a, 7n], [b, 13n]]) {
+    assert.equal(await total(e, 'strict'), amount);
+    assert.equal((await e.derived.readRange('strict')).total, amount);
+    assert.deepEqual((await e.derived.selectRank('strict')).order, [amount]);
+    const foreign = e === a ? 'b' : tenant;
+    await assert.rejects(async () => e.derived.readSummary('strict', [], { tenant: foreign }), { code: 'INVALID_SCOPE' });
+    const window = await e.derived.readWindow('strict', [], { limits });
+    assert.deepEqual(window.occurrences.map(o => o.order), [[amount]]);
+    await e.check();
+  }
+  assert.deepEqual((await a.check({ projectionTenants: [tenant, 'b'] })).projections,
+    { tenants: 2, trees: 2, occurrences: 2 });
+});
+
+contract('tenant safety / raw writer cannot silently reintroduce a retired generation', async (t, store) => {
+  const catalog = entries();
+  const e = engineFor(store, catalog);
+  await e.mutate([entry('a', 1, 7)]);
+  await e.rebuild();
+  const before = await snapshot(store);
+  await assert.rejects(mutate(store, catalog, tenant, [entry('b', 2, 5)]), { code: 'INVALID_MUTATION' });
+  assert.deepEqual(await snapshot(store), before);
+  await e.mutate([entry('b', 2, 5)]);
+  assert.equal((await e.check()).occurrences, 2);
+});
+
+test('tenant safety / a private strict projection cannot silently inherit shared input', () => {
+  const shared = { ...projection('strict'), id: 'shared', shared: true };
+  const local = projection('strict', 'shared');
+  assert.throws(() => prepareCatalog(entries().definition, { derivedIndexes: [shared, local] }),
+    { code: 'INVALID_DERIVED' });
+  assert.doesNotThrow(() => prepareCatalog(entries().definition,
+    { derivedIndexes: [shared, { ...local, shared: true }] }));
+});
+
+test('tenant safety / catalog writers cannot redirect durable markers into a private namespace', () => {
+  const store = createMemoryStore(), catalog = parentCatalog();
+  assert.throws(() => {
+    const derived = createDerivedRuntime({ store, catalog, namespace: 'different' });
+    createEngine({ store, catalog, tenant, derived });
+  }, { code: 'INVALID_DERIVED' });
+});
+
+test('tenant safety / complete derived summary uses one root lookup', async () => {
+  const store = createMemoryStore(), catalog = parentCatalog();
+  let keys;
+  const reader = engineFor({
+    ...store,
+    read: fn => store.read(tx => fn({
+      ...tx, get: key => { keys.push(key); return tx.get(key); },
+    })),
+  }, catalog);
+  const writer = engineFor(store, catalog);
+  await writer.mutate([entry('x', 1, 13)]);
+  await drain(writer);
+  keys = [];
+  assert.equal(await total(reader, 'parent'), 13n);
+  assert.equal(keys.length, 1);
+});
+
+test('tenant safety / declared graph rejects a partial runtime and unrelated storage', () => {
+  const store = createMemoryStore();
+  const catalog = graphCatalog();
+  assert.throws(() => createDerivedRuntime({ catalog, store, definitions: [projection('parent')] }),
+    { code: 'INVALID_DERIVED' });
+  const other = createDerivedRuntime({ store: createMemoryStore(), catalog });
+  assert.throws(() => createEngine({ store, catalog, tenant, derived: other }), { code: 'INVALID_ENGINE' });
+  const empty = { recordSourceTransitions: () => [] };
+  assert.throws(() => createEngine({ store, catalog, tenant, derived: empty }), { code: 'INVALID_ENGINE' });
+});

@@ -3,8 +3,8 @@ import { randomBytes } from 'node:crypto';
 import { createMemoryStore } from './memory.mjs';
 import { backfillGeneration, installCatalog, writeCatalog, validGeneration } from './catalog-storage.mjs';
 import { rebuilding } from './constraints.mjs';
-import { stagedRoots, derivedHook } from './stage.mjs';
-import { createDerivedRuntime, assertDerivedRuntime } from './derived-indexes.mjs';
+import { stagedRoots, derivedHook, mappedTenant } from './stage.mjs';
+import { createDerivedRuntime, assertDerivedRuntime, tenantDerived } from './derived-indexes.mjs';
 import { mutate } from './mutate.mjs';
 import { mutateAuthorized } from './authorized-mutate.mjs';
 import { readAuthorized, readDistinctAuthorized, mergeAuthorized, ownerQueryFields } from './authorized-read.mjs';
@@ -91,7 +91,7 @@ export function createEngine(configuration){
     return value;
   }
   function transaction(tx,generation){
-    const mapped={...tx,
+    const mapped={...tx, [mappedTenant]:tenant,
       get:key=>tx.get(physical(key,generation)),getMany:keys=>tx.getMany(keys.map(key=>physical(key,generation))),
       set:(key,value)=>tx.set(physical(key,generation),value),delete:key=>tx.delete(physical(key,generation)),
       async scan(options={}){
@@ -392,7 +392,7 @@ export function createEngine(configuration){
   return Object.freeze({
     catalog,
     tenant,
-    ...(derived ? { derived } : {}),
+    ...(derived ? { derived: tenantDerived(derived, tenant) } : {}),
     subscribeIndex,
     store: activeStore,
     read: activeStore.read,

@@ -518,6 +518,8 @@ export function prepareCatalog(
       if (d.source.kind === 'derived') {
         const parent = derivedById.get(d.source.derivedId);
         if (!parent) fail(`Unknown upstream derived index ${d.source.derivedId}`, 'INVALID_DERIVED');
+        if (d.consistency === 'transactional' && !d.shared && parent.shared)
+          fail('A strict subscriber of a shared projection must declare shared scope', 'INVALID_DERIVED');
         if (d.consistency === 'transactional' && parent.consistency !== 'transactional') {
           fail(
             `Transactional derived index ${d.id} cannot subscribe to eventual derived index ${parent.id}`,

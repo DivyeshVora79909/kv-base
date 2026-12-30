@@ -2142,7 +2142,15 @@ are measured local observations, not a general capacity or heap guarantee.
   are scheduling hints. All execution and authorization decisions still require
   transactionally checked facts.
   Catalog-declared projections require a runtime bound to that prepared catalog
-  and store. Use the engine mutation APIs. Disabling the runtime or calling raw
+  and store. Use the engine mutation APIs. A single runtime can serve multiple
+  engines. Each engine binds private strict summary, range, rank and window
+  reads to its own tenant and rejects a conflicting tenant option. A strict
+  child of a shared parent must declare shared scope explicitly. Graph
+  declarations always use the installed catalog namespace. The raw runtime
+  remains an operator interface. Generation-zero adapter writes are refused
+  after the engine activates another generation. Trusted login events can
+  still participate in their own generation-zero catalog within a session
+  transaction. Disabling the runtime or calling raw
   `mutate(store, ...)` outside the matching engine transaction is rejected.
   Additive installation seeds existing source roots and settled upstream
   projections in the activation transaction. Strict validators see the final
