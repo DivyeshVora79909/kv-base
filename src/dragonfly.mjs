@@ -116,6 +116,9 @@ export function createDragonflyAdvisories({
     timer = undefined;
   }
 
+  // Coalesce only simultaneous advisory reads. An explicit refresh starts
+  // a new observation even while an older read is waiting for the store.
+  const reading = new Map();
   async function readPrediction(engine, id, partition = [], { refresh = false } = {}) {
     const { catalog, derived } = engine;
     const spec = derived?.specs?.[id];
@@ -123,6 +126,25 @@ export function createDragonflyAdvisories({
       invalid();
     const tuple = decodeDomain(spec.contract.partition, partition);
     const key = prefix + 'estimate:' + fingerprint([catalog.identity, derived.namespace, id, tuple]);
+    if (refresh) {
+      reading.delete(key);
+      return observe(derived, spec, id, tuple, key, true);
+    }
+    const current = reading.get(key), started = now();
+    if (current?.derived === derived && current.started <= started &&
+        started - current.started < Math.min(timeoutMs, ttlMs))
+      return structuredClone(await current.result);
+
+    const result = observe(derived, spec, id, tuple, key, false);
+    if (!current && reading.size >= maxInFlight) return result;
+    reading.set(key, { derived, started, result });
+    try { return await result; }
+    finally {
+      if (reading.get(key)?.result === result) reading.delete(key);
+    }
+  }
+
+  async function observe(derived, spec, id, tuple, key, refresh) {
     const { raw, data } = await fetch(key);
     const fields = Object.keys(spec.contract.aggregates);
     if (!refresh && data && natural(data.size) && natural(data.pendingCount) &&

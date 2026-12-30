@@ -1,5 +1,25 @@
 # Checkpoints and acceptance gates
 
+## Concurrent advisory reads, 2026-12-30 UTC
+
+At `19426d5365a89caaf2e270c7c00d14bf624691d3` the packaged native
+suite passed 1190 checks with zero skips. A 64-request cold burst
+through one process-local adapter performed 64 FoundationDB reads for
+one prediction. With four warmed adapters, 256 requests still caused
+192 fallback reads. The default cap of 16 cache requests per adapter
+had pushed excess work onto the store.
+
+The updated adapter shared one cold read. The warm burst used four
+Dragonfly commands and zero FoundationDB reads. This one-machine check
+used FoundationDB 7.3.81 and Dragonfly 2.2.1. A committed change was
+still invisible to a cache hit until refresh. Expiry, durable fallback
+and transactional admission remain necessary. No throughput claim.
+
+Node v24.22.1 passed all 11 tests in `test/dragonfly.test.mjs` against
+the local server, including a stalled read and overtaking refresh.
+`node --test --test-concurrency=4 --test-reporter=tap test/*.test.mjs`
+passed 869 with 166 FoundationDB skips.
+
 ## Per-host webhook, execution and repair capacity, 2026-12-30 UTC
 
 At `e2e33bb148ce31ff92c9fbef6acb85d8188d81d6` the packaged native run

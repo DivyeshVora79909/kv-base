@@ -213,3 +213,91 @@ test('loss of cache never hides durable markers or permits a scope outside the e
   await assert.rejects(a.readPrediction(e, 'ownerLoad', ['A']), { code: 'INVALID_VALUE' });
   assert.equal(await a.readPresence(a.serverId), null);
 });
+
+test('a burst for one prediction shares a cold read and a warm hit without sharing result objects', async t => {
+  const f = await fixture(t), a = f.host({ maxInFlight: 1 }), e = f.engine();
+  await e.mutate([put('a')]);
+  await e.derived.reconcileAll();
+  let reads = 0;
+  const engine = { ...e, derived: { ...e.derived, readEstimate(...args) {
+    reads++;
+    return e.derived.readEstimate(...args);
+  } } };
+  for (const source of ['kv', 'dragonfly']) {
+    f.commands.length = 0;
+    const results = await Promise.all(Array.from({ length: 64 }, () => load(a, engine)));
+    assert.equal(reads, 1);
+    assert.deepEqual(f.commands.map(c => c[0]), source === 'kv' ? ['GETRANGE', 'EVAL'] : ['GETRANGE']);
+    assert.ok(results.every(r => r.source === source && r.aggregates.jobs === '1' && !r.uncertain));
+    results[0].aggregates.jobs = 'changed';
+    assert.equal(results[1].aggregates.jobs, '1');
+  }
+});
+
+test('refresh bypasses a delayed estimate and detaches new readers from the older observation', { timeout: 4000 }, async t => {
+  const f = await fixture(t), a = f.host(), e = f.engine();
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  let reads = 0;
+  const engine = { ...e, derived: { ...e.derived, async readEstimate(...args) {
+    const row = await e.derived.readEstimate(...args);
+    if (++reads === 1) {
+      entered.resolve();
+      await release.promise;
+    }
+    return row;
+  } } };
+  const slow = load(a, engine);
+  try {
+    await entered.promise;
+    await e.mutate([put('a')]);
+    await e.derived.reconcileAll();
+    assert.equal((await load(a, engine, true)).aggregates.jobs, '1');
+    assert.equal((await load(a, engine)).aggregates.jobs, '1');
+  } finally {
+    release.resolve();
+    await slow;
+  }
+  assert.equal((await load(a, engine)).aggregates.jobs, '1');
+  assert.equal(reads, 2);
+});
+
+test('a failed shared read cannot poison a retry, another runtime or another partition', async t => {
+  const f = await fixture(t), a = f.host({ client: { async sendCommand() { throw Error('offline'); } } });
+  const e = f.engine();
+  let failed = true, reads = 0;
+  const engine = { ...e, derived: { ...e.derived, readEstimate(...args) {
+    if (failed && args[1][0] === 'A') {
+      reads++;
+      throw Error('source unavailable');
+    }
+    return e.derived.readEstimate(...args);
+  } } };
+  const [bad1,bad2,good,other] = await Promise.allSettled([
+    load(a,engine), load(a,engine), load(a,f.engine()), a.readPrediction(engine,'ownerLoad',['B','mail']),
+  ]);
+  assert.equal(reads, 1);
+  for (const result of [bad1,bad2]) assert.match(result.reason.message, /source unavailable/);
+  for (const result of [good,other]) assert.equal(result.value.aggregates.jobs, '0');
+  failed = false;
+  assert.equal((await load(a, engine)).aggregates.jobs, '0');
+});
+
+test('new callers can bypass a stalled shared read after the join deadline', { timeout: 4000 }, async t => {
+  const f = await fixture(t), e = f.engine(), a = f.host({ timeoutMs: 100 });
+  const start = Promise.withResolvers(), release = Promise.withResolvers();
+  let reads = 0;
+  const engine = { ...e, derived: { ...e.derived, async readEstimate(...args) {
+    if (++reads === 1) { start.resolve(); await release.promise; }
+    return e.derived.readEstimate(...args);
+  } } };
+  const slow = load(a, engine);
+  try {
+    await start.promise;
+    f.advance(100);
+    assert.equal((await load(a, engine)).source, 'kv');
+    assert.equal(reads, 2);
+  } finally {
+    release.resolve();
+    await slow;
+  }
+});
