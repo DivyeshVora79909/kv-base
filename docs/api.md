@@ -2300,7 +2300,12 @@ are measured local observations, not a general capacity or heap guarantee.
   work in one snapshot. It probes each eventual ancestor for outstanding work.
   A dirty ancestor makes the size bound unbounded because a repair can move
   contributions between partitions. A delayed observation cannot clear a newer
-  local update. When a baseline changes, the engine discards stale arithmetic
+  local update. A source updated during repair counts once in `bufferedCount`
+  and `pendingCount`. Each buffer reports its own membership, so their
+  individual counts can overlap. Partial acknowledgements leave unproved
+  replacements uncertain. Repeated estimates with the same evidence can
+  reuse a fold. Returned values are detached from the stored baseline.
+  When a baseline changes, the engine discards stale arithmetic
   and reports any remaining uncertainty. A removed minimum or maximum can
   leave an estimate uncertain until the ordered index is updated. These values
   are scheduling hints. All execution and authorization decisions still require

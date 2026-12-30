@@ -155,14 +155,13 @@ export function createRamEstimator({
           active.existedBefore = persistedEntry.contributions !== null;
         }
       }
-    } else {
-      // Without reconciledKeys proof, any key present in both processingBuffer
-      // and activeBuffer may already have been absorbed by reconciliation.
-      for (const key of processingBuffer.keys()) {
-        if (activeBuffer.has(key)) {
-          isUnboundedUnknown = true;
-          break;
-        }
+    }
+    // A proof can cover only some partitions or keys. Never infer that
+    // reconciliation included (or excluded) an unproven concurrent edit.
+    for (const key of processingBuffer.keys()) {
+      if (activeBuffer.has(key) && !(reconciledKeys instanceof Map && reconciledKeys.has(key))) {
+        isUnboundedUnknown = true;
+        break;
       }
     }
 
@@ -227,10 +226,41 @@ export function createRamEstimator({
     };
   }
 
+  // Processing and active versions of the same key form one transition.
+  // Fold from the earliest baseline directly to the latest contribution.
+  function pendingEntries() {
+    if (!processingBuffer.size) return [...activeBuffer.values()];
+    const entries = [];
+    for (const [key, before] of processingBuffer) {
+      const after = activeBuffer.get(key);
+      entries.push(after ? {
+        ...after,
+        oldContrib: before.oldContrib,
+        existedBefore: before.existedBefore,
+        firstAt: Math.min(before.firstAt, after.firstAt),
+      } : before);
+    }
+    for (const [key, entry] of activeBuffer) if (!processingBuffer.has(key)) entries.push(entry);
+    return entries;
+  }
+
+  // The epoch covers every change to either buffer and the baseline.
+  // Keep only the latest fold. Callers always own their returned snapshot.
+  let last;
   function estimate({ externalDirtyCount = 0, unverified = false } = {}) {
+    if (!Number.isSafeInteger(externalDirtyCount) || externalDirtyCount < 0 || typeof unverified !== 'boolean')
+      invalid('Invalid estimate coverage');
+    if (last?.epoch !== reconcileEpoch || last.externalDirtyCount !== externalDirtyCount || last.unverified !== unverified) {
+      const result = fold(externalDirtyCount, unverified);
+      last = { epoch: reconcileEpoch, externalDirtyCount, unverified, result };
+    }
+    return structuredClone(last.result);
+  }
+
+  function fold(externalDirtyCount, unverified) {
     let sizeDelta = 0;
     let oldestPendingAt = null;
-    const allPending = [...processingBuffer.values(), ...activeBuffer.values()];
+    const allPending = pendingEntries();
     for (const entry of allPending) {
       if (!entry.existedBefore && entry.existsAfter) sizeDelta += 1;
       else if (entry.existedBefore && !entry.existsAfter) sizeDelta -= 1;
@@ -287,7 +317,7 @@ export function createRamEstimator({
       hydrated: isHydrated,
       uncertain,
       unknownDirtyBounded,
-      persisted: structuredClone(persisted),
+      persisted,
       estimated: { size: estimatedSize, aggregates: estimatedAggregates },
       bounds: { size: sizeBounds, aggregates: aggregateBounds },
       pendingCount: allPending.length + unknownDirty,

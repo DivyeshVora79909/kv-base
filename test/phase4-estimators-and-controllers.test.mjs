@@ -243,3 +243,60 @@ test('host slots protect both reservations and tolerate duplicate release', () =
   b(); c(); d();
   assert.deepEqual(budget.state(), { slots: 3, repair: 0, execution: 0 });
 });
+
+test('one dirty source in two buffers counts once and cannot hide another key', () => {
+  const e = createRamEstimator({ aggregates: { total: 'sum' }, initialPersisted: { size: 0, aggregates: { total: 0n } } });
+  e.observe('a', { newContrib: { total: 5n }, at: 1 });
+  e.beginReconcile(['a']);
+  e.observe('a', { newContrib: { total: 8n }, at: 2 });
+  const local = e.estimate();
+  assert.equal(local.bufferedCount, 1);
+  assert.equal(local.estimated.size, 1);
+  assert.equal(local.estimated.aggregates.total, 8n);
+  assert.equal(local.oldestPendingAt, 1);
+  const snapshot = e.estimate({ externalDirtyCount: 2 });
+  assert.equal(snapshot.unknownDirty, 1);
+  assert.equal(snapshot.uncertain, true);
+  assert.deepEqual(snapshot.bounds.size, { lower: 0, upper: 2 });
+  e.abortReconcile();
+  assert.equal(e.estimate().estimated.aggregates.total, 8n);
+});
+
+test('partial key proofs cannot certify a concurrent replacement', () => {
+  const e = createRamEstimator({ aggregates: { total: 'sum' }, initialPersisted: { size: 0, aggregates: { total: 0n } } });
+  e.observe('a', { newContrib: { total: 5n } });
+  e.beginReconcile(['a']);
+  e.observe('a', { oldContrib: { total: 5n }, newContrib: { total: 8n } });
+  e.commitReconcile({ size: 1, aggregates: { total: 8n } }, { reconciledKeys: new Map() });
+  assert.equal(e.estimate().uncertain, true);
+  assert.equal(e.estimate().bounds.size.upper, null);
+});
+
+test('returned predictions cannot edit a persisted non-invertible aggregate', () => {
+  const e = createRamEstimator({
+    aggregates: { balance: 'prefix' },
+    initialPersisted: { size: 1, aggregates: { balance: { sum: 4n, minPrefix: 0n } } },
+  });
+  const row = e.estimate();
+  row.estimated.aggregates.balance.sum = 37n;
+  row.persisted.aggregates.balance.sum = 52n;
+  assert.equal(e.estimate().persisted.aggregates.balance.sum, 4n);
+  assert.equal(e.estimate().estimated.aggregates.balance.sum, 4n);
+});
+
+test('estimates reuse the last fold only until evidence or buffer state changes', () => {
+  let calls = 0;
+  const sum = { ...standardMonoids.sum, combine(a, b) { calls++; return a + b; } };
+  const e = createRamEstimator({ aggregates: { total: 'sum' }, monoids: { sum },
+    initialPersisted: { size: 0, aggregates: { total: 0n } } });
+  e.observe('one', { newContrib: { total: 1n } });
+  e.estimate().estimated.aggregates.total = 0n;
+  assert.equal(e.estimate().estimated.aggregates.total, 1n);
+  assert.equal(calls, 1);
+  assert.equal(e.estimate({ unverified: true }).uncertain, true);
+  assert.equal(e.estimate().uncertain, false);
+  e.observe('one', { newContrib: { total: 2n } });
+  assert.equal(e.estimate().estimated.aggregates.total, 2n);
+  e.reset({ size: 1, aggregates: { total: 3n } });
+  assert.equal(e.estimate().estimated.aggregates.total, 3n);
+});

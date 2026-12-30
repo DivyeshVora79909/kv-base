@@ -1,5 +1,22 @@
 # Checkpoints and acceptance gates
 
+## Overlapping estimate updates, 2026-12-30 UTC
+
+The packaged native suite at `632adc68d148fad69e9a59e179a90d102491c159`
+passed 1167 tests with zero skips. A separate three-tenant replay ran
+96 commits on each of memory, SQLite, SurrealKV and FoundationDB. Each
+store matched 288 private totals and 292 moved or retired partition checks
+across eight drains and four runtime restarts. Persistent stores were
+closed and reopened. This run used packed roots and three asynchronous
+levels with a small estimator budget.
+
+The revised checkout passed 848 tests with 166 FoundationDB skips via
+`node --test --test-concurrency=4 --test-reporter=tap test/*.test.mjs`
+on Node v24.22.1. New tests cover an active replacement during repair,
+a partial key acknowledgement, mutation of a returned estimate and reuse
+of a fold until the evidence changes. A local estimate can still lag a
+commit from another server. Use durable checks before executing work.
+
 ## Shared host capacity, 2026-12-30 UTC
 
 At `fdd513bdbcacd4228f3624e468b4d12f2058136f` the native suite passed
