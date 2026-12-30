@@ -1,6 +1,7 @@
 import { fail } from './values.mjs';
 
 const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+const urgency = (value, min, max) => value >= max ? 1 : value <= min ? 0 : (value - min) / (max - min);
 const invalid = msg => fail('INVALID_CONTROLLER', msg);
 
 /** AIMD + urgency-priority mathematical feedback controller for background
@@ -70,21 +71,26 @@ export function createReconciliationController({
     for (const c of candidates) {
       const pending = c.pending ?? 0;
       if (pending <= 0) continue;
-      const minAgeMs = c.minAgeMs ?? 1000;
-      const maxAgeMs = Math.max(minAgeMs + 1, c.maxAgeMs ?? 60000);
-      const minBatch = c.minBatch ?? 10;
-      const maxBatch = Math.max(minBatch + 1, c.maxBatch ?? 500);
+      const maxAgeMs = c.maxAgeMs ?? 60000;
+      const maxBatch = c.maxBatch ?? 500;
+      const minAgeMs = Math.min(c.minAgeMs ?? 1000, maxAgeMs);
+      const minBatch = Math.min(c.minBatch ?? 10, maxBatch);
+      if (!Number.isSafeInteger(maxBatch) || maxBatch < 1 || !Number.isSafeInteger(minBatch) || minBatch < 0 ||
+          !Number.isFinite(maxAgeMs) || maxAgeMs < 0 || !Number.isFinite(minAgeMs) || minAgeMs < 0)
+        invalid('Invalid reconciliation policy bounds');
       const ageMs = c.oldestPendingAt !== null && c.oldestPendingAt !== undefined ? Math.max(0, now - c.oldestPendingAt) : 0;
 
       const overdue = ageMs >= maxAgeMs;
-      const ageScore = clamp((ageMs - minAgeMs) / (maxAgeMs - minAgeMs), 0, 1);
-      const sizeScore = clamp((pending - minBatch) / (maxBatch - minBatch), 0, 1);
+      const ageScore = urgency(ageMs, minAgeMs, maxAgeMs);
+      const sizeScore = urgency(pending, minBatch, maxBatch);
       const priority = (overdue ? 2 : 0) + ageWeight * ageScore + sizeWeight * sizeScore;
       const rawBatch = Math.floor(budgetMs / Math.max(0.01, averageCostPerItemMs));
       const batchSize = clamp(rawBatch, Math.min(pending, minBatch), Math.min(pending, maxBatch));
-      scored.push({ id: c.id, overdue, ageMs, pending, priority, batchSize: Math.max(1, batchSize) });
+      scored.push({ id: c.id, overdue, overdueMs: Math.max(0, ageMs - maxAgeMs), ageMs, pending, priority, batchSize: Math.max(1, batchSize) });
     }
-    scored.sort((a, b) => b.priority - a.priority || b.ageMs - a.ageMs || b.pending - a.pending);
+    // A busy projection cannot buy priority over a missed deadline.
+    scored.sort((a, b) => Number(b.overdue) - Number(a.overdue) || b.overdueMs - a.overdueMs ||
+      b.priority - a.priority || b.ageMs - a.ageMs || b.pending - a.pending);
     return scored;
   }
 

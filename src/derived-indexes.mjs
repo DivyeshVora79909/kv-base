@@ -138,7 +138,8 @@ export function createDerivedRuntime({
 
   // Key helpers for durable coalesced dirty markers & stored contributions
   const pendingKey = (derivedId, shard, srcKey) => `${namespace}/dirty/pending/${derivedId}/${shard}/${srcKey}`;
-  const readyPrefix = (derivedId, shard) => `${namespace}/dirty/ready/${derivedId}/${shard}/`;
+  const readyBase = id => namespace + '/dirty/ready/' + id + '/';
+  const readyPrefix = (id, shard) => readyBase(id) + shard + '/';
   const readyKey = (derivedId, shard, firstDirtyAt, srcKey) =>
     `${readyPrefix(derivedId, shard)}${padTime(firstDirtyAt)}/${srcKey}`;
   const contribKey = (derivedId, srcKey) => `${namespace}/contrib/${derivedId}/${srcKey}`;
@@ -663,85 +664,65 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     if (!Number.isSafeInteger(limit) || limit < 1) invalid('discoverDirty limit must be a positive integer');
     const startShard = shardCursors.get(derivedId) ?? 0;
     const candidates = [];
+    const base = readyBase(derivedId);
+    const boundary = n => readyPrefix(derivedId, String(n).padStart(4, '0'));
     let nextCursor = startShard;
 
+    function collect(rows) {
+      for (const { key } of rows) {
+        const shard = key.slice(base.length, base.length + 4);
+        const stamp = base.length + 5;
+        const slash = key.indexOf('/', stamp);
+        const firstDirtyAt = Number(key.slice(stamp, slash));
+        const srcKey = key.slice(slash + 1);
+        if (!/^\d{4}$/.test(shard) || Number(shard) >= spec.shards || slash < stamp ||
+            !Number.isSafeInteger(firstDirtyAt) || !srcKey.length)
+          fail('CORRUPT_STATE', 'Invalid dirty discovery key');
+        candidates.push({ shard, firstDirtyAt, srcKey, readyKey: key, pendingKey: pendingKey(derivedId, shard, srcKey) });
+      }
+      const last = candidates.at(-1);
+      nextCursor = (Number(last.shard) + 1) % spec.shards;
+      return last;
+    }
+
     await store.read(async tx => {
-      if (limit === 1) {
-        for (let offset = 0; offset < spec.shards; offset++) {
-          const s = (startShard + offset) % spec.shards;
-          const shard = String(s).padStart(4, '0');
-          const prefix = readyPrefix(derivedId, shard);
-          const rows = await tx.scan({ prefix, limit: 1 });
-          if (rows.length) {
-            const row = rows[0];
-            const rest = row.key.slice(prefix.length);
-            const slash = rest.indexOf('/');
-            const firstDirtyAt = Number(rest.slice(0, slash));
-            const srcKey = rest.slice(slash + 1);
-            candidates.push({
-              shard,
-              firstDirtyAt,
-              srcKey,
-              readyKey: row.key,
-              pendingKey: pendingKey(derivedId, shard, srcKey),
-            });
-            nextCursor = (s + 1) % spec.shards;
-            return;
-          }
+      // The shard component is fixed-width. Seek over holes in at most two
+      // ordered ranges (before and after wrap), with no array of empty shards.
+      // A page can cross shard boundaries. Only its final shard can have more.
+      let active = [];
+      for (const [start, end, wrap] of [[startShard, spec.shards, startShard], [0, startShard, 0]]) {
+        let from = start;
+        while (from < end && candidates.length < limit) {
+          const quota = Math.ceil((limit - candidates.length) / (end - from + wrap));
+          const rows = await tx.scan({ gte: boundary(from), lt: boundary(end), limit: quota });
+          if (!rows.length) break;
+          const last = collect(rows);
+          if (rows.length < quota) break;
+          active.push(last);
+          from = Number(last.shard) + 1;
         }
-        return;
       }
 
-      let active = Array.from({ length: spec.shards }, (_, i) => ({
-        s: (startShard + i) % spec.shards,
-        gt: undefined,
-      }));
-      let lastVisited = startShard;
-
-      while (candidates.length < limit && active.length > 0) {
-        const nextActive = [];
+      // Redistribute unused capacity among the occupied shards only.
+      while (candidates.length < limit && active.length) {
+        const next = [];
         for (let i = 0; i < active.length && candidates.length < limit; i++) {
-          const entry = active[i];
-          const remainingBudget = limit - candidates.length;
-          const remainingShards = active.length - i;
-          const quota = Math.max(1, Math.ceil(remainingBudget / remainingShards));
-          const shard = String(entry.s).padStart(4, '0');
-          const prefix = readyPrefix(derivedId, shard);
-          const rows = await tx.scan({ prefix, limit: quota, ...(entry.gt ? { gt: entry.gt } : {}) });
-          lastVisited = entry.s;
-          for (const row of rows) {
-            const rest = row.key.slice(prefix.length);
-            const slash = rest.indexOf('/');
-            const firstDirtyAt = Number(rest.slice(0, slash));
-            const srcKey = rest.slice(slash + 1);
-            candidates.push({
-              shard,
-              firstDirtyAt,
-              srcKey,
-              readyKey: row.key,
-              pendingKey: pendingKey(derivedId, shard, srcKey),
-            });
-          }
-          if (rows.length === quota) {
-            entry.gt = rows[rows.length - 1].key;
-            nextActive.push(entry);
-          }
+          const { shard, readyKey } = active[i];
+          const quota = Math.ceil((limit - candidates.length) / (active.length - i));
+          const rows = await tx.scan({ prefix: readyPrefix(derivedId, shard), gt: readyKey, limit: quota });
+          if (!rows.length) continue;
+          const last = collect(rows);
+          if (rows.length === quota) next.push(last);
         }
-        active = nextActive;
-      }
-
-      if (candidates.length > 0) {
-        nextCursor = (lastVisited + 1) % spec.shards;
+        active = next;
       }
     });
 
-    if (advanceCursor && candidates.length > 0) {
-      shardCursors.set(derivedId, nextCursor);
-    }
+    if (advanceCursor && candidates.length) shardCursors.set(derivedId, nextCursor);
     candidates.sort(
       (a, b) => a.firstDirtyAt - b.firstDirtyAt || (a.srcKey < b.srcKey ? -1 : a.srcKey > b.srcKey ? 1 : 0),
     );
-    return candidates.slice(0, limit);
+    return candidates;
   }
 
   /** Reconcile a bounded batch of dirty markers for one derived index in a single
@@ -753,10 +734,11 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     const spec = specs[derivedId];
     if (!spec) invalid(`Unknown derived index ${derivedId}`);
     if (spec.consistency !== 'eventual') invalid('Only eventual projections have repair work');
+    if (!Number.isSafeInteger(limit) || limit < 1) invalid('reconcileBatch limit must be a positive integer');
     if (preselected !== undefined && !Array.isArray(preselected)) invalid('Expected a candidate list');
     const candidates = preselected === undefined
       ? await discoverDirty(derivedId, { limit })
-      : preselected.map(c => ({ srcKey: c?.srcKey, shard: c?.shard, pendingKey: c?.pendingKey }));
+      : preselected.slice(0, limit).map(c => ({ srcKey: c?.srcKey, shard: c?.shard, pendingKey: c?.pendingKey }));
     if (preselected !== undefined) {
       const keys = new Set();
       for (const c of candidates) {
@@ -981,16 +963,21 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
       const spec = specs[id];
       if (spec.consistency !== 'eventual') continue;
       if (isolateOnError && (derivedBackoffUntil.get(id) ?? 0) > nowMs) continue;
-      const policy = policies[id] ?? {};
+      const policy = own(policies, id) ? policies[id] ?? {} : {};
       const maxBatch = policy.maxBatch ?? 64;
+      if (!Number.isSafeInteger(maxBatch) || maxBatch < 1 || !Number.isSafeInteger(maxBatch + 1))
+        invalid('maxBatch must be a positive integer with room for lookahead');
       const sample = await discoverDirty(id, { limit: maxBatch + 1 });
       if (sample.length > 0) {
-        discoveredById.set(id, sample);
+        // The extra row signals backlog. Keep it outside the transaction,
+        // even when the caller supplies a custom ranking controller.
+        discoveredById.set(id, sample.slice(0, maxBatch));
         candidates.push({
+          ...policy,
           id,
+          maxBatch,
           pending: sample.length,
           oldestPendingAt: sample[0].firstDirtyAt,
-          ...policy,
         });
       }
     }
@@ -999,13 +986,15 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     if (!ranked.length) return { reconciled: false, processed: 0 };
 
     for (const top of ranked) {
+      if (!discoveredById.has(top.id) || !Number.isSafeInteger(top.batchSize) || top.batchSize < 1)
+        invalid('Controller must select a discovered projection and a positive batch size');
       const batch = discoveredById.get(top.id).slice(0, top.batchSize);
       const pickedKeys = batch.map(c => c.srcKey);
-      const extEst = estimators[top.id];
+      const extEst = own(estimators, top.id) ? estimators[top.id] : undefined;
       if (extEst && pickedKeys.length) extEst.beginReconcile(pickedKeys);
       const t0 = performance.now();
       try {
-        const res = await reconcileBatch(top.id, { candidates: batch });
+        const res = await reconcileBatch(top.id, { candidates: batch, limit: batch.length });
         const durationMs = performance.now() - t0;
         controller.recordBatch({ itemsProcessed: res.processed, durationMs });
         derivedBackoffUntil.delete(top.id);

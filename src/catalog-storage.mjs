@@ -13,6 +13,8 @@ export function derivedManifestDescriptor(def) {
   const bad = msg => fail('INVALID_DERIVED', msg);
   if (!def || typeof def !== 'object' || Array.isArray(def)) bad('Derived definition must be an object');
   if (typeof def.id !== 'string' || !def.id.length) bad('Derived index requires a nonempty string id');
+  // One literal path component in ready, pending and contribution keys.
+  if (def.id.includes('/')) bad('Derived index id cannot contain the storage separator /');
   if (def.shared !== undefined && typeof def.shared !== 'boolean') bad('Derived shared flag must be boolean');
   const consistency = def.consistency ?? 'eventual';
   if (!['eventual', 'transactional'].includes(consistency)) bad(`Unsupported consistency mode ${consistency}`);

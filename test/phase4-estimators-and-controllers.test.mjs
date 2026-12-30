@@ -169,3 +169,24 @@ test('Phase 4: execution controller sizes worker concurrency and reactive trigge
   assert.deepEqual(fired, [{ id: 'email-dispatch', result: 'dispatched' }]);
   assert.deepEqual(calls, ['email-dispatch']);
 });
+
+test('reconciliation policy respects small maxima and equal thresholds', () => {
+  const controller = createReconciliationController();
+  const [top] = controller.selectNext([{ id: 'fast', pending: 11, oldestPendingAt: 100, maxAgeMs: 5, maxBatch: 1 }], 105);
+  assert.equal(top.batchSize, 1);
+  assert.equal(top.overdue, true);
+  assert.ok(Number.isFinite(top.priority));
+  for (const maxBatch of [0, -1, 1.5, NaN]) {
+    assert.throws(() => controller.selectNext([{ pending: 1, maxBatch }]), { code: 'INVALID_CONTROLLER' });
+  }
+});
+
+test('reconciliation priorities give the earliest missed deadline precedence even over a growing backlog', () => {
+  const controller = createReconciliationController({ sizeWeight: 100 });
+  const ranked = controller.selectNext([
+    { id: 'growing', pending: 500, oldestPendingAt: 100, maxAgeMs: 1300 },
+    { id: 'small', pending: 1, oldestPendingAt: 110, maxAgeMs: 1001 },
+    { id: 'fresh', pending: 999, oldestPendingAt: 120, maxAgeMs: 3000 },
+  ], 1500);
+  assert.deepEqual(ranked.map(x => x.id), ['small', 'growing', 'fresh']);
+});

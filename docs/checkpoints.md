@@ -1,5 +1,18 @@
 # Checkpoints and acceptance gates
 
+## Bounded reconciliation and sparse discovery, 2026-12-30 UTC
+
+At `768e742f27f85d7d5b5b1ba030a69a3981cbe468` the native suite passed
+1084 tests without skips. New regression cases reproduced two committed
+markers with a cap of one and 4096 scan calls on 4096 empty shards.
+The revised checkout passed 789 tests with 166 FoundationDB skips using
+`node --test --test-concurrency=4 --test-reporter=tap test/*.test.mjs`
+on Node v24.22.1. Memory, SQLite and SurrealKV tests bound the empty
+discovery cost to at most two logical range scans across cursor wrap.
+An external memory-store check compared all 256 distributions of 0, 1,
+2 or 6 keys on each of four shards, across 11264 bounded reads and 1024
+rotations. These are logical operations, with no throughput claim.
+
 ## Exact modes across projected roots, 2026-12-30 UTC
 
 The isolated native suite at `909557dfb98ea0b4131c4e42f056e25b445bbe1c`

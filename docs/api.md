@@ -2216,8 +2216,19 @@ are measured local observations, not a general capacity or heap guarantee.
   imported helpers referenced by `project` change, because function-source hashing alone cannot
   observe closure or module-level changes. Field-level bitset masks (`computeChangedMask`)
   coalesce dirty markers (`dirty/pending` + oldest-first `dirty/ready`) in the foreground
-  transaction. `discoverDirty` uses rotating fair water-filling across all shards so a hot
-  shard can never starve later shards. Per-partition RAM estimators (`derived.estimate` /
+  transaction. Each projection ID occupies one literal key component and must
+  exclude `/`. A record ID can still contain a slash. `discoverDirty` seeks over
+  empty shard ranges and rotates the starting shard, redistributing remaining
+  capacity among occupied shards. The selected rows are sorted oldest first.
+  Discovery happens in a read-only snapshot. The repair transaction rechecks
+  each selected marker and reads its current source before committing.
+  `reconcileBatch(id, {limit, candidates})` applies the limit even to supplied
+  candidates (default 64). In `reconcileStep({policies})`, `policies[id].maxBatch`
+  bounds the transaction, including with a custom controller. The extra
+  discovery row reports backlog. The default controller puts missed deadlines
+  first, in order of lateness. `maxAgeMs` is a scheduling target. A minimum
+  batch or age threshold cannot raise its corresponding maximum.
+  Per-partition RAM estimators (`derived.estimate` /
   async `derived.readEstimate`) are LRU-bounded (`maxEstimatorPartitions`), hydrate from
   durable persisted summaries in batched point reads, rebase concurrent `activeBuffer` updates
   using committed `sourceDigest` / contribution proofs on `commitReconcile` so updates already

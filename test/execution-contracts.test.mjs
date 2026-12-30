@@ -1072,3 +1072,81 @@ contract('ordered mode / dynamic projection cannot publish a longest streak as t
   assert.deepEqual(await snapshot(store), before);
   await e.check();
 });
+
+contract('repair limits / lookahead never enters a one-marker commit', async (t, store) => {
+  const e = engineFor(store, parentCatalog());
+  await e.mutate([entry('a', 1, 7), entry('b', 2, 1), entry('c', 3, 5)]);
+  for (const left of [2, 1, 0]) {
+    const res = await e.derived.reconcileStep({ policies: { parent: { maxBatch: 1 } } });
+    assert.equal(res.processed, 1);
+    assert.equal(res.remaining, left > 0);
+    assert.equal(await pending(e, 'parent'), left);
+  }
+  assert.equal(await total(e, 'parent'), 13n);
+  await e.check({ projectionTenants: [tenant] });
+});
+
+contract('repair limits / policy cannot replace observed facts or expand a custom batch', async (t, store) => {
+  const e = engineFor(store, parentCatalog());
+  await e.mutate([entry('a', 1, 7), entry('b', 2, 1), entry('c', 3, 5)]);
+  const controller = {
+    observeSystem() {}, recordBatch() {}, state() {},
+    selectNext([observation]) {
+      assert.equal(observation.id, 'parent');
+      assert.equal(observation.pending, 2);
+      assert.ok(observation.oldestPendingAt > 0);
+      return [{ id: 'parent', batchSize: 90 }];
+    },
+  };
+  const res = await e.derived.reconcileStep({
+    policies: { parent: { maxBatch: 1, id: 'other', pending: 0, oldestPendingAt: 0 } },
+    controller,
+  });
+  assert.equal(res.processed, 1);
+  const candidates = await e.derived.discoverDirty('parent');
+  assert.equal((await e.derived.reconcileBatch('parent', { candidates, limit: 1 })).processed, 1);
+  assert.equal(await pending(e, 'parent'), 1);
+  await drain(e);
+  await e.check({ projectionTenants: [tenant] });
+});
+
+test('sparse repair / a projection ID cannot occupy another ready-key prefix', () => {
+  const defs = [projection('global'), projection('global/0000')];
+  assert.throws(() => prepareCatalog(entries().definition, { derivedIndexes: defs }), { code: 'INVALID_DERIVED' });
+});
+
+test('sparse repair / inherited object properties do not count as estimators', async () => {
+  const e = engineFor(createMemoryStore(), entries({ projections: ['constructor'] }));
+  await e.mutate([entry('item', 1, 8)]);
+  const step = await e.derived.reconcileStep();
+  assert.equal(step.processed, 1);
+  assert.equal(await total(e, 'constructor'), 8n);
+});
+
+contract('sparse repair / empty gaps cost at most two seeks, sparse visits follow occupied shards', async (t, store) => {
+  const p = { ...projection('sparse'), shards: 4096 };
+  const catalog = prepareCatalog(entries().definition, { derivedIndexes: [p] });
+  let scans = 0;
+  const e = engineFor({
+    ...store,
+    read: fn => store.read(tx => fn({ ...tx, scan(options) { scans++; return tx.scan(options); } })),
+  }, catalog);
+  const probe = async (limit, expected, budget) => {
+    scans = 0;
+    const rows = await e.derived.discoverDirty('sparse', { limit });
+    assert.equal(rows.length, expected);
+    assert.ok(scans <= budget, 'logical scans ' + scans + ' exceed ' + budget);
+    return rows;
+  };
+  await probe(1, 0, 2);
+  await probe(64, 0, 2);
+  await e.mutate([entry('a', 1, 7), entry('b', 2, 1), entry('c', 3, 5)]);
+  const all = await probe(64, 3, 8);
+  const rotation = new Set();
+  for (let i = 0; i < 3; i++) rotation.add((await probe(1, 1, 2))[0].shard);
+  assert.deepEqual(rotation, new Set(all.map(row => row.shard)));
+  await drain(e);
+  await probe(64, 0, 2);
+  assert.equal(await total(e, 'sparse'), 13n);
+  await e.check({ projectionTenants: [tenant] });
+});
