@@ -430,3 +430,31 @@ test('a slow first tenant does not hold up publishing or draining another tenant
   );
   assert.equal(reader.scheduler.progress().tenants, 2);
 });
+
+test('sparse admission survives eviction, rediscovery and a fractional threshold', async t => {
+  const { host, store } = await fixture(t);
+  const keyring = createKeyring({ keys: { first: Buffer.alloc(32, 2) }, activeKey: 'first' });
+  let now = 100, cpuAvailable = 0.25;
+  const reader = host(store, reportCatalog, {
+    maxIdleTenants: 0, clock: () => now,
+    scheduling: { retryMs: 10, sampleSystem: () => ({ cpuAvailable }) },
+    configure: () => ({
+      keyring, logins: { owner: 'operator' }, getRestoreFence: () => 'one', passwordPolicy: { N: 1024 },
+      queues: args => reportQueues(args).map(entry => ({ ...entry, admitWhen: { cpuAvailable: { gte: 0.75 } } })),
+    }),
+  });
+  t.after(reader.close);
+  await reader.create(enroll('a'));
+  await reader.withTenant('a', ({ engine }) => engine.mutate([{ type: 'put', record: report('a') }]));
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual(await reader.scheduler.reconcile(), { roots: 1, failed: 0 });
+    assert.equal(reader.cache().runtimes, 0);
+    assert.deepEqual(await reader.scheduler.dispatch(), []);
+    now += 20;
+  }
+  cpuAvailable = 0.75;
+  const [outcome] = await reader.scheduler.dispatch();
+  assert.equal(outcome.error, undefined);
+  assert.equal((await reader.scheduler.summary()).groups, 0);
+  assert.equal(reader.cache().runtimes, 0);
+});

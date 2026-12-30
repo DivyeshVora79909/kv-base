@@ -83,7 +83,7 @@ export function defineQueue({
       index,
       partition,
       resource: resource(partition[0]),
-      run: ({ maxJobs, workerIndex = 0 }) => run({ partition, maxJobs, offset: workerIndex * maxJobs }),
+      run: ({ maxJobs, workerIndex = 0, offset = workerIndex * maxJobs }) => run({ partition, maxJobs, offset }),
     }));
   }
   async function drain(engine, selected, handle, { clock = Date.now, maxJobs = 32, limits = defaults, offset = 0 } = {}) {

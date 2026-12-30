@@ -1,8 +1,10 @@
+import { isDeepStrictEqual } from 'node:util';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { reconciliation, discoveryBatches } from './reconciliation.mjs';
 import { resolveIndex } from './index-declaration.mjs';
 import { rootKey, physicalRootKey, readPhysicalHeader } from './keys.mjs';
 import { countThrough } from './tree.mjs';
+import { matchesCondition } from './feedback-controller.mjs';
 import { rootIndexes } from './root-indexes.mjs';
 import { canonical, decodeDomain, fail } from './values.mjs';
 
@@ -13,6 +15,41 @@ const positive = n => Number.isSafeInteger(n) && n > 0;
 const invalid = () => fail('INVALID_SCHEDULE', 'Invalid root schedule or budget');
 const maxTimer = 2147483647;
 
+// Conditions on a host snapshot control admission only. They never replace
+// transactional job eligibility, quota and lease checks in the handler.
+function admission(when) {
+  if (when === undefined) return;
+  function entries(value) {
+    if (!value || typeof value !== 'object' || ![null, Object.prototype].includes(Object.getPrototypeOf(value))) invalid();
+    return Reflect.ownKeys(value).map(name => {
+      const entry = Object.getOwnPropertyDescriptor(value, name);
+      if (!entry.enumerable || !Object.hasOwn(entry, 'value')) invalid();
+      return [name, entry.value];
+    });
+  }
+  for (const [name, condition] of entries(when)) {
+    if (!['cpuAvailable', 'memoryAvailable', 'now'].includes(name)) invalid();
+    const terms = typeof condition === 'number' ? [['eq', condition]] : entries(condition);
+    if (!terms.length) invalid();
+    for (const [op, target] of terms) {
+      if (!['gt', 'gte', 'lt', 'lte', 'eq', 'neq'].includes(op)) invalid();
+      if (name === 'now' ? !Number.isSafeInteger(target) || target < 0
+        : !Number.isFinite(target) || target < 0 || target > 1) invalid();
+    }
+  }
+  return structuredClone(when);
+}
+
+function permits(when, system, now) {
+  if (!when) return true;
+  for (const [field, condition] of Object.entries(when)) {
+    const value = field === 'now' ? now : system[field];
+    if (field !== 'now' && (!Number.isFinite(value) || value < 0 || value > 1)) return false;
+    if (!matchesCondition(value, condition, now)) return false;
+  }
+  return true;
+}
+
 function subscription({
   engine,
   index,
@@ -22,6 +59,7 @@ function subscription({
   priority = 0,
   due = 'nextDue',
   maxWorkers,
+  admitWhen,
   [scannedRoot]: header,
 } = {}) {
   if (
@@ -49,6 +87,7 @@ function subscription({
     priority: BigInt(priority),
     due,
     maxWorkers,
+    admitWhen: admission(admitWhen),
     scope: { tenant: engine.tenant, view, partition: values },
     retryAt: 0n,
   };
@@ -84,7 +123,9 @@ export function createRootScheduler({
   executionController,
   reactiveTriggers,
   sampleSystem,
+  admitWhen,
 } = {}) {
+  const hostConditions = admission(admitWhen);
   if (
     !Array.isArray(subscriptions) ||
     !positive(concurrency) ||
@@ -117,7 +158,8 @@ export function createRootScheduler({
     dirty = new Set(),
     active = new Set(),
     activePerGroup = new Map();
-  let reserved = 0,
+  let gated = 0,
+    reserved = 0,
     sequence = 0n,
     chain = Promise.resolve(),
     stopping;
@@ -154,6 +196,7 @@ export function createRootScheduler({
       engine,
       scope: { view },
     } = group;
+    if (group.admitWhen) gated--;
     groups.delete(group.id);
     dirty.delete(group);
     fixed.delete(group);
@@ -193,6 +236,7 @@ export function createRootScheduler({
         group.source = String(++sequence);
         group.discovered = discovered;
         if (!discovered) fixed.add(group);
+        if (group.admitWhen) gated++;
         groups.set(group.id, group);
         added.push(group);
       }
@@ -216,6 +260,8 @@ export function createRootScheduler({
         old.sparse !== group.sparse ||
         old.priority !== group.priority ||
         old.resource !== group.resource ||
+        old.maxWorkers !== group.maxWorkers ||
+        !isDeepStrictEqual(old.admitWhen, group.admitWhen) ||
         old.due !== group.due)
     )
       invalid();
@@ -489,17 +535,17 @@ export function createRootScheduler({
     group.failures = Math.min(step + 1, 6);
     group.retryAt = now() + (BigInt(retryMs) << BigInt(step));
   }
-  function launch(group, jobs, workerIndex = 0) {
+  function launch(group, jobs, workerIndex = 0, offset = 0) {
     reserved += jobs;
     const outcome = { tenant: group.engine.tenant, resource: group.resource };
     const startedAt = performance.now();
-    const slot = { id: group.id, jobs, resource: group.resource, task: null };
+    const slot = { id: group.id, jobs, end: offset + jobs, resource: group.resource, task: null };
     activePerGroup.set(group.id, (activePerGroup.get(group.id) ?? 0) + 1);
     const task = Promise.resolve()
       .then(() =>
         group.sparse
-          ? group.run({ maxJobs: jobs, workerIndex }, group)
-          : group.run({ maxJobs: jobs, workerIndex }),
+          ? group.run({ maxJobs: jobs, workerIndex, offset }, group)
+          : group.run({ maxJobs: jobs, workerIndex, offset }),
       )
       .then(
         result => {
@@ -567,20 +613,32 @@ export function createRootScheduler({
     const current = now(),
       info = await summary(resource);
     if (info.wake === null || info.wake > current || active.size >= concurrency) return [];
-    const page = await indexes.eligible(
-      resource,
-      current,
-      Math.min(info.groups, activePerGroup.size + Math.min(maxJobs, concurrency - active.size)),
-    );
+    const system = sampleSystem && (executionController || hostConditions || gated)
+      ? { ...sampleSystem() } : {};
+    if (!permits(hostConditions, system, current)) return [];
+    const slots = Math.min(maxJobs, concurrency - active.size);
+    // Look past blocked heads without scanning the entire ready set. Defer
+    // rejected groups on the existing wake ordering so later pages progress.
+    const lookahead = gated ? Math.min(reconcileBatchSize, 64) : 0;
+    const page = await indexes.eligible(resource, current,
+      Math.min(info.groups, activePerGroup.size + slots + lookahead));
     const groupCap = group => group.maxWorkers ?? maxWorkersPerGroup;
-    const selected = page
-      .filter(
-        group =>
-          (activePerGroup.get(group.id) ?? 0) < groupCap(group) &&
-          !dirty.has(group) &&
-          !notices.has(group.id),
-      )
-      .slice(0, Math.min(maxJobs, concurrency - active.size));
+    // Rank windows are hints within this host. While a parallel wave is
+    // running, start additional workers after its last reserved rank.
+    const startRank = new Map();
+    for (const { id, end } of active) startRank.set(id, Math.max(startRank.get(id) ?? 0, end));
+    const selected = [];
+    for (const group of page) {
+      if ((activePerGroup.get(group.id) ?? 0) >= groupCap(group) || dirty.has(group) || notices.has(group.id)) continue;
+      if (startRank.has(group.id) && BigInt(startRank.get(group.id)) >= group.row.contributions.count) continue;
+      if (!permits(group.admitWhen, system, current)) {
+        group.retryAt = current + BigInt(retryMs);
+        mark(group);
+        continue;
+      }
+      selected.push(group);
+      if (selected.length === slots) break;
+    }
     if (!selected.length) return [];
     const { counts, due, unordered } = await countSelected(selected, current);
     const load = capacity
@@ -605,12 +663,12 @@ export function createRootScheduler({
     if (available <= 0) return [];
     let limit = Math.min(concurrency - active.size, available);
     if (executionController) {
-      const sys = sampleSystem ? sampleSystem() : {};
       const decision = executionController.targetWorkers({
+        ...system,
         backlog: Number(due + BigInt(unordered)),
         activeWorkers: active.size,
-        ...sys,
       });
+      if (!Number.isSafeInteger(decision?.admit) || decision.admit < 0) invalid();
       limit = Math.min(limit, decision.admit);
       if (limit <= 0) return [];
     }
@@ -655,7 +713,7 @@ export function createRootScheduler({
       });
     } else {
       const assignedPerGroup = new Map();
-      const jobsLeft = new Map(ready.map(g => [g.id, counts.get(g) ?? 1]));
+      const jobsLeft = new Map(ready.map(g => [g.id, counts.get(g) - (startRank.get(g.id) ?? 0)]));
       let slotsLeft = limit,
         budgetLeft = available;
       let progressed = true;
@@ -670,7 +728,9 @@ export function createRootScheduler({
           const perWorker = jobsPerWorker ?? Math.max(1, Math.ceil(remaining / Math.min(slotsLeft, cap - running)));
           const take = Math.min(perWorker, remaining, budgetLeft);
           const workerIndex = assignedPerGroup.get(group.id) ?? 0;
-          assignments.push({ group, jobs: take, workerIndex });
+          // Widths can differ, so the offset is the sum of earlier widths.
+          const offset = counts.get(group) - remaining;
+          assignments.push({ group, jobs: take, workerIndex, offset });
           assignedPerGroup.set(group.id, workerIndex + 1);
           jobsLeft.set(group.id, remaining - take);
           slotsLeft--;
@@ -679,7 +739,7 @@ export function createRootScheduler({
         }
       }
     }
-    return assignments.map(({ group, jobs, workerIndex = 0 }) => launch(group, jobs, workerIndex));
+    return assignments.map(({ group, jobs, workerIndex, offset }) => launch(group, jobs, workerIndex, offset));
   }
   async function dispatch(options) {
     if (!progress().pass && !started) await reconcile();
@@ -754,7 +814,7 @@ export function createRootScheduler({
       if (hint) return { ...hint, [scannedRoot]: header };
       const group = groups.get(id);
       if (!group?.sparse) return;
-      const { engine, index, scope, resource, due, priority, maxWorkers, run } = group;
+      const { engine, index, scope, resource, due, priority, maxWorkers, admitWhen, run } = group;
       return {
         engine,
         index,
@@ -763,6 +823,7 @@ export function createRootScheduler({
         due,
         priority: Number(priority),
         ...(maxWorkers !== undefined ? { maxWorkers } : {}),
+        ...(admitWhen !== undefined ? { admitWhen } : {}),
         run,
         [scannedRoot]: header,
       };

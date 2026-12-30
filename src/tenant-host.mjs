@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { checkSharedQuotas } from './shared-quota.mjs';
 import { prepareCatalog, validateRecord } from './catalog.mjs';
 import { createEngine } from './lifecycle.mjs';
@@ -255,7 +256,7 @@ export function createTenantHost({
   // These functions belong to the host. A parked queue holds a small
   // descriptor with no closures over the runtime, keyring or providers.
   function readQueue(fn) {
-    return createEngine({ store, catalog, tenant: this.tenant }).read(fn);
+    return createEngine({ store, catalog, tenant: this.tenant, derived: derivedRuntime }).read(fn);
   }
   async function runQueue(options, group) {
     return lookup(group.scope.tenant, async runtime => {
@@ -266,6 +267,8 @@ export function createTenantHost({
         !actual ||
         actual.resource !== group.resource ||
         (actual.due ?? 'nextDue') !== group.due ||
+        actual.maxWorkers !== group.maxWorkers ||
+        !isDeepStrictEqual(actual.admitWhen, group.admitWhen) ||
         BigInt(actual.priority ?? 0) !== group.priority
       )
         fail('INVALID_SCHEDULE', 'Queue routing changed');
@@ -281,7 +284,7 @@ export function createTenantHost({
     const key = (index, partition) => rootKey(catalog, { tenant: runtime.tenant, index, partition });
     for (const entry of runtime.subscriptions) {
       const signature = canonical(entry.index);
-      const { index, partition, resource, priority, due, maxWorkers } = entry;
+      const { index, partition, resource, priority, due, maxWorkers, admitWhen } = entry;
       byRoot.set(key(index, partition), {
         actual: entry,
         route: {
@@ -292,6 +295,7 @@ export function createTenantHost({
           priority,
           due,
           ...(maxWorkers !== undefined ? { maxWorkers } : {}),
+          ...(admitWhen !== undefined ? { admitWhen: cloneData(admitWhen) } : {}),
           run: runQueue,
         },
       });

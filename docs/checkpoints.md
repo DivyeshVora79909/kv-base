@@ -1,5 +1,16 @@
 # Checkpoints and acceptance gates
 
+## Worker admission and parallel queue windows, 2026-12-30 UTC
+
+The installed package at `2526a8d984d815ba26623d27ec997fe6b5320930` passed
+1019 tests with zero skips. New tests reproduced duplicate rank hints for
+five jobs on three workers and two overlapping dispatches, inconsistent
+observations, ignored gates and invalid capacity decisions. On this change,
+`node --test --test-concurrency=4 --test-reporter=tap test/dispatch-admission.test.mjs test/root-scheduler.test.mjs test/tenant-host.test.mjs test/phase*.test.mjs`
+passed 80 tests on Node v24.22.1. Includes eviction and rediscovery with no
+idle tenant cache and progress past 70 blocked roots. Host observations and
+rank windows coordinate local admission only.
+
 ## Shared runtime and private strict reads, 2026-12-30 UTC
 
 The native package suite at `f0dff775a74ca129c6f2c90cf14fbfbafe45b496` passed

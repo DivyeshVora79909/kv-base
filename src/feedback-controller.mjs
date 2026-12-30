@@ -169,12 +169,12 @@ export function createExecutionController({
 }
 
 function compareMetric(actual, expected) {
-  if (typeof actual === 'bigint' && typeof expected === 'number') return actual - BigInt(expected);
-  if (typeof actual === 'number' && typeof expected === 'bigint') return BigInt(Math.trunc(actual)) - expected;
+  // Native relational comparison preserves fractional thresholds and exact
+  // BigInt millisecond values, including equality at a mixed-type boundary.
   return actual < expected ? -1 : actual > expected ? 1 : 0;
 }
 
-function matchesCondition(actual, cond, now) {
+export function matchesCondition(actual, cond, now) {
   if (actual === null || actual === undefined) return false;
   if (cond === null || typeof cond !== 'object') {
     const target = cond === 'now' ? now : cond;

@@ -1626,12 +1626,25 @@ await scheduler.stop();
 ```
 
 These are trusted host functions. Register each tenant, index and partition once.
-A custom subscription supplies `{engine,index,partition,resource,run,priority?,due?}`.
+A custom subscription supplies `{engine,index,partition,resource,run,priority?,due?,maxWorkers?,admitWhen?}`.
 The index needs a minimum integer aggregate named by `due` (default `nextDue`).
 Use nonempty resource names. Among **all currently eligible roots** a
 smaller subscription priority wins. Equal priorities prefer earlier wake
 times and exact ties take turns. Priority never advances a future job.
 Sustained higher-priority work can delay lower-priority queues.
+
+Optional `admitWhen` on the scheduler and on each subscription gates **local
+dispatch**. All supplied conditions must pass. For example,
+`{cpuAvailable:{gte:0.7},memoryAvailable:{gt:0.2},now:{gte:1000}}` requires
+70% free CPU, more than 20% free memory and a clock reading of at least 1000 ms.
+Use a number for equality or combine `gt`, `gte`, `lt`, `lte`, `eq` and `neq`.
+The scheduler clock supplies time. A synchronous `sampleSystem()` supplies
+fractions from 0 through 1. Missing or invalid readings block the corresponding
+condition. One observation is shared by the gates and execution controller
+per dispatch. The controller must return a nonnegative safe integer `admit`.
+A blocked subscription waits for `retryMs` while dispatch considers a bounded
+page of other groups. Advisory trigger callbacks remain independent. Conditions
+can change after admission. Host measurements confer no durable rights or leases.
 
 To rank ready roots by more fields, supply the scheduler with
 `dispatchOrder:{fields:['class','largestFirst'],project:({priority,count})=>[priority,-count]}`.
@@ -1640,10 +1653,15 @@ runtime projection below. Return one safe integer or equivalent bigint per
 field. Ranks compare lexicographically. `peek` shows chronological wake
 order for diagnostics, while dispatch searches the eligible prefix by rank.
 
-`run({maxJobs})` must limit
+`run({maxJobs,workerIndex,offset})` must limit
 its work, recheck the source transactionally, and return `{outcomes}`. Handlers
-share the total job budget across at most `concurrency` ready roots. A root
-can have one active handler. The scheduler serializes decisions and lets the
+share the total job budget across at most `concurrency` active workers.
+A root defaults to one worker. Use `maxWorkersPerGroup` or an explicit
+subscription `maxWorkers` to permit parallel workers. The zero-based
+`workerIndex` is local to a dispatch and group. `offset` hints at the first
+rank to try. Uneven job budgets use cumulative widths and concurrent waves
+start beyond ranks still reserved on this host. Queue positions may shift
+after any commit. The scheduler serializes decisions and lets the
 handlers run independently. Manual dispatch awaits its own handlers.
 Automatic dispatch reserves a share of the budget per worker, leaving slots
 for later arrivals. `stop()` drains admitted handlers. A synchronous
@@ -1659,7 +1677,7 @@ O(log n) node reads per group and reads no task bodies. `selectedDue` sums
 these counts as a bigint. `selectedGroups` includes the `unorderedGroups`
 whose custom minimum permits only a conservative one-job offer each.
 With `jobsPerWorker`, start with selected due work plus one per unordered group.
-Selected counts exclude active roots. Subtract only the unfilled portion of each
+Selected counts exclude roots at their worker cap. Subtract only the unfilled portion of each
 active worker's target in scope, then divide positive remaining demand by the
 target and round up. Job reservations and concurrency still cap dispatch. Group
 shares are capped at the respective count. These observations can come
