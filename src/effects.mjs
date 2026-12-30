@@ -1,6 +1,6 @@
 import { chargeSharedQuota } from './shared-quota.mjs';
 import { mutateInTransaction } from './mutate.mjs';
-import { timingSafeEqual } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { validateRecord } from './catalog.mjs';
 import { sourceKey } from './keys.mjs';
 import { resolveRequestAuthority, permitsRecord, dominates } from './authority.mjs';
@@ -237,7 +237,7 @@ export async function acceptEffectInTransaction(tx,catalog,context,input,{custod
 }
 
 /** Durable leases and start proofs fence effects; provider calls are outside tx. */
-export function createEffectWorker({engine,custody,providers,workerId='worker',clock=Date.now,leaseMs=30000,apply,sharedQuota}={}){
+export function createEffectWorker({engine,custody,providers,workerId=randomUUID(),clock=Date.now,leaseMs=30000,apply,sharedQuota}={}){
   if(sharedQuota!==undefined && typeof sharedQuota!=='function'||!engine?.transact||!custody?.resolveForStart||!positive(leaseMs)||typeof workerId!=='string'||!workerId.length||apply!==undefined&&typeof apply!=='function')fail('INVALID_EFFECT','Invalid effect worker');
   const {catalog,tenant}=engine, partitions=queue.partitions(operationsFor(catalog));
   const failedLeases=new WeakMap(),rememberFailure=(error,token)=>{if(error&&typeof error==='object')failedLeases.set(error,token);return error;};
@@ -258,7 +258,20 @@ export function createEffectWorker({engine,custody,providers,workerId='worker',c
     return mutateInTransaction(tx,catalog,tenant,expanded.map(put));
   };
   const owns=(effect,token)=>effect.id===token.effectId&&effect.data.epoch===token.epoch&&effect.data.leaseOwner===token.workerId&&effect.data.leaseIncarnation===token.incarnation;
-  const transaction=async(callback,expected)=>{const incarnation=await custody.restoreFence();if(expected!==undefined&&expected!==incarnation)fail('RESTORE_FENCED','Worker token belongs to another incarnation');return engine.transact(tx=>callback(tx,incarnation),{beforeCommit:async()=>{if(await custody.restoreFence()!==incarnation)fail('RESTORE_FENCED','Worker incarnation changed before publication');}});};
+  async function transaction(callback, checkPublication) {
+    const incarnation = await custody.restoreFence();
+    return engine.transact(tx => callback(tx, incarnation), {
+      beforeCommit: async () => {
+        if (await custody.restoreFence() !== incarnation)
+          fail('RESTORE_FENCED', 'Worker incarnation changed before publication');
+        checkPublication?.();
+      },
+    });
+  }
+  function checkDispatchWindow(data, now = time(clock)) {
+    if (BigInt(data.leaseUntil) <= now) fail('STALE_LEASE', 'Effect lease expired');
+    if (BigInt(data.grant.body.expiresAt) <= now) forbidden();
+  }
   const needsReservation=(effect,incarnation)=>effect.data.incarnation!==undefined&&effect.data.incarnation!==incarnation&&effect.data.dispatchIncarnation!==incarnation;
   const qualified=provider=>provider?.capabilities?.restoreFence&&typeof provider.reserveRestore==='function';
   const predecessors=async effect=>[...new Set([effect.data.incarnation,effect.data.dispatchIncarnation,...await custody.previousRestoreFence()].filter(value=>value!==undefined))];
@@ -274,23 +287,52 @@ export function createEffectWorker({engine,custody,providers,workerId='worker',c
     const epoch=String(BigInt(data.epoch)+1n),next={...effect,data:{...data,epoch,leaseOwner:workerId,leaseUntil:String(now+BigInt(leaseMs)),dueAt:String(now+BigInt(leaseMs)),...(incarnation===undefined?{}:{leaseIncarnation:incarnation}),state:recovery?'unknown':'leased'}};
     await save(tx,[next]);return {claimed:true,effectId:id,epoch,workerId,recovery,...(incarnation===undefined?{}:{incarnation})};
   });}
-  async function start(token){return transaction(async(tx,incarnation)=>{
-    if(token.incarnation!==incarnation)fail('RESTORE_FENCED','Worker token incarnation differs');const effect=await get(tx,token.effectId);if(!effect||!owns(effect,token))fail('STALE_LEASE','Effect lease is obsolete');
-    await checkHistory(tx,effect);
-    const now=time(clock),data=effect.data,aid=attemptId(effect.id,token.epoch),prior=await get(tx,aid,'EffectAttempt');
-    if(data.state==='started'&&data.attemptId===aid&&prior)return {effect,attemptId:aid,replayed:true};
-    if(data.state!=='leased'||BigInt(data.leaseUntil)<=now)fail('STALE_LEASE','Effect lease expired');
-    const provider=configured(providers,effect);if(!provider)fail('UNSUPPORTED_EFFECT','Provider protocol changed');const request=custody.openRequest(effect);provider.validate(request);if(!/^[A-Za-z0-9_-]{1,64}:[A-Za-z0-9_-]{43}$/.test(data.requestDigest))fail('CORRUPT_STATE','Accepted request digest is malformed');
-    if(!proofMatches(data.requestDigest,custody.requestDigest({tenant},{...data,id:effect.id,request},data.requestDigest.split(':')[0]))||data.providerOperationId!==fingerprint(['external-effect',tenant,effect.id])||data.revisionId!==effectRevisionId(data.credentialId,data.credentialRevision))fail('CORRUPT_STATE','Accepted effect request identity changed');
-    const restored=data.incarnation!==undefined&&data.incarnation!==incarnation;
-    if(restored&&!qualified(provider))fail('RESTORED_EFFECT_UNSAFE','Restored operation requires safe original-key status');
-    const credential=await custody.resolveForStart(tx,effect);
-    if (sharedQuota) await chargeSharedQuota(tx,sharedQuota,effect,aid,now);
-    const charge={limit:String(data.rate.limit), windowMs:String(data.rate.windowMs)};
-    if (data.rate.ownerLimit!==undefined) charge.ownerLimit=String(data.rate.ownerLimit);
-    const attempt=row(tenant,aid,effect.owner,'EffectAttempt',now,{...charge,effectId:effect.id,credentialId:data.credentialId,revision:data.credentialRevision,revisionId:data.revisionId,providerOperationId:data.providerOperationId,requestDigest:data.requestDigest,epoch:token.epoch,worker:token.workerId,...(incarnation===undefined?{}:{incarnation}),startedAt:String(now),state:'started'});
-    const next={...effect,data:{...data,state:'started',attemptId:aid}};await save(tx,[attempt,next]);await custody.resolveForStart(tx,next);return {effect:next,attemptId:aid,credential,request,replayed:false};
-  });}
+  async function start(token) {
+    // Wall time is outside the database read set. Recheck after staging
+    // and the last restore fence read. Replays never release credentials.
+    let admission;
+    return transaction(async (tx, incarnation) => {
+      if (token.incarnation !== incarnation) fail('RESTORE_FENCED', 'Worker token incarnation differs');
+      const effect = await get(tx, token.effectId);
+      if (!effect || !owns(effect, token)) fail('STALE_LEASE', 'Effect lease is obsolete');
+      await checkHistory(tx, effect);
+      const { data } = effect, aid = attemptId(effect.id, token.epoch);
+      const prior = await get(tx, aid, 'EffectAttempt');
+      if (data.state === 'started' && data.attemptId === aid && prior)
+        return { effect, attemptId: aid, replayed: true };
+      if (data.state !== 'leased') fail('STALE_LEASE', 'Effect lease expired');
+      const now = time(clock);
+      checkDispatchWindow(data, now);
+      const provider = configured(providers, effect);
+      if (!provider) fail('UNSUPPORTED_EFFECT', 'Provider protocol changed');
+      const request = custody.openRequest(effect);
+      provider.validate(request);
+      if (!/^[A-Za-z0-9_-]{1,64}:[A-Za-z0-9_-]{43}$/.test(data.requestDigest))
+        fail('CORRUPT_STATE', 'Accepted request digest is malformed');
+      const digest = custody.requestDigest({ tenant }, { ...data, id: effect.id, request }, data.requestDigest.split(':')[0]);
+      if (!proofMatches(data.requestDigest, digest) ||
+          data.providerOperationId !== fingerprint(['external-effect', tenant, effect.id]) ||
+          data.revisionId !== effectRevisionId(data.credentialId, data.credentialRevision))
+        fail('CORRUPT_STATE', 'Accepted effect request identity changed');
+      if (data.incarnation !== undefined && data.incarnation !== incarnation && !qualified(provider))
+        fail('RESTORED_EFFECT_UNSAFE', 'Restored operation requires safe original-key status');
+      const credential = await custody.resolveForStart(tx, effect);
+      if (sharedQuota) await chargeSharedQuota(tx, sharedQuota, effect, aid, now);
+      const charge = { limit: String(data.rate.limit), windowMs: String(data.rate.windowMs) };
+      if (data.rate.ownerLimit !== undefined) charge.ownerLimit = String(data.rate.ownerLimit);
+      const attempt = row(tenant, aid, effect.owner, 'EffectAttempt', now, {
+        ...charge, effectId: effect.id, credentialId: data.credentialId, revision: data.credentialRevision,
+        revisionId: data.revisionId, providerOperationId: data.providerOperationId, requestDigest: data.requestDigest,
+        epoch: token.epoch, worker: token.workerId, ...(incarnation === undefined ? {} : { incarnation }),
+        startedAt: String(now), state: 'started',
+      });
+      const next = { ...effect, data: { ...data, state: 'started', attemptId: aid } };
+      await save(tx, [attempt, next]);
+      await custody.resolveForStart(tx, next);
+      admission = next.data;
+      return { effect: next, attemptId: aid, credential, request, replayed: false };
+    }, () => { if (admission) checkDispatchWindow(admission); });
+  }
   function externalFence(result, token) {
     if (result.incarnation !== undefined && result.incarnation !== token.incarnation) return -1n;
     return typeof result.fence === 'string' && /^(0|[1-9][0-9]*)$/.test(result.fence)
@@ -325,6 +367,10 @@ export function createEffectWorker({engine,custody,providers,workerId='worker',c
           return { status: 'unknown', reason: 'original operation absence lacks exact external fence' };
         if (fence > BigInt(token.epoch)) return preflight;
       }
+      // A slow commit acknowledgement or provider lookup may have consumed
+      // the remaining lease or grant. Keep the start for original-key recovery.
+      if (await custody.restoreFence() !== token.incarnation) return unavailable;
+      checkDispatchWindow(effect.data);
       const result = await provider.send({ ...query, request });
       if (!result) return unavailable;
       if (!preflight) return result;

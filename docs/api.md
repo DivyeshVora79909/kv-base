@@ -1458,6 +1458,18 @@ proof and admission charge before network I/O. The rate interval is
 retain its charge after death before dispatch. Callbacks do not silently retry.
 Existing starts require recovery and never send again directly.
 
+Each worker defaults to its own UUID. Use distinct explicit worker IDs for
+independent workers. An owner can request recovery of its own operation
+before the lease expires. Another worker must wait for expiry or a restore
+fence change. The start checks the lease and credential grant again at the
+adapter's final precommit hook. Expiry there rolls back the attempt and
+charge. After a slow commit acknowledgement or provider lookup, the built-in
+worker checks the clock and restore fence immediately before sending.
+Expiry then keeps the admitted attempt in recovery without sending. A
+privileged caller using low-level `start` and a custom transport must
+enforce the same handoff checks. Only a provider can fence requests already
+on the network.
+
 To combine limits across credentials or tenants, configure a trusted,
 synchronous `sharedQuota` resolver on the tenant host, effect worker or
 self-hosted `workerLimits`. For example, when several mail credentials

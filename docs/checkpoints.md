@@ -1,5 +1,16 @@
 # Checkpoints and acceptance gates
 
+## Independent workers and dispatch deadlines, 2026-12-30 UTC
+
+The installed package at `7808e535146943f762fe1f922bd076f2c46d1329` passed
+1040 native tests, zero skips. Two default workers then reproduced premature
+recovery. Advancing the clock exactly to either expiry at the precommit hook
+or during preflight admitted a late start or send. With those guards,
+`node --test --test-reporter=tap --test-name-pattern='D3 recheck|independently constructed|delayed commit acknowledgement' test/effects.test.mjs`
+passed six SQLite cases on Node v24.22.1, using a local provider. Delayed
+acknowledgement left a charged start, followed by lookup and one delivery
+under the original operation ID. This does not test live provider contracts.
+
 ## Projection scopes, dependency masks and cycle boundaries, 2026-12-30 UTC
 
 The native suite at `7c230854d92995c955eaed73a0a37613fd395be3` passed 1028

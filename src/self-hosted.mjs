@@ -146,7 +146,7 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
     custody = createCredentialCustody({ catalog, keyring, getAuthority: tx => identity.getAuthorityInTransaction(tx), getRestoreFence, getPreviousRestoreFence: () => descriptor.previousIncarnations ?? [], clock });
     proofs = createIdentityProofs({ engine, identity, keyring, getRestoreFence, custody, providers, deliveryContext, contacts, channels, clock, ...(authChannel ? { authChannel } : {}), ...(proofPolicy ? { proofPolicy } : {}) });
     objects = await openObjectStore({ engine, identity, keyring, getRestoreFence, storage: fileStorage(descriptor.objectRoot), model: objectModel, clock, ...(objectLimits ? { limits: objectLimits } : {}) });
-    worker = createEffectWorker({ engine, custody, providers, workerId: 'self-hosted-worker', clock, ...workerLimits,
+    worker = createEffectWorker({ engine, custody, providers, clock, ...workerLimits,
       apply: async (tx, event) => { const changes = await proofs.applyDelivery(tx, event); return event.effect.id.startsWith('identity-proof:') || !applyEffect ? changes : [...changes, ...await applyEffect(tx, event)]; } });
   } catch (error) { await storage.close(); throw error; }
   const prefix = `self-hosted/v1/${canonical(descriptor.tenant)}/`, claimKey = prefix + 'bootstrap', operationKey = operationId => prefix + 'operation/' + canonical(operationId);

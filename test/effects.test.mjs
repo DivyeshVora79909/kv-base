@@ -46,6 +46,110 @@ async function independentlyCheckStarts(f){
 function registerConformance(label,backend){
 const fixture=(t,options={})=>prepareFixture(t,{...options,backend});
 const witness=(name,fn)=>test(label+' '+name,fn);
+
+witness('D3 independently constructed workers cannot recover one another’s unexpired default lease', async t => {
+  const f = await fixture(t);
+  await f.accept('shared');
+  const make = engine => createEffectWorker({
+    engine, custody: f.custody, providers: f.providers, clock: f.clock, leaseMs: 10,
+  });
+  const first = make(f.engine);
+  const store = backend === 'foundationdb' ? await f.openApp() : f.store;
+  if (store !== f.store) t.after(() => store.close());
+  const other = make(createEngine({ store, catalog: f.catalog, tenant: 'tenant' }));
+  const id = 'effect:shared';
+  const token = await first.claim(id);
+  assert.equal(token.claimed, true);
+  await first.start(token);
+  const before = await f.snapshot();
+  assert.deepEqual(await other.claim(id, true), { claimed: false });
+  assert.deepEqual(await f.snapshot(), before);
+  f.advance(10);
+  const takeover = await other.claim(id, true);
+  assert.equal(takeover.claimed, true);
+  assert.notEqual(takeover.workerId, token.workerId);
+  assert.equal(BigInt(takeover.epoch), BigInt(token.epoch) + 1n);
+  assert.equal((await independentlyCheckStarts(f)).length, 1);
+});
+
+witness('D3 a delayed commit acknowledgement cannot release an expired dispatch', async t => {
+  const f = await fixture(t);
+  await f.accept('slow');
+  let commits = 0;
+  const engine = {
+    ...f.engine,
+    transact: (run, options) => f.engine.transact(run, { ...options, afterCommit() {
+      if (++commits === 2) f.advance(11);
+    } }),
+  };
+  const slow = createEffectWorker({
+    engine, custody: f.custody, providers: f.providers, clock: f.clock, leaseMs: 10,
+  });
+  const id = 'effect:slow';
+  assert.equal((await slow.runOne(id)).state, 'unknown');
+  const admitted = await f.source(id);
+  assert.equal(f.server.stats().starts, 0);
+  const retry = f.worker('retry');
+  await retry.reconcile(id);
+  assert.equal((await f.source(id)).data.state, 'pending');
+  await retry.runOne(id);
+  assert.equal((await f.source(id)).data.providerOperationId, admitted.data.providerOperationId);
+  assert.equal((await f.source('slow')).data.status, 'delivered');
+  assert.equal(f.server.stats().starts, 1);
+  assert.equal((await independentlyCheckStarts(f)).length, 2);
+});
+
+for (const expiry of ['lease', 'grant']) {
+  witness('D3 recheck ' + expiry + ' after asynchronous validation and before publishing a start', async t => {
+    const f = await fixture(t, { grantMs: expiry === 'grant' ? 5 : 100 });
+    await f.accept('deadline');
+    const owner = f.worker('owner');
+    const id = 'effect:deadline', token = await owner.claim(id);
+    const before = await f.snapshot();
+    const engine = {
+      ...f.engine,
+      transact(run, options) {
+        return f.engine.transact(run, { ...options, beforeCommit: async details => {
+          f.advance(expiry === 'lease' ? 10 : 5);
+          await options.beforeCommit(details);
+        } });
+      },
+    };
+    const delayed = createEffectWorker({
+      engine, custody: f.custody, providers: f.providers, clock: f.clock, leaseMs: 10, workerId: 'owner',
+    });
+    await assert.rejects(delayed.start(token), { code: expiry === 'grant' ? 'FORBIDDEN' : 'STALE_LEASE' });
+    assert.deepEqual(await f.snapshot(), before);
+    assert.equal((await independentlyCheckStarts(f)).length, 0);
+    assert.equal(f.server.stats().starts, 0);
+  });
+
+  witness('D3 recheck ' + expiry + ' after provider preflight without releasing the admitted attempt', async t => {
+    const f = await fixture(t, { protocol: 'brevo', grantMs: expiry === 'grant' ? 5 : 100 });
+    await f.accept('preflight');
+    let lookups = 0, sends = 0;
+    const provider = {
+      ...f.provider,
+      async lookup(request) {
+        const result = await f.provider.lookup(request);
+        lookups++;
+        f.advance(expiry === 'lease' ? 10 : 5);
+        return result;
+      },
+      send(request) { sends++; return f.provider.send(request); },
+    };
+    const worker = f.worker('preflight', { brevo: provider });
+    const result = await worker.runOne('effect:preflight');
+    assert.equal(lookups, 1);
+    assert.equal(sends, 0);
+    assert.equal(result.state, 'unknown');
+    assert.equal((await f.source('effect:preflight')).data.state, 'unknown');
+    assert.equal((await independentlyCheckStarts(f)).length, 1);
+    assert.equal(f.server.stats().starts, 0);
+    assert.equal((await f.source('preflight')).data.status, 'pending');
+  });
+}
+
 witness('D3 domain,intent and original receipt commit together or none; original replay never accepts another effect',async t=>{
   const f=await fixture(t),before=await f.snapshot();
   await assert.rejects(f.accept('abort',{receipt:{id:'operation-abort',digest:'digest'},beforeCommit(){throw Error('abort acceptance');}}),/abort acceptance/);
