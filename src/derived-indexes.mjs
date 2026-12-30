@@ -107,6 +107,19 @@ async function readSourceHeader(tx, catalog, scope, generation) {
   return readPhysicalHeader(catalog, scope.view, raw);
 }
 
+// String subscriptions on trusted callbacks are intentionally conservative
+// when "size" can refer to both a user aggregate and the permanent count.
+function explicitMask(id, fields, bits) {
+  let mask = bits.__exists;
+  for (const field of fields) {
+    const aggregate = bits['agg:' + field];
+    if (field === 'size') mask |= bits.__size;
+    else if (aggregate === undefined) invalid(`Derived index ${id} subscribes to unknown field ${field}`);
+    if (aggregate !== undefined) mask |= aggregate;
+  }
+  return mask;
+}
+
 function compileValueExpr(expr, upstreamBits, partitionArity, deps) {
   if (!expr || typeof expr !== 'object' || Array.isArray(expr))
     invalid('Declarative projection selector must be an object');
@@ -123,7 +136,7 @@ function compileValueExpr(expr, upstreamBits, partitionArity, deps) {
   }
   if (key === 'summary') {
     if (expr.summary !== 'size') invalid(`Unsupported summary selector ${expr.summary}`);
-    deps.add('size');
+    deps.add('__size');
     // Permanent tree size is a safe JS integer; return BigInt so integer wire
     // domains accept it directly without INVALID_VALUE conversion failures.
     return ctx => BigInt(ctx.size);
@@ -131,7 +144,7 @@ function compileValueExpr(expr, upstreamBits, partitionArity, deps) {
   if (key === 'aggregate') {
     if (typeof expr.aggregate !== 'string' || !own(upstreamBits, `agg:${expr.aggregate}`))
       invalid(`Unknown upstream aggregate ${expr.aggregate} in declarative projection`);
-    deps.add(expr.aggregate);
+    deps.add('agg:' + expr.aggregate);
     const aggName = expr.aggregate;
     return ctx => ctx.aggregates[aggName];
   }
@@ -178,7 +191,16 @@ export function compileDeclarativeProjection(projection, upstreamBits, partition
     order: orderFns.map(fn => fn(ctx)),
     inputs: Object.fromEntries(inputEntries.map(([name, fn]) => [name, fn(ctx)])),
   });
-  return { project, subscribeFields: [...deps].sort() };
+  // Only the public field-name list is lossy. Compile the actual mask from
+  // typed selectors so a user aggregate called "size" cannot wake count-only
+  // subscribers or hide an independently requested permanent count.
+  let subscribedMask = upstreamBits.__exists;
+  const fields = new Set();
+  for (const key of deps) {
+    subscribedMask |= upstreamBits[key];
+    fields.add(key === '__size' ? 'size' : key.slice(4));
+  }
+  return { project, subscribeFields: [...fields].sort(), subscribedMask };
 }
 
 /** Compile declarative derived indexes (indexes over index summaries) with
@@ -293,7 +315,7 @@ export function createDerivedRuntime({
     // 3. JS `project` without explicit `subscribeFields` conservatively subscribes
     //    to ALL upstream fields (never probe with dummy values!).
     let projectFn = def.project;
-    let subscribeFields;
+    let subscribeFields, inferredMask;
     const allUpstreamNames = [
       'size',
       ...Object.keys(upstreamBits)
@@ -311,6 +333,7 @@ export function createDerivedRuntime({
         subscribeFields = [...new Set(def.subscribeFields)].sort();
       } else {
         subscribeFields = compiled.subscribeFields;
+        inferredMask = compiled.subscribedMask;
       }
     } else if (def.subscribeFields) {
       subscribeFields = [...new Set(def.subscribeFields)].sort();
@@ -318,19 +341,7 @@ export function createDerivedRuntime({
       subscribeFields = [...new Set(allUpstreamNames)].sort();
     }
 
-    let subscribedMask = upstreamBits.__exists;
-    for (const field of subscribeFields) {
-      let matched = false;
-      if (field === 'size') {
-        subscribedMask |= upstreamBits.__size;
-        matched = true;
-      }
-      if (own(upstreamBits, `agg:${field}`)) {
-        subscribedMask |= upstreamBits[`agg:${field}`];
-        matched = true;
-      }
-      if (!matched) invalid(`Derived index ${id} subscribes to unknown field ${field}`);
-    }
+    const subscribedMask = inferredMask ?? explicitMask(id, subscribeFields, upstreamBits);
 
     const spec = freezeDeep({
       id,
@@ -1152,12 +1163,12 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
   }
 
   function derivedScope(spec, partition = [], tenant) {
-    const scopeTenant =
-      tenant !== undefined
-        ? tenant
-        : spec.consistency === 'transactional' && !spec.shared
-          ? defaultTenant ?? '__derived__'
-          : '__derived__';
+    const local = spec.consistency === 'transactional' && !spec.shared;
+    if (!local && tenant !== undefined && tenant !== '__derived__')
+      fail('INVALID_SCOPE', 'Shared projections have no tenant-specific tree');
+    const scopeTenant = local ? (tenant === undefined ? defaultTenant : tenant) : '__derived__';
+    if (typeof scopeTenant !== 'string' || !scopeTenant)
+      fail('INVALID_SCOPE', 'Private projection reads require a tenant');
     return { tenant: scopeTenant, view: spec.view, partition };
   }
 

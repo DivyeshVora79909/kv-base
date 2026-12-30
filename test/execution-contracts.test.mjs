@@ -10,6 +10,7 @@ import {
   openFoundationDbStore, openSqliteStore, openSurrealKvStore, prepareCatalog, readStateHistory, treeAggregate, treeReadWindow,
 } from '../src/index.mjs';
 import { rootKey, sourceKey, sourcePrefix } from '../src/keys.mjs';
+import { causalAnchor, causalCalculations, causalDefinition, causalIndex, causalOutput, causalRecord } from '../examples/causal.mjs';
 
 const tenant = 'shop';
 const openers = { memory: createMemoryStore, sqlite: openSqliteStore, surrealkv: openSurrealKvStore };
@@ -867,4 +868,111 @@ test('tenant safety / declared graph rejects a partial runtime and unrelated sto
   assert.throws(() => createEngine({ store, catalog, tenant, derived: other }), { code: 'INVALID_ENGINE' });
   const empty = { recordSourceTransitions: () => [] };
   assert.throws(() => createEngine({ store, catalog, tenant, derived: empty }), { code: 'INVALID_ENGINE' });
+});
+
+contract('tenant safety / raw reads must resolve the physical owner of the tree', async (t, store) => {
+  const catalog = entries({ projections: ['strict', 'parent'] });
+  const raw = createDerivedRuntime({ store, catalog });
+  const e = createEngine({ store, catalog, tenant, derived: raw });
+  await e.mutate([entry('a', 1, 13)]);
+  await drain(e);
+  const scoped = { tenant };
+  assert.equal((await raw.readSummary('strict', [], scoped)).aggregates.total, 13n);
+  assert.equal((await raw.readRange('strict', [], {}, scoped)).total, 13n);
+  assert.deepEqual((await raw.selectRank('strict', [], 0, scoped)).order, [13n]);
+  assert.equal((await raw.readWindow('strict', [], { limits }, scoped)).occurrences.length, 1);
+  assert.equal((await raw.readSummary('parent')).aggregates.total, 13n);
+  for (const read of [
+    () => raw.readSummary('strict'),
+    () => raw.readRange('strict'),
+    () => raw.selectRank('strict'),
+    () => raw.readWindow('strict', [], { limits }),
+    () => raw.readSummary('parent', [], scoped),
+    () => e.derived.readSummary('parent', [], scoped),
+  ]) await assert.rejects(read, { code: 'INVALID_SCOPE' });
+  assert.equal(await total(e, 'strict'), 13n);
+});
+
+contract('potential ranges / absent outputs at a boundary still close a cycle in either command order', async (t, store, reopen) => {
+  const calculations = causalCalculations();
+  const { resolve, evaluate } = calculations.derive;
+  let evaluations = 0;
+  calculations.derive.evaluate = args => { evaluations++; return evaluate(args); };
+  calculations.derive.resolve = async args => {
+    const shape = await resolve(args), { data } = args.record;
+    if (data.range !== undefined) shape.reads = [{
+      slot: 'range', kind: 'range', index: causalIndex, aggregate: 'total',
+      partition: [data.sources[0]], lower: { value: [0n] }, upper: { value: [1n], inclusive: data.range },
+    }];
+    return shape;
+  };
+  const catalog = prepareCatalog(causalDefinition, { calculations });
+  const open = store => createEngine({ store, catalog, tenant: 't' });
+  const a = (inclusive, enabled = false) => causalAnchor('A', ['B'], '2', { range: inclusive, enabled });
+  const b = (at, enabled = false) => causalAnchor('B', ['A'], '3', { range: true, at, enabled });
+  const puts = (...records) => records.map(record => ({ type: 'put', record }));
+  let e = open(store);
+  async function cycle(...records) {
+    const before = await snapshot(store);
+    evaluations = 0;
+    await assert.rejects(e.mutate(puts(...records)), { code: 'CALCULATION_CYCLE' });
+    assert.equal(evaluations, 0);
+    assert.deepEqual(await snapshot(store), before);
+  }
+  await cycle(a(true), b('1'));
+  await cycle(b('1'), a(true));
+  await e.mutate(puts(a(false), b('1')));
+  await e.check();
+  store = await reopen();
+  e = open(store);
+  await cycle(a(true));
+  await cycle(a(true), causalAnchor('B', [causalOutput('A')], '3', { enabled: false }));
+  // Moving B outside A's range creates a safe chain. A consumes only the
+  // independent input of 5. B consumes A's 10 at its inclusive upper bound.
+  const base = causalRecord('base', 'fact', { amount: '5', at: '0', group: 'B' });
+  await e.mutate(puts(b('2', true), a(true, true), base));
+  const result = id => store.read(async tx => (await tx.get(sourceKey('t', causalOutput(id)))).data.amount);
+  assert.deepEqual(await Promise.all(['A', 'B'].map(result)), ['10', '30']);
+  await cycle(b('1', true));
+  await e.check();
+});
+
+contract('subscriptions / separate tree size and an aggregate named size through a packed source', async (t, store, reopen) => {
+  const definition = structuredClone(entries({ packed: true }).definition);
+  const order = definition.models.Entry.indexes[0].orderings[0];
+  order.aggregates.size = { monoid: 'sum', input: 'x' };
+  const rows = { summary: 'size' }, amounts = { aggregate: 'size' };
+  const single = (id, selector) => ({
+    ...projection(id), projection: { partition: [], order: [selector], inputs: { x: selector } },
+  });
+  const both = {
+    ...projection('both'),
+    inputs: { n: 'integer', x: 'integer' },
+    aggregates: { n: { monoid: 'sum', input: 'n' }, total: { monoid: 'sum', input: 'x' } },
+    projection: { partition: [], order: [amounts], inputs: { n: rows, x: amounts } },
+  };
+  const catalog = prepareCatalog(definition, { derivedIndexes: [
+    single('rows', rows), single('amounts', amounts), both, projection('child', 'both'),
+  ] });
+  let e = engineFor(store, catalog);
+  const counts = () => Promise.all(['rows', 'amounts', 'both', 'child'].map(id => pending(e, id)));
+  await e.mutate([entry('a', 1, 7)]);
+  assert.deepEqual(await counts(), [1, 1, 1, 0]);
+  await drain(e);
+  await e.mutate([entry('a', 1, 9)]);
+  assert.deepEqual(await counts(), [0, 1, 1, 0]);
+  await drain(e);
+  assert.equal(await total(e, 'child'), 9n);
+  await e.mutate([entry('b', 1, 0)]);
+  assert.deepEqual(await counts(), [1, 0, 1, 0]);
+  e = engineFor(await reopen(), catalog);
+  await drain(e);
+  const result = await e.derived.readSummary('both');
+  assert.equal(result.aggregates.n, 2n);
+  assert.equal(result.aggregates.total, 9n);
+  assert.equal(await total(e, 'rows'), 2n);
+  assert.equal(await total(e, 'amounts'), 9n);
+  assert.equal(await total(e, 'child'), 9n);
+  assert.deepEqual(await counts(), [0, 0, 0, 0]);
+  await e.check({ projectionTenants: [tenant] });
 });

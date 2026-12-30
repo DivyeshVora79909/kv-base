@@ -2131,7 +2131,10 @@ are measured local observations, not a general capacity or heap guarantee.
   Declares `eventual` or `transactional` derived indexes over source index summaries or other
   derived indexes, enforcing acyclicity at compilation. Dependency subscriptions are strictly
   deterministic: declarative `projection` specifications (`compileDeclarativeProjection`)
-  statically extract exact field dependencies; explicit `subscribeFields` on a JS `project`
+  infer dependencies from the selectors. The compiled `subscribedMask`
+  distinguishes `{summary:'size'}` (permanent count) from a user-defined
+  `{aggregate:'size'}` even when both feed one projection. An explicit field
+  name `size` subscribes to both if present. Explicit `subscribeFields` on a JS `project`
   function are enforced at runtime via a restricted summary view so reading any undeclared
   summary field fails fast with `INVALID_DERIVED`; and arbitrary JS `project` functions
   without explicit `subscribeFields` conservatively subscribe to all upstream fields so
@@ -2165,7 +2168,9 @@ are measured local observations, not a general capacity or heap guarantee.
   reads to its own tenant and rejects a conflicting tenant option. A strict
   child of a shared parent must declare shared scope explicitly. Graph
   declarations always use the installed catalog namespace. The raw runtime
-  remains an operator interface. Generation-zero adapter writes are refused
+  remains an operator interface. Raw private reads require either a default
+  runtime tenant or an explicit `{tenant}` argument. Supplying a tenant-specific
+  scope for a shared tree fails with `INVALID_SCOPE`. Generation-zero adapter writes are refused
   after the engine activates another generation. Trusted login events can
   still participate in their own generation-zero catalog within a session
   transaction. Disabling the runtime or calling raw

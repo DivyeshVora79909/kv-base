@@ -1,5 +1,18 @@
 # Checkpoints and acceptance gates
 
+## Projection scopes, dependency masks and cycle boundaries, 2026-12-30 UTC
+
+The native suite at `7c230854d92995c955eaed73a0a37613fd395be3` passed 1028
+tests with zero skips. Subsequent probes reproduced ambiguous raw tenant
+reads and an unnecessary marker for a count-only subscriber when a user
+aggregate named `size` changed. On Node v24.22.1,
+`node --test --test-reporter=tap test/execution-contracts.test.mjs` passed
+145 checks on Memory, SQLite and SurrealKV. These include a packed source
+with both selectors feeding one projection, durable reopen, recursive audit
+and disabled potential range cycles. Both command orders rejected the cycle
+before evaluation and preserved the original KV snapshot. Moving the producer
+past the inclusive upper bound gave the hand-computed values 10 and 30.
+
 ## Worker admission and parallel queue windows, 2026-12-30 UTC
 
 The installed package at `2526a8d984d815ba26623d27ec997fe6b5320930` passed
