@@ -1,5 +1,20 @@
 # Checkpoints and acceptance gates
 
+## State windows and generated validation, 2026-12-30 UTC
+
+The packaged native suite at `85e829d8e8dbb268b8bf885dd4fb229f445f381d`
+passed 1172 tests with zero skips. With these changes, Node v24.22.1
+passed 858 checks with 166 FoundationDB skips using
+`node --test --test-concurrency=4 --test-reporter=tap test/*.test.mjs`.
+The six local layout and store combinations first reproduced a missing
+rejection with server-generated timestamps. Both layouts now charge a
+single owner window in milliseconds across state types. After restart,
+a third event at the limit rolls back. The event at the open boundary
+commits. Collision tests distinguish state labels and transitions and
+keep generated validation authoritative even with a matching user-supplied
+version. Existing catalogs using rate limits or ambiguous state labels
+need a compatibility check and may require a rebuild during maintenance.
+
 ## Incremental RAM totals, 2026-12-30 UTC
 
 At `ea1c7fab090cc28e00034a86c988d64024a50422` the native suite passed

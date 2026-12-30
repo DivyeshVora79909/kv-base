@@ -6,7 +6,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  createHostBudget, createAuthChannel, createDerivedRuntime, createEngine, createIdentity, createKeyring, createMemoryStore, createService, defineIndex, mutate,
+  buildStateEventInTransaction, createHostBudget, createAuthChannel, createDerivedRuntime, createEngine, createIdentity, createKeyring, createMemoryStore, createService, defineIndex, mutate,
   openFoundationDbStore, openSqliteStore, openSurrealKvStore, prepareCatalog, readStateHistory, treeAggregate, treeReadWindow,
 } from '../src/index.mjs';
 import { createMutation } from '../src/stage.mjs';
@@ -1431,3 +1431,32 @@ contract('host budget / repair reserves through commit and releases on rollback'
   assert.equal(await total(e, 'parent'), 5n);
   assert.equal(hostBudget.available('execution'), 1);
 });
+
+for (const mode of ['single','per-state']) {
+  contract('state windows / ' + mode + ' enforces one owner limit across different event types', async (t, store, reopen) => {
+    const catalog = prepareCatalog({
+      name: 'dispatch', version: '1',
+      models: { Job: {
+        schema: schema('state'),
+        stateHistory: { mode, states, initial: ['ready'], allow: { ready: ['active'], active: ['done'], done: [] },
+          rateLimit: { windowMs: 10, max: 2 } },
+      } },
+    });
+    const step = (engine, state, now) => engine.transact(async tx => {
+      const target = job(state);
+      const record = await buildStateEventInTransaction(tx, catalog, tenant, target.record, { now });
+      const change = await createMutation(tx, catalog, tenant);
+      await change.stage([target, { type: 'put', record }]);
+      await change.finish();
+    });
+    const e = engineFor(store, catalog);
+    await step(e, 'ready', 1);
+    await step(e, 'active', 2);
+    const peer = engineFor(await reopen(), catalog);
+    await assert.rejects(step(peer, 'done', 10), { code: 'RATE_LIMIT' });
+    assert.deepEqual(await history(peer, mode), expectedHistory(['ready', 'active']));
+    await step(peer, 'done', 11);
+    assert.deepEqual(await history(peer, mode), expectedHistory(['ready','active','done']));
+    await peer.check();
+  });
+}

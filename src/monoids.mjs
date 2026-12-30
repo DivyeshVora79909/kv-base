@@ -1,4 +1,4 @@
-import { canonical, compareDomain, decodeDomain, fail, freezeDeep } from './values.mjs';
+import { canonical, compareDomain, decodeDomain, fail, fingerprint, freezeDeep } from './values.mjs';
 
 const integer = value => decodeDomain('integer', value);
 const text = value => decodeDomain('string', value);
@@ -96,7 +96,10 @@ export function createFrequencyMonoid(states, { version = '1' } = {}) {
   const allowed = new Set(sorted);
   const zero = () => Object.fromEntries(sorted.map(s => [s, 0n]));
   return freezeDeep({
-    version: `${version}:${sorted.join(',')}`,
+    // A digest has no colon, so it cannot collide with a simple version.
+    version: String(version).includes(':') || sorted.some(s => /[:,]/.test(s))
+      ? fingerprint(['frequency', version, sorted])
+      : `${version}:${sorted.join(',')}`,
     inputDomain: 'string',
     states: sorted,
     commutative: true,
@@ -171,11 +174,13 @@ export function createStateMachineMonoid({ states, initial, allow, version = '1'
     edges.set(from, new Set(targets));
   }
   const initialSet = new Set(initial);
-  const specDigest = sorted
-    .map(s => `${s}:[${[...edges.get(s)].sort().join(',')}]`)
-    .join(';');
+  const graph = sorted.map(s => [s, [...edges.get(s)].sort()]);
+  const starts = [...initialSet].sort();
+  const ambiguous = String(version).includes(':') || sorted.some(s => /[:,;|\[\]]/.test(s));
   const monoid = freezeDeep({
-    version: `${version}:${[...initialSet].sort().join(',')}|${specDigest}`,
+    version: ambiguous
+      ? fingerprint(['state-machine', version, starts, graph])
+      : `${version}:${starts.join(',')}|${graph.map(([s, targets]) => `${s}:[${targets.join(',')}]`).join(';')}`,
     inputDomain: 'string',
     identity: () => ({ count: 0n, first: null, last: null, valid: true }),
     lift: value => {

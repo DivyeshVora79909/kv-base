@@ -84,11 +84,24 @@ export function prepareCatalog(
         stateEventTargets[evName] = modelId;
         expandedDefinition.models[evName] = cloneData(evModel);
       }
+      // Built-in registries can supply the same declarations separately.
+      // Match their versions, but always run the compiler's implementation.
       for (const [mName, mImpl] of Object.entries(sm.monoids)) {
-        if (!own(effectiveMonoids, mName)) effectiveMonoids[mName] = mImpl;
+        if (own(effectiveMonoids, mName)) {
+          if (own(standardMonoids, mName)) {
+            if ((mName === 'sum' || mName === 'max') && effectiveMonoids[mName] !== mImpl)
+              fail('State history requires the standard sum and max implementations');
+            continue;
+          }
+          if (effectiveMonoids[mName]?.version !== mImpl.version)
+            fail('State-history monoid name collision: ' + mName);
+        }
+        effectiveMonoids[mName] = mImpl;
       }
       for (const [vName, vImpl] of Object.entries(sm.validators)) {
-        if (!own(effectiveValidators, vName)) effectiveValidators[vName] = vImpl;
+        if (own(effectiveValidators, vName) && effectiveValidators[vName]?.version !== vImpl.version)
+          fail('State-history validator name collision: ' + vName);
+        effectiveValidators[vName] = vImpl;
       }
     }
   }
@@ -344,8 +357,17 @@ export function prepareCatalog(
     if (!viewBindings.has(binding.view)) viewBindings.set(binding.view, []);
     viewBindings.get(binding.view).push(binding);
   }
-  for (const model of Object.values(models)) for (const binding of model.windows)
-    if (viewBindings.get(binding.view)?.length!==1) fail('Admission windows require a dedicated charge index');
+  // A shared window has one policy and one charge shape across every
+  // participant. A partial binding could silently bypass admission.
+  for (const [view, bindings] of viewBindings) {
+    if (bindings.length < 2 || !bindings.some(b => b.window)) continue;
+    const [first] = bindings;
+    const shape = canonical(first);
+    if (!indexes[view]?.participants || first.window?.optional ||
+        first.window?.duration?.constant === undefined || first.window?.max?.constant === undefined ||
+        bindings.some(b => canonical(b) !== shape))
+      fail('Shared admission windows require declared participants and identical fixed charge rules');
+  }
   // Validate packed ordering groups: all orderings in a packed class must share
   // identical participants, partition projections, conditions and missing policy.
   const packGroups = Object.create(null);

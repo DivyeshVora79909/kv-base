@@ -36,7 +36,16 @@ export function defineStateMachine({
   if (!Array.isArray(states) || !states.length) invalid('states must be a nonempty array');
   if (maxAttempts !== undefined && (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1))
     invalid('maxAttempts must be a positive integer');
-  if (attemptStates.some(s => !states.includes(s))) invalid('attemptStates must be declared states');
+  if (!Array.isArray(attemptStates) || new Set(attemptStates).size !== attemptStates.length ||
+      attemptStates.some(s => !states.includes(s)) || (maxAttempts !== undefined && !attemptStates.length))
+    invalid('Attempt limits require distinct declared attempt states');
+
+  if (rateLimit !== undefined) {
+    const integer = v => Number.isSafeInteger(v) || typeof v === 'string' && /^(0|[1-9][0-9]*)$/.test(v);
+    if (!integer(rateLimit?.windowMs) || !integer(rateLimit?.max) ||
+        BigInt(rateLimit.windowMs) <= 0n || BigInt(rateLimit.max) < 0n)
+      invalid('State rate limit requires a positive duration and nonnegative maximum');
+  }
 
   const sm = createStateMachineMonoid({ states, initial, allow, version });
   const freq = createFrequencyMonoid(states, { version });
@@ -45,7 +54,9 @@ export function defineStateMachine({
   const validatorName = `${targetModel}_sm_valid_${version}`;
 
   const historyValidator = freezeDeep({
-    version: `${sm.validator.version}:max=${maxAttempts ?? 'none'}:${attemptStates.join(',')}`,
+    version: attemptStates.some(s => s.includes(','))
+      ? fingerprint(['attempts', sm.validator.version, maxAttempts ?? null, [...attemptStates].sort()])
+      : `${sm.validator.version}:max=${maxAttempts ?? 'none'}:${attemptStates.join(',')}`,
     validate(aggregates) {
       if (!sm.validator.validate(aggregates, { aggregate: 'history' })) return false;
       if (maxAttempts !== undefined && attemptStates.length && aggregates.counts) {
@@ -77,6 +88,43 @@ export function defineStateMachine({
 
   const models = Object.create(null);
   const participantNames = [];
+  const windowDecl = rateLimit && defineWindow({
+    model: targetModel,
+    slot: 'stateRate',
+    partition: [{ header: 'owner' }],
+    // Logical history ticks can advance a million units per millisecond.
+    // Charge by server creation time, including events with equal timestamps.
+    time: { header: 'createdAt' },
+    duration: { constant: String(rateLimit.windowMs) },
+    max: { constant: String(rateLimit.max) },
+  });
+
+  function finish(eventModel, stateModelNames) {
+    historyIndexDecl.participants = [...participantNames].sort();
+    const targetIndexes = [historyIndexDecl];
+    if (windowDecl) {
+      const [windowIndex] = windowDecl.declaration.indexes;
+      targetIndexes.push(mode === 'single' ? windowIndex : {
+        ...windowIndex, participants: historyIndexDecl.participants,
+      });
+      for (const model of Object.values(models))
+        model.memberships.push(...windowDecl.declaration.memberships);
+    }
+    return freezeDeep({
+      index,
+      eventModel,
+      ...(stateModelNames ? { stateModelNames } : {}),
+      rateIndex: windowDecl?.index ?? null,
+      targetIndexes,
+      models,
+      monoids: { ...standardMonoids, [smMonoidName]: sm.monoid, [freqMonoidName]: freq },
+      validators: { [validatorName]: historyValidator },
+      deriveStatus: aggregates => ({
+        ...sm.monoid.finalize(aggregates.history),
+        ...freq.finalize(aggregates.counts),
+      }),
+    });
+  }
 
   if (mode === 'single') {
     const eventModel = `${targetModel}StateEvent`;
@@ -97,18 +145,6 @@ export function defineStateMachine({
         onMissing: 'reject',
       },
     ];
-    let windowDecl;
-    if (rateLimit) {
-      windowDecl = defineWindow({
-        model: targetModel,
-        slot: 'stateRate',
-        partition: [{ header: 'owner' }],
-        time: { field: timeField },
-        duration: { constant: String(rateLimit.windowMs) },
-        max: { constant: String(rateLimit.max) },
-      });
-      memberships.push(...windowDecl.declaration.memberships);
-    }
     models[eventModel] = {
       schema: {
         type: 'object',
@@ -119,20 +155,7 @@ export function defineStateMachine({
       references: [{ slot: 'target', field: targetField, targets: [targetModel], many: false, onDelete: 'reject' }],
       memberships,
     };
-    historyIndexDecl.participants = participantNames;
-    return freezeDeep({
-      index,
-      eventModel,
-      rateIndex: windowDecl?.index ?? null,
-      targetIndexes: windowDecl ? [historyIndexDecl, ...windowDecl.declaration.indexes] : [historyIndexDecl],
-      models,
-      monoids: { ...standardMonoids, [smMonoidName]: sm.monoid, [freqMonoidName]: freq },
-      validators: { [validatorName]: historyValidator },
-      deriveStatus: aggregates => ({
-        ...sm.monoid.finalize(aggregates.history),
-        ...freq.finalize(aggregates.counts),
-      }),
-    });
+    return finish(eventModel);
   }
 
   // mode === 'per-state': separate typed resource model per state, sharing the chronological index
@@ -169,22 +192,7 @@ export function defineStateMachine({
       ],
     };
   }
-  historyIndexDecl.participants = [...participantNames].sort();
-
-  return freezeDeep({
-    index,
-    eventModel: null,
-    stateModelNames,
-    rateIndex: null,
-    targetIndexes: [historyIndexDecl],
-    models,
-    monoids: { ...standardMonoids, [smMonoidName]: sm.monoid, [freqMonoidName]: freq },
-    validators: { [validatorName]: historyValidator },
-    deriveStatus: aggregates => ({
-      ...sm.monoid.finalize(aggregates.history),
-      ...freq.finalize(aggregates.counts),
-    }),
-  });
+  return finish(null, stateModelNames);
 }
 
 /** O(1) root read of authoritative chronological state history for a target record. */

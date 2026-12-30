@@ -367,6 +367,11 @@ the duration positive and the maximum nonnegative. The latter two can come
 from trusted fields. With `optional:true` an absent maximum leaves that
 charge uncapped and counted toward later limits.
 
+To let several resources charge the same window, declare the participants
+on the index and use an identical, unconditional binding in every model,
+including the slot, selectors and constant duration and maximum. Uncharged
+members and mixed policies are rejected during catalog preparation.
+
 Each partition's final batch must fit every new limit over
 `(time - duration, time]`. Equal timestamps count together. The lower edge
 is open. Insertions may arrive unsorted in a batch. They cannot precede an
@@ -2405,7 +2410,20 @@ are measured local observations, not a general capacity or heap guarantee.
   models (`mode: 'per-state'`) onto a shared chronological AVL with transition validation,
   frequency analytics, durable `lastAt` (`max` monoid for restart- and clock-skew-safe
   monotonic ordering without process-local counters), optional `maxAttempts` and rolling
-  `rateLimit` windows. `effectModels` and `webhookModel` enable authoritative `stateHistory`
+  `rateLimit` windows. Both layouts charge every event to one rolling
+  window per owner in the tenant. The limit applies across event types.
+  Charge time is the trusted `createdAt` header in milliseconds. The separate
+  logical history order can advance several ticks within one millisecond.
+  A clock reversal cannot backdate a charge. The transaction rejects it.
+  `maxAttempts` counts only `attemptStates` for a target and requires a
+  nonempty list of distinct states. Generated validator and monoid names
+  are reserved. State labels containing version delimiters now use a
+  structural digest. Check catalog compatibility before deploying those
+  labels or either layout with `rateLimit`. A single-model window now
+  orders by the creation header. Per-state models gain a shared window.
+  Rebuild affected indexes from existing events during maintenance before
+  activating the revised catalog.
+  `effectModels` and `webhookModel` enable authoritative `stateHistory`
   by default (`EFFECT_STATE_HISTORY`, `WEBHOOK_STATE_HISTORY`), compiled automatically by
   `prepareCatalog`. Both `createEffectWorker` and `defineQueue.worker` enforce
   `assertAuthoritativeState` before dispatch, blocking execution with `CORRUPT_STATE` whenever
