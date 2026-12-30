@@ -4,7 +4,7 @@ import { reconciliation, discoveryBatches } from './reconciliation.mjs';
 import { resolveIndex } from './index-declaration.mjs';
 import { rootKey, physicalRootKey, readPhysicalHeader } from './keys.mjs';
 import { countThrough } from './tree.mjs';
-import { matchesCondition } from './feedback-controller.mjs';
+import { checkHostBudget, matchesCondition } from './feedback-controller.mjs';
 import { rootIndexes } from './root-indexes.mjs';
 import { canonical, decodeDomain, fail } from './values.mjs';
 
@@ -123,10 +123,12 @@ export function createRootScheduler({
   capacity,
   jobsPerWorker,
   executionController,
+  hostBudget,
   reactiveTriggers,
   sampleSystem,
   admitWhen,
 } = {}) {
+  checkHostBudget(hostBudget);
   const hostConditions = admission(admitWhen);
   if (
     !Array.isArray(subscriptions) ||
@@ -538,6 +540,8 @@ export function createRootScheduler({
     group.retryAt = now() + (BigInt(retryMs) << BigInt(step));
   }
   function launch(group, jobs, workerIndex = 0, offset = 0) {
+    const release = hostBudget?.tryAcquire('execution');
+    if (hostBudget && !release) return;
     reserved += jobs;
     const outcome = { tenant: group.engine.tenant, resource: group.resource };
     const startedAt = performance.now();
@@ -565,6 +569,7 @@ export function createRootScheduler({
         },
       )
       .finally(() => {
+        release?.();
         reserved -= jobs;
         active.delete(slot);
         const remaining = (activePerGroup.get(group.id) ?? 1) - 1;
@@ -612,6 +617,7 @@ export function createRootScheduler({
   async function admit({ maxJobs = 100, resource = '' } = {}, automatic = false) {
     if (!positive(maxJobs)) invalid();
     await refresh();
+    if (hostBudget?.available('execution') === 0) return { tasks: [] };
     const current = now(),
       info = await summary(resource);
     if (info.wake === null || info.wake > current || active.size >= concurrency) return { tasks: [] };
@@ -686,7 +692,9 @@ export function createRootScheduler({
       if (remaining <= 0n) return { tasks: [] };
       limit = Math.min(limit, Number((remaining + target - 1n) / target));
     }
-    if (closed) return { tasks: [] };
+    // Other schedulers and repairs may have started during the queue reads.
+    if (hostBudget) limit = Math.min(limit, hostBudget.available('execution'));
+    if (closed || !limit) return { tasks: [] };
     const ready = selected.filter(g => !dirty.has(g) && !notices.has(g.id) && counts.get(g) > 0);
     // Distribute up to `limit` worker slots across ready groups; respect per-group
     // `maxWorkers` (so handlers that cannot run concurrently stay at 1 even when
@@ -735,7 +743,7 @@ export function createRootScheduler({
       },
       snapshot: { now: metric(current), system: sampleSystem ? system : undefined },
     } : undefined;
-    const tasks = assignments.map(({ group, jobs, workerIndex, offset }) => launch(group, jobs, workerIndex, offset));
+    const tasks = assignments.map(({ group, jobs, workerIndex, offset }) => launch(group, jobs, workerIndex, offset)).filter(Boolean);
     return { tasks, observation };
   }
 

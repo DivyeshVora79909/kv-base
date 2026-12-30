@@ -65,7 +65,7 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
   if (process.platform !== 'linux') fail('INVALID_DEPLOYMENT', 'Selected self-hosted target is Linux');
   fields(serviceLimits, ['maxBodyBytes', 'maxResponseBytes', 'maxActive', 'maxPageSize', 'requestTimeoutMs', 'maxUploadBytes', 'maxDownloadBytes'], []);
   fields(workerLimits, ['workerId', 'leaseMs','sharedQuota'], []);
-  fields(schedulerOptions, ['concurrency', 'maxWorkersPerGroup', 'executionController', 'reactiveTriggers', 'sampleSystem', 'jobsPerWorker', 'capacity'], []);
+  fields(schedulerOptions, ['concurrency', 'maxWorkersPerGroup', 'hostBudget', 'admitWhen', 'executionController', 'reactiveTriggers', 'sampleSystem', 'jobsPerWorker', 'capacity'], []);
   fields(objectCheckLimits, ['maxFiles', 'maxBytes', 'maxSources', 'maxRows'], []);
   if (!Object.values(objectCheckLimits).every(value => Number.isSafeInteger(value) && value > 0)) fail('INVALID_DEPLOYMENT', 'Finite positive object check limits required');
   objectCheckLimits = Object.freeze(cloneData(objectCheckLimits));
@@ -226,7 +226,7 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
         try {
           if (closing || draining || closed) fail('SERVICE_CLOSED', 'Startup lost admission');
           if (derivedRuntime && derivedConfig?.reconciler !== false) {
-            derivedRuntime.startReconciler({ onError, ...(derivedConfig?.reconciler ?? {}) });
+            derivedRuntime.startReconciler({ hostBudget: schedulerOptions.hostBudget, onError, ...(derivedConfig?.reconciler ?? {}) });
           }
           if (shared || workerIntervalMs) {
             const subscriptions=[...effectSubscriptions(engine,{ drain:drainEffects }),...(inbox?.subscriptions()??[])];

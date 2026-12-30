@@ -28,7 +28,7 @@ export { createRootScheduler } from './root-scheduler.mjs';
 export { createDerivedRuntime, computeChangedMask, compileDeclarativeProjection, derivedManifestDescriptor } from './derived-indexes.mjs';
 export { createRamEstimator } from './ram-estimator.mjs';
 export { createDragonflyAdvisories } from './dragonfly.mjs';
-export { createReconciliationController, createExecutionController, createReactiveTriggers } from './feedback-controller.mjs';
+export { createHostBudget, createReconciliationController, createExecutionController, createReactiveTriggers } from './feedback-controller.mjs';
 export { defineStateMachine, stateHistoryIndex, readStateHistory, assertAuthoritativeState, buildStateEventInTransaction } from './state-resources.mjs';
 export { effectModels, effectMonoids, effectValidators, EFFECT_STATE_HISTORY, messagingOperations, effectRevisionId, effectSubscriptions, EFFECT_QUEUE, EFFECT_STARTS, EFFECT_OWNER_STARTS, createCredentialCustody, acceptEffectInTransaction, createEffectWorker } from './effects.mjs';
 export { createEmailProvider, createSmsProvider, createFakeEmailClient, createFakeSmsClient, createFakeProviderServer } from './providers.mjs';

@@ -9,7 +9,7 @@ import { partitionEdits, readTreeSummary, treeAggregate, treeSelect } from './tr
 import { treeReadWindow } from './read-window.mjs';
 import { compileDerivedGraph } from './derived-graph.mjs';
 import { canonical, decodeDomain, fail, fingerprint, freezeDeep } from './values.mjs';
-import { createReconciliationController } from './feedback-controller.mjs';
+import { checkHostBudget, createReconciliationController } from './feedback-controller.mjs';
 import { createRamEstimator } from './ram-estimator.mjs';
 
 export { derivedManifestDescriptor };
@@ -966,7 +966,19 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
    * derived projection is reported via `onError` and backed off so it cannot
    * obstruct unrelated derived indexes.
    */
-  async function reconcileStep({
+  async function reconcileStep(options = {}) {
+    const { hostBudget = reconcilerConfig?.hostBudget } = options;
+    checkHostBudget(hostBudget);
+    const release = hostBudget?.tryAcquire('repair');
+    if (hostBudget && !release) return { reconciled: false, processed: 0, deferred: true };
+    try {
+      return await runStep(options);
+    } finally {
+      release?.();
+    }
+  }
+
+  async function runStep({
     controller = reconcilerConfig?.controller ?? createReconciliationController(),
     estimators = reconcilerConfig?.estimators ?? {},
     sampleSystem = reconcilerConfig?.sampleSystem,
@@ -1084,6 +1096,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
   }
 
   function startReconciler({
+    hostBudget,
     controller = createReconciliationController(),
     estimators = {},
     policies = {},
@@ -1094,7 +1107,8 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     if (reconcilerActive) return stopReconciler;
     if (!Number.isSafeInteger(intervalMs) || intervalMs < 1 || intervalMs > 2147483647)
       invalid('Reconciliation interval must be a positive timer delay');
-    reconcilerConfig = { controller, estimators, policies, intervalMs, sampleSystem, onError };
+    checkHostBudget(hostBudget);
+    reconcilerConfig = { hostBudget, controller, estimators, policies, intervalMs, sampleSystem, onError };
     reconcilerActive = true;
     scheduleReconciler(intervalMs);
     return stopReconciler;

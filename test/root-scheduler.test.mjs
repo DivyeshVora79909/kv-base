@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { createEngine, createMemoryStore, prepareCatalog, createRootScheduler, effectSubscriptions, effectModels,
+import { createEngine, createMemoryStore, prepareCatalog, createHostBudget, createRootScheduler, effectSubscriptions, effectModels,
   createCredentialCustody, createEffectWorker, acceptEffectInTransaction, createKeyring, prepareAuthority,
   treeAggregate, EFFECT_OWNER_STARTS } from '../src/index.mjs';
 import { sourceKey } from '../src/keys.mjs';
@@ -830,4 +830,56 @@ test('a partial page from a slow iterator is visible and shutdown cancels the pe
   await pass;
   assert.equal(closed, true);
   assert.equal(s.progress().complete, false);
+});
+
+test('two schedulers share the last worker slot and release it even on a failed handler', async t => {
+  const now = { time: 10 }, a = await fixture('a', now), b = await fixture('b', now);
+  await a.accept('a'); await b.accept('b');
+  const hostBudget = createHostBudget({ slots: 2, repairReserve: 1 });
+  const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  const worker = { drain: async () => { entered.resolve(); await resume.promise; throw Error('provider'); } };
+  const one = schedulerFor({ ...a, worker }, { hostBudget }), two = schedulerFor(b, { hostBudget });
+  t.after(async () => { resume.resolve(); await Promise.all([one.stop(), two.stop()]); });
+  const work = one.dispatch();
+  await entered.promise;
+  assert.deepEqual(await two.dispatch(), []);
+  assert.equal(hostBudget.available('repair'), 1);
+  const release = hostBudget.tryAcquire('repair');
+  assert.deepEqual(hostBudget.state(), { slots: 2, execution: 1, repair: 1 });
+  resume.resolve();
+  assert.equal((await work)[0].error, 'WORKER_ERROR');
+  assert.equal((await two.dispatch()).length, 1);
+  assert.deepEqual(b.sent, ['b']);
+  release();
+  assert.deepEqual(hostBudget.state(), { slots: 2, execution: 0, repair: 0 });
+});
+
+test('capacity can disappear while exact queue counts are in flight', async t => {
+  const now = { time: 10 }, f = await fixture('a', now);
+  await f.accept('one');
+  const hostBudget = createHostBudget({ slots: 1 });
+  const counting = Promise.withResolvers(), resume = Promise.withResolvers();
+  let pause = false;
+  const engine = { ...f.engine, async read(fn, opts) {
+    const result = await f.engine.read(fn, opts);
+    if (pause) {
+      pause = false;
+      counting.resolve();
+      await resume.promise;
+    }
+    return result;
+  } };
+  const scheduler = schedulerFor({ ...f, engine }, { hostBudget });
+  t.after(async () => { resume.resolve(); await scheduler.stop(); });
+  await scheduler.reconcile();
+  pause = true;
+  const work = scheduler.dispatch();
+  await counting.promise;
+  const release = hostBudget.tryAcquire('repair');
+  resume.resolve();
+  assert.deepEqual(await work, []);
+  assert.deepEqual(f.sent, []);
+  release();
+  await scheduler.dispatch();
+  assert.deepEqual(f.sent, ['one']);
 });

@@ -572,7 +572,7 @@ export function createTenantHost({
     try {
       const address = await listener.listen({ host, port });
       if (derivedRuntime && derivedConfig?.reconciler !== false) {
-        derivedRuntime.startReconciler({ onError: report, ...(derivedConfig?.reconciler ?? {}) });
+        derivedRuntime.startReconciler({ hostBudget: scheduling.hostBudget, onError: report, ...(derivedConfig?.reconciler ?? {}) });
       }
       if (reconcileMs === 0) void scheduler.reconcile();
       else scheduler.start({ reconcileMs, maxJobs });

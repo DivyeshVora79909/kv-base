@@ -7,6 +7,39 @@ const nonnegative = v => Number.isFinite(v) && v >= 0;
 const positive = v => Number.isFinite(v) && v > 0;
 const fraction = v => nonnegative(v) && v <= 1;
 
+// All consumers of a budget run on the same JS event loop. A synchronous
+// acquisition after the final await closes the gap between checking local
+// capacity and launching work. This is independent of a durable job lease.
+const hostBudgets = new WeakSet();
+export function checkHostBudget(budget) {
+  if (budget !== undefined && !hostBudgets.has(budget)) invalid('Expected a shared host budget');
+}
+
+export function createHostBudget({ slots, repairReserve = 0, executionReserve = 0 } = {}) {
+  if (![slots, repairReserve, executionReserve].every(Number.isSafeInteger) ||
+      slots < 1 || repairReserve < 0 || executionReserve < 0 ||
+      repairReserve >= slots || executionReserve >= slots || repairReserve + executionReserve > slots)
+    invalid('Invalid host slot count or reservations');
+  const active = { repair: 0, execution: 0 };
+  function available(kind) {
+    if (kind === 'repair') return slots - active.repair - Math.max(executionReserve, active.execution);
+    if (kind === 'execution') return slots - active.execution - Math.max(repairReserve, active.repair);
+    invalid('Unknown host budget operation');
+  }
+  function tryAcquire(kind) {
+    if (available(kind) <= 0) return;
+    active[kind]++;
+    let held = true;
+    return () => {
+      if (held) active[kind]--;
+      held = false;
+    };
+  }
+  const budget = Object.freeze({ available, tryAcquire, state: () => ({ slots, ...active }) });
+  hostBudgets.add(budget);
+  return budget;
+}
+
 /** AIMD + urgency-priority mathematical feedback controller for background
  * reconciliation of eventually consistent derived indexes.
  */

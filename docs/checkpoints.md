@@ -1,5 +1,17 @@
 # Checkpoints and acceptance gates
 
+## Shared host capacity, 2026-12-30 UTC
+
+At `fdd513bdbcacd4228f3624e468b4d12f2058136f` the native suite passed
+1160 tests with zero skips. On Node v24.22.1 the revised checkout passed
+844 tests with 166 FoundationDB skips via
+`node --test --test-concurrency=4 --test-reporter=tap test/*.test.mjs`.
+The new tests run two schedulers against one slot, withdraw capacity
+during a due-count read, inject worker failure and reject a repair at
+commit. They check the reserve and the ability to admit work again after
+release. The optional budget counts concurrent calls inside one JS
+process. Separate processes still compete through durable storage.
+
 ## Reconciliation liveness and feedback limits, 2026-12-30 UTC
 
 The native suite at `986930b5640a4d96c14f9fb051ec521154b2b29f` passed

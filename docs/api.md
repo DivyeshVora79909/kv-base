@@ -2363,6 +2363,31 @@ are measured local observations, not a general capacity or heap guarantee.
   and smoothing coefficients in (0, 1].
   `createReactiveTriggers` evaluates declarative `when` conditions against RAM summaries and
   system metrics.
+
+  Optionally share one process-local concurrency limit between the controllers.
+
+  ```js
+  const hostBudget = createHostBudget({ slots: 6, repairReserve: 1, executionReserve: 2 })
+  const scheduler = createRootScheduler({ subscriptions, concurrency: 6, hostBudget })
+  const stopRepair = engine.derived.startReconciler({ hostBudget })
+  ```
+
+  Here at most five workers, at most four repair steps and at most six
+  combined can run. A worker call takes one slot regardless of job count.
+  One adaptive step holds one from discovery through completion. Reservations
+  default to zero. Their sum must fit, leaving each kind able to run. Pass
+  the same object to additional schedulers. Tenant hosts forward
+  `scheduling.hostBudget` and self-hosted services forward
+  `schedulerOptions.hostBudget` to their automatic reconciler by default.
+  An explicit `derived.reconciler.hostBudget` overrides that default.
+  With no free slot, `reconcileStep({hostBudget})` returns `deferred: true`
+  without probing queues. Low-level `reconcileBatch` and `reconcileAll` remain
+  direct maintenance calls. The limit counts overlapping calls on one event
+  loop. It cannot enforce a cluster quota or terminate a stuck handler.
+  `hostBudget.state()` reports slot counts. Custom integrations can use
+  `hostBudget.tryAcquire('execution')` or `hostBudget.tryAcquire('repair')`, skip work
+  on `undefined` and call the returned release function in a `finally` block.
+
 - **Authoritative server-controlled state resources (`defineStateMachine`)**:
   Compiles either a single state-event model (`mode: 'single'`) or separate per-state participant
   models (`mode: 'per-state'`) onto a shared chronological AVL with transition validation,

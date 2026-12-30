@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  createRamEstimator,
+  createHostBudget, createRamEstimator,
   createReconciliationController,
   createExecutionController,
   createReactiveTriggers,
@@ -226,4 +226,20 @@ test('feedback respects its minimum and maximum through repeated overload and re
     assert.throws(() => createReconciliationController(options), { code: 'INVALID_CONTROLLER' });
   for (const options of [{ initialDurationSec: -1 }, { targetUtilization: NaN }, { minMemoryAvailable: 1.1 }, { emaAlpha: 0 }])
     assert.throws(() => createExecutionController(options), { code: 'INVALID_CONTROLLER' });
+});
+
+test('host slots protect both reservations and tolerate duplicate release', () => {
+  for (const config of [{ slots: 0 }, { slots: 1, repairReserve: 1 }, { slots: 3, repairReserve: 2, executionReserve: 2 }])
+    assert.throws(() => createHostBudget(config), { code: 'INVALID_CONTROLLER' });
+  const budget = createHostBudget({ slots: 3, executionReserve: 1, repairReserve: 1 });
+  const a = budget.tryAcquire('repair'), b = budget.tryAcquire('repair');
+  assert.equal(budget.tryAcquire('repair'), undefined);
+  const c = budget.tryAcquire('execution');
+  assert.equal(budget.available('execution'), 0);
+  a(); a();
+  const d = budget.tryAcquire('execution');
+  assert.equal(budget.tryAcquire('execution'), undefined);
+  assert.deepEqual(budget.state(), { slots: 3, repair: 1, execution: 2 });
+  b(); c(); d();
+  assert.deepEqual(budget.state(), { slots: 3, repair: 0, execution: 0 });
 });

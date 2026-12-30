@@ -6,7 +6,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  createAuthChannel, createDerivedRuntime, createEngine, createIdentity, createKeyring, createMemoryStore, createService, defineIndex, mutate,
+  createHostBudget, createAuthChannel, createDerivedRuntime, createEngine, createIdentity, createKeyring, createMemoryStore, createService, defineIndex, mutate,
   openFoundationDbStore, openSqliteStore, openSurrealKvStore, prepareCatalog, readStateHistory, treeAggregate, treeReadWindow,
 } from '../src/index.mjs';
 import { createMutation } from '../src/stage.mjs';
@@ -1409,4 +1409,25 @@ test('automatic repair / a commit racing an empty discovery requests another tur
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(await total(e, 'parent'), 8n);
   assert.equal(await pending(e, 'parent'), 0);
+});
+
+contract('host budget / repair reserves through commit and releases on rollback', async (t, store) => {
+  const hostBudget = createHostBudget({ slots: 1 });
+  const e = engineFor(store, parentCatalog());
+  await e.mutate([entry('a', 1, 5)]);
+  const release = hostBudget.tryAcquire('execution');
+  assert.equal((await e.derived.reconcileStep({ hostBudget })).deferred, true);
+  assert.equal(await pending(e, 'parent'), 1);
+  release();
+  const worker = createDerivedRuntime({ catalog: e.catalog, store: {
+    ...store, transact: fn => store.transact(fn, { beforeCommit() {
+      assert.equal(hostBudget.tryAcquire('execution'), undefined);
+      throw Error('rollback');
+    } }),
+  } });
+  await assert.rejects(worker.reconcileStep({ hostBudget }), /rollback/);
+  assert.equal(hostBudget.available('execution'), 1);
+  assert.equal((await e.derived.reconcileStep({ hostBudget })).processed, 1);
+  assert.equal(await total(e, 'parent'), 5n);
+  assert.equal(hostBudget.available('execution'), 1);
 });
