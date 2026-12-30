@@ -369,35 +369,25 @@ export function prepareCatalog(
     }
     for (const view of packViews) indexes[view].packViews = packViews;
   }
-  // Validate explicit origin indexes: when an index explicitly declares
-  // `origin: true` on a model whose own ID is partitioned (different from a
-  // self-partitioned model), every external participant model contributing a
-  // direct field to the id partition role must declare a reference to the
-  // declaring model so orphan child rows cannot exist without their origin.
-  for (const index of Object.values(indexes)) {
-    if (index.explicitOrigin !== true) continue;
-    const declaringModel = index.signature[0];
-    const contract = views[index.view].contract;
-    const idPositions = index.partitionFields
-      .map((f, i) => (contract.partition[i] === 'id' ? i : -1))
-      .filter(i => i >= 0);
-    for (const [modelId, model] of Object.entries(models)) {
-      if (modelId === declaringModel) continue;
-      for (const binding of model.memberships) {
-        if (binding.view !== index.view) continue;
-        const hasOriginRef = idPositions.some(pos => {
-          const sel = binding.partition[pos];
-          if (!sel || sel.path || !sel.field) return false;
-          return model.references.some(
-            ref => ref.field === sel.field && ref.targets.includes(declaringModel),
-          );
-        });
-        if (!hasOriginRef) {
-          fail(
-            `Origin index ${index.view} requires participant ${modelId} to declare a reference targeting ${declaringModel}`,
-          );
-        }
-      }
+  // An explicit origin must occupy a common ID position in every mapping.
+  // A typed path has already checked each hop. Its terminal model can
+  // contribute its own ID or a scalar reference with exactly one target.
+  for (const [modelId, model] of Object.entries(models)) {
+    for (const binding of model.memberships) {
+      const index = indexes[binding.view];
+      if (!index.explicitOrigin) continue;
+      const declaring = index.signature[0];
+      const dimensions = views[index.view].contract.partition;
+      const possible = index.originPositions ?? dimensions.flatMap((type, i) => type === 'id' ? [i] : []);
+      index.originPositions = possible.filter(i => {
+        const sel = binding.partition[i];
+        const terminal = sel.path?.at(-1).target ?? modelId;
+        if (sel.header === 'id') return terminal === declaring;
+        return models[terminal].references.some(ref => !ref.many && ref.field === sel.field &&
+          ref.targets.length === 1 && ref.targets[0] === declaring);
+      });
+      if (!index.originPositions.length)
+        fail('Origin index ' + index.view + ' requires a common ID position referencing ' + declaring);
     }
   }
   // Only a complete, dedicated scalar dimension proves exactly the incoming

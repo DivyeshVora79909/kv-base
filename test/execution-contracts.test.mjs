@@ -6,7 +6,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  createAuthChannel, createDerivedRuntime, createEngine, createIdentity, createKeyring, createMemoryStore, createService, mutate,
+  createAuthChannel, createDerivedRuntime, createEngine, createIdentity, createKeyring, createMemoryStore, createService, defineIndex, mutate,
   openFoundationDbStore, openSqliteStore, openSurrealKvStore, prepareCatalog, readStateHistory, treeAggregate, treeReadWindow,
 } from '../src/index.mjs';
 import { rootKey, sourceKey, sourcePrefix } from '../src/keys.mjs';
@@ -1210,4 +1210,37 @@ test('auth scope / fixed tenant configurations must agree before serving request
   assert.throws(() => createAuthChannel({ store, tenant: 'other', identity }), { code: 'INVALID_AUTH' });
   const authChannel = createAuthChannel({ store, tenant: 'other', identity: { ...identity, tenant: 'other' } });
   assert.throws(() => createService({ engine, identity, authChannel, logins: {} }), { code: 'INVALID_SERVICE' });
+});
+
+contract('index handles / add a second aggregate over populated dimensions and reopen', async (t, store, reopen) => {
+  const previous = entries();
+  const e = engineFor(store, previous);
+  await e.mutate([entry('a', 1, 5), entry('b', 1, 7), entry('c', 2, 8)]);
+  const base = { tenant, index: sourceIndex, partition: [1n] };
+  const before = await e.read(tx => tx.get(rootKey(previous, base)));
+  const minimum = defineIndex('Entry', {
+    version: '1', partitionFields: ['group'], orderFields: ['at'],
+    roles: { group: 'integer', at: 'integer' },
+    inputs: { x: 'integer' }, aggregates: { total: { monoid: 'min', input: 'x' } },
+    memberships: { Entry: [{
+      partition: [{ field: 'group' }], order: [{ field: 'at' }],
+      inputs: { x: { field: 'amount' } }, onMissing: 'reject',
+    }] },
+  });
+  const definition = structuredClone(previous.definition);
+  definition.models.Entry.indexes.push(minimum);
+  const catalog = prepareCatalog(definition, { previous });
+  const next = engineFor(store, catalog);
+  assert.deepEqual(next.planBackfill(previous), { mode: 'paged', indexes: [minimum.index] });
+  const result = await next.rebuild({ fromCatalog: previous, batchSize: 2 });
+  assert.equal(result.batches, 2);
+  const fresh = engineFor(await reopen(), prepareCatalog(JSON.parse(JSON.stringify(definition))));
+  assert.deepEqual(await fresh.read(tx => tx.get(rootKey(catalog, base))), before);
+  const read = index => fresh.read(tx => treeAggregate(tx, catalog, { ...base, index })).then(row => row.total);
+  assert.equal(await read(sourceIndex), 12n);
+  assert.equal(await read(minimum.index), 5n);
+  await fresh.mutate([entry('a', 1, 9)]);
+  assert.equal(await read(sourceIndex), 16n);
+  assert.equal(await read(minimum.index), 7n);
+  await fresh.check();
 });

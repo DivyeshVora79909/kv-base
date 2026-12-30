@@ -1,5 +1,18 @@
 # Checkpoints and acceptance gates
 
+## Index declarations and origin coverage, 2026-12-30 UTC
+
+At `a8b3a9edf623592d285074c7d556554172d08f9b` the native suite passed
+1122 tests with zero skips. The revised checkout passed 817 tests with
+166 FoundationDB skips on Node v24.22.1 using
+`node --test --test-concurrency=4 --test-reporter=tap test/*.test.mjs`.
+The new cases cover independent participants, aggregates and field mappings,
+stable ordering of declarations and occurrences, a reused model template,
+and a grandchild moving between invoices. Memory, SQLite and SurrealKV
+cases built a second index in pages, checked the prior root and compared
+both aggregates after reopening and editing a record. Packing remains
+explicit. Testing does not establish a general online migration procedure.
+
 ## Authentication publication boundary, 2026-12-30 UTC
 
 At `c15898bbf576c0aa4a945f9454594db8afd79e28` the native suite passed

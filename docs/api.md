@@ -95,7 +95,7 @@ owner IDs, scan metrics or privileged query options appear in the response.
 
 Models declare `indexes: [{ version, partitionFields, orderFields, roles, inputs,
 aggregates, validators? }]`. Role domains are `id`, `string`, `integer` or
-`boolean`. The signature is `[declaringModel, partitionFields[], orderFields[]]`;
+`boolean`. The base signature is `[declaringModel, partitionFields[], orderFields[]]` and
 both ordered arrays and their boundary enter identity. Roles need not be fields on
 the declaring model: contributors bind local selectors in `memberships: [{ slot,
 index: signature, partition: selectors[], order: selectors[], inputs, onMissing }]`.
@@ -118,18 +118,60 @@ tuple group; adding both `sourceId` and `slot` cuts at one complete occurrence.
 Range calculations, reverse subscription intervals, potential inventories, rank/
 select, raw pages and owner merges preserve this order. Identical projections and
 payload-only edits perform no occurrence writes. Prepared catalogs expose
-`representationVersion: 5`, included in identity. Start with a fresh namespace.
+`representationVersion: 7`, included in identity. Use a fresh namespace when upgrading from 6.
 Declare indexes on their models. Top-level `contracts` and `views` are rejected.
 `catalog.definition` is a detached structural declaration you can prepare again.
 The compiler and independent inspectors use generated contracts internally.
 
+### Deriving a signature from the participants
+
+Use `defineIndex(model, definition)` when two independent indexes share their
+dimensions and order. Put the result in the declaring model's `indexes` array.
+Use its `.index` as the signature for reads, projections and subscriptions.
+
+```js
+const charge = {
+  partition: [{ field: 'invoiceId' }], order: [{ field: 'posted' }],
+  inputs: { amount: { field: 'amount' } }, onMissing: 'reject',
+};
+const byInvoice = {
+  version: '1', origin: true,
+  partitionFields: ['invoice'], orderFields: ['posted'],
+  roles: { invoice: 'id', posted: 'integer' }, inputs: { amount: 'integer' },
+  aggregates: { total: { monoid: 'sum', input: 'amount' } },
+};
+const taxes = defineIndex('Invoice', { ...byInvoice, memberships: { Tax: [charge] } });
+const charges = defineIndex('Invoice', {
+  ...byInvoice, memberships: { Tax: [charge], Fee: [charge] },
+});
+```
+
+With `indexes: [taxes, charges]` on Invoice, Tax contributes to both indexes
+and Fee contributes only to `charges.index`. Each child declares a scalar
+reference from invoiceId to Invoice. Explicit `origin: true` requires a common
+ID position across all contributions. That position must select the declaring
+record's own ID or a scalar reference targeting only that model. A typed
+reference path can supply either. A separate incoming relation still protects
+deletion where a complete reverse partition cannot be proven.
+
+The helper appends a fourth signature component derived from the declaration,
+including mappings, conditions, aggregates, validators and version. Object
+key order and the order of distinct slots are immaterial. Dimension order
+is significant. The catalog still checks registered implementation versions.
+A single mapping gets a checked default slot. Multiple mappings from one
+model require distinct explicit slots. Declare all of them inside the handle.
+The compiler rejects extra bindings and modified handles with stale signatures.
+Explicit qualifiers, unqualified triples and packed ordering groups retain
+their existing representation. Adopting a handle for an existing index changes
+its signature and must go through the usual catalog checks and backfill.
+
 ### Adding a model or operation
 
 Keep the catalog name and version fixed when extending the same application.
-Start with an empty format 6 namespace. All persistent adapters check the
-shared value format on open and reject an older store. There is no in-place
-conversion. The first write installs the catalog. For an existing format 6
-tenant, prepare the complete next declaration, then run
+The first write installs the catalog. The adapter value codec has its own
+format check. Opening a store successfully does not establish catalog
+compatibility. There is no in-place conversion from representation 6 to 7.
+For a tenant already on representation 7, prepare the complete next declaration, then run
 `install` on the new engine before serving requests.
 
 ```js

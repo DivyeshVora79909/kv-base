@@ -1,5 +1,5 @@
 export { prepareCatalog, validateRecord, projectRecord } from './catalog.mjs';
-export { indexId, resolveIndex } from './index-declaration.mjs';
+export { defineIndex, indexId, resolveIndex } from './index-declaration.mjs';
 export { createMemoryStore } from './memory.mjs';
 export { openSqliteStore } from './sqlite.mjs';
 export { openSurrealKvStore } from './surrealkv.mjs';

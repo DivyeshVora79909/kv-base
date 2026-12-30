@@ -25,8 +25,9 @@ queue summaries to choose work across resources. Its global views live in
 memory and are rebuilt from durable roots. [Signed webhook events](docs/api.md#authenticated-webhook-inbox)
 use the same queue machinery.
 
-Start with a fresh format 6 namespace. Both durable stores use a new binary
-value format and reject older stores. You can [install another model or
+Use a catalog with representation version 7. Start in a fresh namespace
+when moving from format 6. [Index declarations](docs/api.md#structural-declarations-r1)
+can derive a signature from their complete participant mappings. You can [install another model or
 operation](docs/api.md#adding-a-model-or-operation) without rebuilding
 existing indexes. To add an ordering to populated data, preview
 `target.planBackfill(previousCatalog)` and run a checked

@@ -1,4 +1,4 @@
-import { assertJson, cloneData, fail } from './values.mjs';
+import { assertJson, cloneData, fail, fingerprint, freezeDeep } from './values.mjs';
 
 const invalid = message => fail('INVALID_CATALOG', message);
 const domains = new Set(['id', 'string', 'integer', 'boolean']);
@@ -100,6 +100,35 @@ function expandGroups(entries, binding) {
   });
 }
 
+// An opt-in declaration owns the complete set of contributing mappings.
+// Normalize only unordered collections. Both dimension arrays stay ordered.
+function handleSignature(model, spec) {
+  const rows = spec?.memberships;
+  if (!rows || typeof rows !== 'object' || Array.isArray(rows) || !Object.keys(rows).length ||
+      ['index', 'qualifier', 'participants', 'packGroup', 'orderings'].some(k => Object.hasOwn(spec, k)))
+    invalid('Expected an independent index and its participant memberships');
+  for (const mappings of Object.values(rows)) {
+    if (!Array.isArray(mappings) || !mappings.length) invalid('Expected a nonempty list of mappings per participant');
+    for (const row of mappings) {
+      if (!row || typeof row !== 'object' || Array.isArray(row) ||
+          ['index', 'view', 'orderings'].some(k => Object.hasOwn(row, k)) ||
+          (mappings.length > 1 && typeof row.slot !== 'string'))
+        invalid('Repeated contributions require stable slots and all mappings inherit the index');
+    }
+    mappings.sort((a, b) => a.slot < b.slot ? -1 : a.slot > b.slot ? 1 : 0);
+  }
+  const signature = [model, spec.partitionFields, spec.orderFields, fingerprint(['handle-1', model, spec])];
+  indexId(signature);
+  return signature;
+}
+
+/** Return a JSON declaration with a stable signature for queries and subscriptions. */
+export function defineIndex(model, definition) {
+  assertJson(definition);
+  const spec = cloneData(definition);
+  return freezeDeep({ ...spec, index: handleSignature(model, spec) });
+}
+
 /** Lower model-owned declarations once into the engine's compiled contracts.
  * The generated identifier retains both ordered arrays; it is not a public alias.
  */
@@ -110,6 +139,7 @@ export function lowerIndexes(definition) {
     invalid('Declare indexes on their model');
   declaration.contracts = Object.create(null);
   declaration.views = Object.create(null);
+  const handles = new Map();
   const allowedIndexKeys = [
     'version',
     'partitionFields',
@@ -124,9 +154,23 @@ export function lowerIndexes(definition) {
     'participants',
     'packGroup',
   ];
-  for (const [modelId, model] of Object.entries(declaration.models ?? {})) {
+  for (const [modelId, template] of Object.entries(declaration.models ?? {})) {
+    // A JS declaration may reuse a model or a mapping object. Lowering
+    // replaces index with view and must never rewrite a sibling template.
+    const model = declaration.models[modelId] = { ...template };
+    if (model.memberships !== undefined)
+      model.memberships = expandGroups(model.memberships, true).map(row => ({ ...row }));
     if (model.indexes === undefined) continue;
-    model.indexes = expandGroups(model.indexes, false);
+    model.indexes = expandGroups(model.indexes, false).map(entry => {
+      if (entry?.memberships === undefined) return entry;
+      const { index, ...spec } = entry;
+      const signature = handleSignature(modelId, spec);
+      const id = indexId(signature);
+      if (indexId(index) !== id) invalid('Index handle differs from its declaring model or mappings');
+      const { memberships, ...fields } = spec;
+      handles.set(id, { index, memberships });
+      return { ...fields, participants: Object.keys(memberships), qualifier: signature[3] };
+    });
     for (const spec of model.indexes) {
       if (
         !spec ||
@@ -224,13 +268,28 @@ export function lowerIndexes(definition) {
       };
     }
   }
+  // Expand into the same membership representation as hand-written slots.
+  // A short default slot is local to its model and checked for uniqueness.
+  const generated = new Set();
+  for (const id of [...handles.keys()].sort()) {
+    const { index, memberships } = handles.get(id);
+    for (const [name, rows] of Object.entries(memberships)) {
+      const model = declaration.models[name];
+      if (model.memberships === undefined) model.memberships = [];
+      for (const row of rows) {
+        const binding = { slot: '@' + index[3].slice(0, 16), ...row, index };
+        generated.add(binding);
+        model.memberships.push(binding);
+      }
+    }
+  }
   for (const [modelId, model] of Object.entries(declaration.models ?? {})) {
-    if (model.memberships !== undefined) model.memberships = expandGroups(model.memberships, true);
     for (const binding of model.memberships ?? []) {
       if (binding.index === undefined) invalid('Expected a structural index binding');
       if (binding.view !== undefined) invalid('Membership specifies two index identities');
       const id = indexId(binding.index);
       if (!indexes[id]) invalid('Unknown structural index declaration');
+      if (handles.has(id) && !generated.has(binding)) invalid('All contributions to a handle must be declared together');
       if (indexes[id].participants && !indexes[id].participants.includes(modelId))
         invalid(`Model ${modelId} is not an allowed participant of ${id}`);
       if (!Array.isArray(binding.order) || binding.order.length !== indexes[id].orderFields.length)
