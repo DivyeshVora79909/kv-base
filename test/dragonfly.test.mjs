@@ -1,0 +1,215 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { createDragonflyAdvisories, prepareCatalog, createMemoryStore, createEngine } from '../src/index.mjs';
+
+// One contribution per nonempty owner queue. Multiple owners can belong
+// to a single tenant, and the same resource can exist in two tenants.
+const index = ['Job', ['resource', 'owner'], ['created']];
+const catalog = prepareCatalog({
+  name: 'QueueExample', version: '1',
+  models: {
+    Job: {
+      schema: {
+        type: 'object', required: ['resource', 'state'], additionalProperties: false,
+        properties: { resource: { type: 'string' }, state: { enum: ['queued', 'done'] } },
+      },
+      indexes: [{
+        version: '1', origin: false, partitionFields: index[1], orderFields: index[2],
+        roles: { resource: 'id', owner: 'id', created: 'integer' },
+        inputs: { one: 'integer' }, aggregates: { jobs: { monoid: 'sum', input: 'one' } },
+      }],
+      memberships: [{
+        index, slot: 'waiting', when: { field: 'state', in: ['queued'] },
+        partition: [{ field: 'resource' }, { header: 'owner' }], order: [{ header: 'createdAt' }],
+        inputs: { one: { constant: '1' } }, onMissing: 'reject',
+      }],
+    },
+  },
+}, {
+  derivedIndexes: [{
+    id: 'ownerLoad', consistency: 'eventual', source: { kind: 'index', index },
+    partitionFields: ['tenant', 'resource'], orderFields: ['count', 'owner'],
+    roles: { tenant: 'id', resource: 'id', count: 'integer', owner: 'id' },
+    inputs: { jobs: 'integer' }, aggregates: { jobs: { monoid: 'sum', input: 'jobs' } },
+    projection: {
+      partition: [{ tenant: true }, { partition: 0 }],
+      order: [{ summary: 'size' }, { partition: 1 }],
+      inputs: { jobs: { summary: 'size' } },
+    },
+  }],
+});
+const put = id => ({
+  type: 'put', record: { owner: 'alice', id, tenant: 'A', model: 'Job', createdAt: '1',
+    data: { resource: 'mail', state: 'queued' } },
+});
+const socket = process.env.KV_BASE_DRAGONFLY_SOCKET;
+async function fixture(t) {
+  const store = createMemoryStore();
+  const engine = () => createEngine({ catalog, store, tenant: 'A' });
+  let client;
+  const values = new Map(), commands = [];
+  if (socket) {
+    const { createClient } = await import(process.env.KV_BASE_ADVISORY_CLIENT ?? '@redis/client');
+    client = createClient({ socket: { path: socket, reconnectStrategy: false } });
+    await client.connect();
+    t.after(() => client.close());
+  }
+  const connection = {
+    async sendCommand(args) {
+      commands.push(args);
+      if (client) return client.sendCommand(args);
+      const [op, key] = args;
+      if (op === 'GETRANGE') return values.get(key)?.slice(0, Number(args[3]) + 1) ?? '';
+      if (op === 'EVAL') {
+        const [, , , target, expected, value] = args;
+        if ((values.get(target) ?? '') !== expected) return 0;
+        values.set(target, value);
+        return 1;
+      }
+      if (op === 'DEL') return values.delete(key);
+      if (op === 'SET') return values.set(key, args[2]);
+      assert.fail('Unexpected cache operation ' + op);
+    },
+  };
+  let now = Date.now();
+  const settings = { client: connection, deployment: randomUUID(), clock: () => now, ttlMs: 5000, timeoutMs: 500 };
+  const host = options => createDragonflyAdvisories({ ...settings, ...options });
+  return { connection, host, commands, engine, advance: ms => { now += ms; } };
+}
+const load = (host, engine, refresh = false) =>
+  host.readPrediction(engine, 'ownerLoad', ['A', 'mail'], { refresh });
+
+test('a shared prediction is scoped, expires and falls back to the durable partition', async t => {
+  const f = await fixture(t);
+  const a = f.host(), b = f.host(), writer = f.engine(), reader = f.engine();
+  assert.equal((await load(a, writer)).aggregates.jobs, '0');
+  const zero = await load(b, reader);
+  assert.equal(zero.source, 'dragonfly');
+  assert.equal(zero.serverId, a.serverId);
+  const key = f.commands.at(-1)[1];
+  await writer.mutate([put('one')]);
+  await writer.derived.reconcileAll();
+  assert.equal((await load(b, reader)).aggregates.jobs, '0');
+  assert.equal((await reader.derived.readEstimate('ownerLoad', ['A', 'mail'])).estimated.aggregates.jobs, 1n);
+  assert.equal((await load(f.host({ deployment: randomUUID() }), reader)).aggregates.jobs, '1');
+  f.advance(5000);
+  assert.equal((await load(b, reader)).aggregates.jobs, '1');
+  assert.equal((await load(a, writer)).source, 'dragonfly');
+  assert.equal((await a.readPrediction(writer, 'ownerLoad', ['B', 'mail'])).aggregates.jobs, '0');
+  await f.connection.sendCommand(['DEL', key]);
+  assert.equal((await load(a, writer)).source, 'kv');
+  await f.connection.sendCommand(['SET', key, 'malformed']);
+  assert.equal((await load(b, reader)).aggregates.jobs, '1');
+  assert.equal((await load(a, writer)).source, 'dragonfly');
+  await writer.check({ projectionTenants: ['A'] });
+});
+
+test('a delayed refresh cannot replace a newer cache publication', { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const a = f.host({ client: {
+    async sendCommand(args) {
+      if (args[0] === 'EVAL') { entered.resolve(); await release.promise; }
+      return f.connection.sendCommand(args);
+    },
+  } });
+  const b = f.host(), writer = f.engine();
+  await load(b, writer);
+  const late = load(a, f.engine(), true);
+  try {
+    await entered.promise;
+    await writer.mutate([put('one')]);
+    await writer.derived.reconcileAll();
+    assert.equal((await load(b, writer, true)).aggregates.jobs, '1');
+  } finally {
+    release.resolve();
+    await late;
+  }
+  const latest = await load(b, writer);
+  assert.equal(latest.source, 'dragonfly');
+  assert.equal(latest.aggregates.jobs, '1');
+});
+
+test('presence publishes just the local observations and stale or invalid evidence is unknown', async t => {
+  const f = await fixture(t);
+  const a = f.host({ sampleSystem: () => ({ cpuAvailable: 0.55, memoryAvailable: 0.75, secret: 'exclude me' }) });
+  const b = f.host();
+  assert.notEqual(a.serverId, b.serverId);
+  assert.equal(await b.readPresence(a.serverId), null);
+  assert.equal(await a.publishPresence(), true);
+  const report = await b.readPresence(a.serverId);
+  assert.equal(report.cpuAvailable, 0.55);
+  assert.equal(report.memoryAvailable, 0.75);
+  assert.equal(JSON.stringify(f.commands).includes('exclude me'), false);
+  assert.equal(await b.readPresence(b.serverId), null);
+  f.advance(5000);
+  assert.equal(await b.readPresence(a.serverId), null);
+  assert.equal(await f.host({ sampleSystem: () => ({ cpuAvailable: 5, memoryAvailable: 0.1 }) }).publishPresence(), false);
+});
+
+test('unavailable cache bounds unresolved commands and never hides a durable read failure', { timeout: 2000 }, async t => {
+  const f = await fixture(t);
+  let calls = 0;
+  const a = f.host({ client: { sendCommand() { calls++; return new Promise(() => {}); } }, timeoutMs: 10, maxInFlight: 1 });
+  const e = f.engine();
+  await e.mutate([put('one')]);
+  await e.derived.reconcileAll();
+  for (let i = 0; i < 4; i++) assert.equal((await load(a, e)).aggregates.jobs, '1');
+  assert.equal(calls, 1);
+  assert.equal(await a.readPresence(a.serverId), null);
+  await assert.rejects(load(a, { ...e, derived: { ...e.derived, readEstimate: async () => { throw Error('KV offline'); } } }), /KV offline/);
+});
+
+test('only the declared metrics travel and the public report never inherits extra cache fields', async t => {
+  const f = await fixture(t);
+  const a = f.host();
+  const real = f.engine(), large = 9007199254740993123456789n;
+  const e = { ...real, derived: { ...real.derived, async readEstimate(...args) {
+    const snap = await real.derived.readEstimate(...args);
+    snap.estimated.aggregates.jobs = large;
+    return snap;
+  } } };
+  const original = await load(a, e);
+  assert.equal(original.aggregates.jobs, large.toString());
+  const [, , , key, , value] = f.commands.at(-1);
+  const injected = { ...JSON.parse(value), urgent: true, cpuAvailable: 1, source: 'kv' };
+  await f.connection.sendCommand(['SET', key, JSON.stringify(injected)]);
+  const next = await load(a, e);
+  assert.equal(next.aggregates.jobs, large.toString());
+  assert.equal(Object.hasOwn(next, 'urgent'), false);
+  assert.equal(Object.hasOwn(next, 'cpuAvailable'), false);
+  const tiny = f.host({ maxBytes: 16 });
+  assert.equal((await load(tiny, e)).source, 'kv');
+  assert.equal(f.commands.at(-1)[0], 'GETRANGE');
+  assert.equal(f.commands.at(-1)[3], '16');
+});
+
+test('an expired source observation is uncertain and is never published', async t => {
+  const f = await fixture(t);
+  const e = f.engine(), a = f.host();
+  const delayed = { ...e, derived: { ...e.derived, async readEstimate(...args) {
+    const result = await e.derived.readEstimate(...args);
+    f.advance(5000);
+    return result;
+  } } };
+  assert.equal((await load(a, delayed)).uncertain, true);
+  assert.equal(f.commands.some(([op]) => op === 'EVAL'), false);
+  assert.equal((await load(a, e)).source, 'kv');
+  assert.equal((await load(a, e)).source, 'dragonfly');
+});
+
+test('loss of cache never hides durable markers or permits a scope outside the eventual graph', async t => {
+  const f = await fixture(t);
+  const a = f.host({ client: { async sendCommand() { throw Error('cache offline'); } } });
+  const e = f.engine();
+  await e.mutate([put('one')]);
+  const report = await load(a, f.engine());
+  assert.equal(report.uncertain, true);
+  assert.equal(report.pendingCount, 1);
+  assert.equal(report.source, 'kv');
+  assert.equal((await e.derived.discoverDirty('ownerLoad')).length, 1);
+  await assert.rejects(a.readPrediction(e, 'missing'), { code: 'INVALID_ADVISORY' });
+  await assert.rejects(a.readPrediction(e, 'ownerLoad', ['A']), { code: 'INVALID_VALUE' });
+  assert.equal(await a.readPresence(a.serverId), null);
+});

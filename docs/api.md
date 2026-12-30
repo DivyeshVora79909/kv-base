@@ -1972,6 +1972,54 @@ disabled use `runtime.drainWebhooks(provider,{maxJobs})` or
 The service rejects generic writable target models. See the
 [HTTP and restart tests](../test/webhooks.test.mjs).
 
+### Optional shared predictions and host presence
+
+A trusted host can share observations with Dragonfly. Supply a dedicated,
+connected, text-mode Redis-compatible client with `sendCommand(string[])`.
+The operator owns connection limits, authentication, TLS, disconnect handling
+and shutdown. Choose a deployment identifier unique to the store and change
+it after a restore. Keep this interface private to trusted workers.
+
+```js
+const hints = createDragonflyAdvisories({
+  client, deployment: 'shop-production-incarnation-7',
+  ttlMs: 15000, timeoutMs: 100, maxInFlight: 16, maxBytes: 65536,
+  sampleSystem, // optional synchronous local CPU and memory fractions
+});
+await hints.start(); // publishes this process's presence, then renews every TTL / 3
+const report = await hints.readPrediction(engine, 'ownerLoad', ['shop', 'mail']);
+const publisher = await hints.readPresence(report.serverId);
+// A local wake or a periodic observer can request a fresh KV snapshot.
+await hints.readPrediction(engine, 'ownerLoad', ['shop', 'mail'], { refresh: true });
+hints.stop(); // stops renewal. Already published information expires by TTL.
+```
+
+Each instance owns an ephemeral server ID. `publishPresence()` also works
+without a timer. The default observations use OS CPU counter deltas and
+free memory divided by total memory. Supply container-aware measurements
+when host-wide readings are unsuitable. Missing or expired presence returns
+`null`. Only CPU and memory fractions are published. Supply the host's own
+`sampleSystem` to the scheduler for local gates.
+
+Predictions cover catalog-declared eventual partitions. Keys include the
+deployment, catalog identity, derived namespace, index ID and typed partition.
+Reports contain `source` (`dragonfly` or `kv`), `serverId`, `observedAt`,
+`expiresAt`, estimated `size` and `aggregates`, `pendingCount` and `uncertain`.
+Times are UTC milliseconds. BigInt values travel as decimal strings.
+Uncertainty describes the observation when made. Even a fresh zero may
+already be stale. Clock skew and eviction can affect these hints.
+
+A miss, timeout or forced refresh calls `derived.readEstimate`. Errors from
+the KV propagate. Cache reads use bounded `GETRANGE`. A single-key `EVAL`
+replaces only the bytes seen before refresh and sets an expiry. A slow
+reader therefore cannot overwrite an intervening different report. Eviction
+can erase the comparison history. Outstanding timed-out cache commands
+count toward the concurrency limit until they actually settle. Configure
+the client to bound retries and offline queues. No storage transaction,
+claim or lease depends on this connection. The caller chooses which
+partitions to share. Keep durable discovery and the local dispatch checks
+running independently of the reports.
+
 ## Linux runtime, recovery and release (D5)
 
 The [deployment guide](deployment.md) owns operator recipes. `readDeployment(path)`

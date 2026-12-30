@@ -1,0 +1,150 @@
+import { randomUUID } from 'node:crypto';
+import { cpus, freemem, totalmem } from 'node:os';
+import { decodeDomain, fail, fingerprint } from './values.mjs';
+
+// A refresh compares the exact bytes it observed before reading the KV.
+// A second publisher may have finished in the meantime. Only one cache key
+// participates and no cache operation belongs to a business transaction.
+const replace = `local old = redis.call('GET', KEYS[1]) or ''
+if old ~= ARGV[1] then return 0 end
+redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
+return 1`;
+const natural = n => Number.isSafeInteger(n) && n >= 0;
+const fraction = n => Number.isFinite(n) && n >= 0 && n <= 1;
+const metrics = x => fraction(x?.cpuAvailable) && fraction(x?.memoryAvailable);
+const invalid = () => fail('INVALID_ADVISORY', 'Invalid cache configuration or advisory scope');
+
+function cpuCounters() {
+  let total = 0, idle = 0;
+  for (const { times } of cpus()) {
+    idle += times.idle;
+    total += times.idle + times.user + times.nice + times.sys + times.irq;
+  }
+  return { total, idle };
+}
+
+/** Optional operator channel. The caller owns the Dragonfly connection.
+ * Freshness is an observation age, never proof of a complete queue or lease.
+ */
+export function createDragonflyAdvisories({
+  client, deployment, clock = Date.now, sampleSystem,
+  ttlMs = 15000, timeoutMs = 100, maxInFlight = 16, maxBytes = 65536,
+} = {}) {
+  if (typeof client?.sendCommand !== 'function' || typeof clock !== 'function' ||
+      typeof deployment !== 'string' || !deployment ||
+      (sampleSystem !== undefined && typeof sampleSystem !== 'function') ||
+      ![ttlMs, timeoutMs, maxInFlight, maxBytes].every(n => natural(n) && n > 0 && n <= 2147483647))
+    invalid();
+
+  const serverId = randomUUID(), prefix = 'kv-base:advice:1:' + fingerprint(deployment) + ':';
+  const presenceKey = id => prefix + 'host:' + fingerprint(decodeDomain('id', id));
+  let previous = sampleSystem ? null : cpuCounters();
+  let pending = 0, timer;
+  const now = () => {
+    const n = clock();
+    if (!natural(n) || !natural(n + ttlMs)) invalid();
+    return n;
+  };
+  function sample() {
+    if (sampleSystem) return sampleSystem();
+    const current = cpuCounters();
+    const cpuAvailable = (current.idle - previous.idle) / (current.total - previous.total);
+    previous = current;
+    return { cpuAvailable, memoryAvailable: freemem() / totalmem() };
+  }
+
+  // Keep timed-out commands counted until their actual settlement. An
+  // unreachable server cannot leave an unlimited trail of pending promises.
+  async function command(args) {
+    if (pending >= maxInFlight) return;
+    pending++;
+    let deadline;
+    const request = Promise.resolve().then(() => client.sendCommand(args))
+      .catch(() => undefined).finally(() => { pending--; });
+    try {
+      return await Promise.race([request, new Promise(resolve => { deadline = setTimeout(resolve, timeoutMs); })]);
+    } finally { clearTimeout(deadline); }
+  }
+
+  async function fetch(key) {
+    // GETRANGE's last offset is inclusive. One byte of lookahead detects
+    // oversized values without reading an unbounded cache entry.
+    const raw = await command(['GETRANGE', key, '0', String(maxBytes)]);
+    if (typeof raw !== 'string' || Buffer.byteLength(raw) > maxBytes) return {};
+    if (raw) {
+      try {
+        const data = JSON.parse(raw), current = now();
+        if (data?.key === key && typeof data.serverId === 'string' && data.serverId &&
+            natural(data.observedAt) && data.observedAt <= current &&
+            natural(data.expiresAt) && current < Math.min(data.expiresAt, data.observedAt + ttlMs))
+          return { raw, data };
+      } catch { /* malformed observations fall back to the source */ }
+    }
+    return { raw };
+  }
+  async function publish(raw, data) {
+    const remaining = data.expiresAt - now();
+    if (raw === undefined || remaining <= 0) return false;
+    const value = JSON.stringify(data);
+    if (Buffer.byteLength(value) > maxBytes) return false;
+    return (await command(['EVAL', replace, '1', data.key, raw, value, String(remaining)])) === 1;
+  }
+
+  async function publishPresence() {
+    const key = presenceKey(serverId);
+    const { raw } = await fetch(key);
+    const observedAt = now(), system = sample();
+    if (!metrics(system)) return false;
+    const { cpuAvailable, memoryAvailable } = system;
+    return publish(raw, { key, serverId, observedAt, expiresAt: observedAt + ttlMs, cpuAvailable, memoryAvailable });
+  }
+  async function readPresence(id) {
+    const { data } = await fetch(presenceKey(id));
+    if (data?.serverId !== id || !metrics(data)) return null;
+    const { observedAt, expiresAt, cpuAvailable, memoryAvailable } = data;
+    return { serverId: id, observedAt, expiresAt, cpuAvailable, memoryAvailable };
+  }
+  function start() {
+    if (timer) return;
+    const beat = () => publishPresence().catch(() => false);
+    timer = setInterval(beat, Math.max(1, Math.floor(ttlMs / 3)));
+    timer.unref();
+    return beat();
+  }
+  function stop() {
+    clearInterval(timer);
+    timer = undefined;
+  }
+
+  async function readPrediction(engine, id, partition = [], { refresh = false } = {}) {
+    const { catalog, derived } = engine;
+    const spec = derived?.specs?.[id];
+    if (!catalog?.derivedDefinitions?.length || spec?.consistency !== 'eventual' || typeof refresh !== 'boolean')
+      invalid();
+    const tuple = decodeDomain(spec.contract.partition, partition);
+    const key = prefix + 'estimate:' + fingerprint([catalog.identity, derived.namespace, id, tuple]);
+    const { raw, data } = await fetch(key);
+    const fields = Object.keys(spec.contract.aggregates);
+    if (!refresh && data && natural(data.size) && natural(data.pendingCount) &&
+        typeof data.uncertain === 'boolean' && data.aggregates && typeof data.aggregates === 'object' &&
+        !Array.isArray(data.aggregates) && Object.keys(data.aggregates).length === fields.length &&
+        fields.every(name => Object.hasOwn(data.aggregates, name))) {
+      const { serverId, observedAt, expiresAt, size, pendingCount, uncertain, aggregates } = data;
+      return { serverId, observedAt, expiresAt, size, pendingCount, uncertain, aggregates, source: 'dragonfly' };
+    }
+    const observedAt = now();
+    const result = await derived.readEstimate(id, tuple);
+    // Keep the public report JSON-compatible, including exact large integers.
+    const aggregates = JSON.parse(JSON.stringify(result.estimated.aggregates,
+      (_, v) => typeof v === 'bigint' ? String(v) : v));
+    const prediction = {
+      serverId, observedAt, expiresAt: observedAt + ttlMs, aggregates,
+      size: result.estimated.size, pendingCount: result.pendingCount,
+      uncertain: !result.hydrated || result.uncertain || !result.unknownDirtyBounded,
+    };
+    await publish(raw, { key, ...prediction });
+    if (now() >= prediction.expiresAt) prediction.uncertain = true;
+    return { ...prediction, source: 'kv' };
+  }
+  return Object.freeze({ serverId, publishPresence, readPresence, readPrediction, start, stop });
+}

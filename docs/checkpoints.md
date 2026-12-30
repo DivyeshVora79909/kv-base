@@ -1,5 +1,23 @@
 # Checkpoints and acceptance gates
 
+## Shared advisory observations, 2026-12-30 UTC
+
+The native suite at `0c28696620143c1aad7509c97ffe476991a0b74f` passed 1052
+tests without skips. On the new code `node --test test/dragonfly.test.mjs`
+passed seven tests on Node v24.22.1 with an in-memory client and again with
+Dragonfly 2.2.1 on a disposable Unix socket. For a live run, set
+`KV_BASE_DRAGONFLY_SOCKET` and `KV_BASE_ADVISORY_CLIENT` (absolute path to
+the operator-installed @redis/client module, tested with 5.12.5). Use a
+disposable instance. No application dependency was added.
+
+In a separate local trial two worker processes saw a cached zero, rediscovered
+one due job, and refused it at low CPU availability. After capacity returned,
+the two claims staged against FoundationDB 7.3.81. One committed and made a
+simulated send. The second conflicted without sending. With both clients
+disconnected, another job completed. The final audit found two attempts,
+two facts and no remaining projected work. One machine, fixed clocks,
+forced interleaving and a simulated transport limit this observation.
+
 ## Independent workers and dispatch deadlines, 2026-12-30 UTC
 
 The installed package at `7808e535146943f762fe1f922bd076f2c46d1329` passed
