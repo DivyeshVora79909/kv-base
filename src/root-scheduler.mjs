@@ -57,6 +57,7 @@ function subscription({
   index,
   partition,
   resource,
+  lane = 'execution',
   run,
   priority = 0,
   due = 'nextDue',
@@ -68,6 +69,7 @@ function subscription({
     (header === undefined && typeof engine?.subscribeIndex !== 'function') ||
     typeof engine?.read !== 'function' ||
     typeof run !== 'function' ||
+    (lane !== 'execution' && lane !== 'webhook') ||
     !Number.isSafeInteger(priority) ||
     (maxWorkers !== undefined && !positive(maxWorkers))
   )
@@ -85,6 +87,7 @@ function subscription({
     header,
     index: signature,
     resource,
+    lane,
     run,
     priority: BigInt(priority),
     due,
@@ -129,6 +132,8 @@ export function createRootScheduler({
   admitWhen,
 } = {}) {
   checkHostBudget(hostBudget);
+  const supports = lane => !hostBudget || hostBudget.supports(lane);
+  const supportsJobs = supports('execution'), supportsHooks = supports('webhook');
   const hostConditions = admission(admitWhen);
   if (
     !Array.isArray(subscriptions) ||
@@ -235,6 +240,7 @@ export function createRootScheduler({
     const added = [];
     try {
       for (const group of entries) {
+        if (!supports(group.lane)) continue;
         if (groups.has(group.id)) invalid();
         if (!group.sparse) watch(group);
         group.source = String(++sequence);
@@ -264,6 +270,7 @@ export function createRootScheduler({
         old.sparse !== group.sparse ||
         old.priority !== group.priority ||
         old.resource !== group.resource ||
+        old.lane !== group.lane ||
         old.maxWorkers !== group.maxWorkers ||
         !isDeepStrictEqual(old.admitWhen, group.admitWhen) ||
         old.due !== group.due)
@@ -284,6 +291,7 @@ export function createRootScheduler({
       ids.add(id);
       if (pass?.newer.has(id)) continue;
       const old = match(candidate);
+      if (!supports(candidate.lane)) continue;
       if (pass && old?.seen === pass.id) invalid();
       const group = old ?? candidate;
       if (!old) additions.push(group);
@@ -435,7 +443,8 @@ export function createRootScheduler({
   function notify(entry) {
     if (closed) return;
     const hint = { ...entry, [scannedRoot]: null },
-      id = subscription(hint).id;
+      { id, lane } = subscription(hint);
+    if (!supports(lane)) return;
     maintenance.supersede(id);
     notices.set(id, hint);
     wake();
@@ -470,7 +479,7 @@ export function createRootScheduler({
       }
     }
     if (buffer.length) await apply(buffer, true);
-    if (!discover || closed) return;
+    if (!discover || closed || (!supportsJobs && !supportsHooks)) return;
     const source = await discover({ signal, batchSize: reconcileBatchSize });
     for await (const { entries, tenants, failures = [] } of discoveryBatches(
       source,
@@ -540,7 +549,7 @@ export function createRootScheduler({
     group.retryAt = now() + (BigInt(retryMs) << BigInt(step));
   }
   function launch(group, jobs, workerIndex = 0, offset = 0) {
-    const release = hostBudget?.tryAcquire('execution');
+    const release = hostBudget?.tryAcquire(group.lane);
     if (hostBudget && !release) return;
     reserved += jobs;
     const outcome = { tenant: group.engine.tenant, resource: group.resource };
@@ -604,17 +613,19 @@ export function createRootScheduler({
   async function admit({ maxJobs = 100, resource = '' } = {}, automatic = false) {
     if (!positive(maxJobs)) invalid();
     await refresh();
-    if (hostBudget?.available('execution') === 0) return { tasks: [] };
+    const room = hostBudget?.workerLimits();
+    if (room?.total === 0) return { tasks: [] };
     const current = now(),
       info = await summary(resource);
     if (info.wake === null || info.wake > current || active.size >= concurrency) return { tasks: [] };
     const system = sampleSystem && (executionController || reactiveTriggers || hostConditions || gated)
       ? { ...sampleSystem() } : {};
     if (!permits(hostConditions, system, current)) return { tasks: [] };
-    const slots = Math.min(maxJobs, concurrency - active.size);
+    const slots = Math.min(maxJobs, concurrency - active.size, room?.total ?? Infinity);
     // Look past blocked heads without scanning the entire ready set. Defer
     // rejected groups on the existing wake ordering so later pages progress.
-    const lookahead = gated ? Math.min(reconcileBatchSize, 64) : 0;
+    const limited = room && ((supportsJobs && room.execution < slots) || (supportsHooks && room.webhook < slots));
+    const lookahead = gated || limited ? Math.min(reconcileBatchSize, 64) : 0;
     const page = await indexes.eligible(resource, current,
       Math.min(info.groups, activePerGroup.size + slots + lookahead));
     const groupCap = group => group.maxWorkers ?? maxWorkersPerGroup;
@@ -630,7 +641,7 @@ export function createRootScheduler({
         const group = page[cursor++];
         if ((activePerGroup.get(group.id) ?? 0) >= groupCap(group) || dirty.has(group) || notices.has(group.id)) continue;
         if (startRank.has(group.id) && BigInt(startRank.get(group.id)) >= group.row.contributions.count) continue;
-        if (!permits(group.admitWhen, system, current)) {
+        if (room?.[group.lane] === 0 || !permits(group.admitWhen, system, current)) {
           group.retryAt = current + BigInt(retryMs);
           mark(group);
           continue;
@@ -644,6 +655,8 @@ export function createRootScheduler({
         // The total may include future jobs. If this host already reserved
         // the whole due prefix, fill the slot from the rest of this page.
         if (startRank.has(group.id) && startRank.get(group.id) >= count) continue;
+        if (room?.[group.lane] === 0) continue;
+        if (room && count) room[group.lane]--;
         counts.set(group, count);
         if (ordered) due += BigInt(count);
         else unordered++;
@@ -695,16 +708,24 @@ export function createRootScheduler({
       limit = Math.min(limit, Number((remaining + target - 1n) / target));
     }
     // Other schedulers and repairs may have started during the queue reads.
-    if (hostBudget) limit = Math.min(limit, hostBudget.available('execution'));
+    const remainingSlots = hostBudget?.workerLimits();
+    if (remainingSlots) limit = Math.min(limit, remainingSlots.total);
     if (closed || !limit) return { tasks: [] };
-    const ready = selected.filter(g => !dirty.has(g) && !notices.has(g.id) && counts.get(g) > 0);
+    const ready = selected.filter(g => remainingSlots?.[g.lane] !== 0 &&
+      !dirty.has(g) && !notices.has(g.id) && counts.get(g) > 0);
     // Distribute up to `limit` worker slots across ready groups; respect per-group
     // `maxWorkers` (so handlers that cannot run concurrently stay at 1 even when
     // the global `maxWorkersPerGroup` is higher).
     const assignments = [];
     const anyParallel = ready.some(g => groupCap(g) > 1);
     if (!anyParallel) {
-      const picked = ready.slice(0, limit);
+      const picked = [];
+      for (const group of ready) {
+        if (remainingSlots?.[group.lane] === 0) continue;
+        if (remainingSlots) remainingSlots[group.lane]--;
+        picked.push(group);
+        if (picked.length === limit) break;
+      }
       const shares = automatic ? Math.min(concurrency - active.size, available) : picked.length;
       picked.forEach((group, i) => {
         const share = Math.floor(available / shares) + (i < available % shares ? 1 : 0);
@@ -723,7 +744,8 @@ export function createRootScheduler({
           const cap = groupCap(group);
           const running = (activePerGroup.get(group.id) ?? 0) + (assignedPerGroup.get(group.id) ?? 0);
           const remaining = jobsLeft.get(group.id) ?? 0;
-          if (running >= cap || remaining <= 0) continue;
+          if (running >= cap || remaining <= 0 || remainingSlots?.[group.lane] === 0) continue;
+          if (remainingSlots) remainingSlots[group.lane]--;
           const perWorker = jobsPerWorker ?? Math.max(1, Math.ceil(remaining / Math.min(slotsLeft, cap - running)));
           const take = Math.min(perWorker, remaining, budgetLeft);
           const workerIndex = assignedPerGroup.get(group.id) ?? 0;
@@ -845,12 +867,13 @@ export function createRootScheduler({
       if (hint) return { ...hint, [scannedRoot]: header };
       const group = groups.get(id);
       if (!group?.sparse) return;
-      const { engine, index, scope, resource, due, priority, maxWorkers, admitWhen, run } = group;
+      const { engine, index, scope, resource, lane, due, priority, maxWorkers, admitWhen, run } = group;
       return {
         engine,
         index,
         partition: scope.partition,
         resource,
+        lane,
         due,
         priority: Number(priority),
         ...(maxWorkers !== undefined ? { maxWorkers } : {}),

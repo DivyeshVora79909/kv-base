@@ -5,7 +5,7 @@ import { createHmac, generateKeyPairSync, sign as signBytes, verify as verifyByt
 import { mkdtemp,rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createEngine, createService, createRootScheduler, prepareCatalog, openSqliteStore, webhookModel, createWebhookInbox } from '../src/index.mjs';
+import { createHostBudget, createEngine, createService, createRootScheduler, prepareCatalog, openSqliteStore, webhookModel, createWebhookInbox } from '../src/index.mjs';
 import { sourceKey,sourcePrefix } from '../src/keys.mjs';
 
 const provider='gateway', tenant='t', key=Buffer.alloc(32,7);
@@ -173,4 +173,19 @@ test('an asymmetric provider can bind headers and tenant, omit sequence and appl
   assert.deepEqual((await inbox.drain('gateway')).outcomes,[]);
   // Queue occurrence is removed; 2 authoritative WebhookStateEvent history occurrences (pending -> applied) remain.
   assert.equal((await f.engine.check()).occurrences,2);
+});
+
+test('built-in inbox uses the webhook reservation and respects an execution-only host', async t => {
+  const f = await setup(t);
+  await f.post(event('1'));
+  for (const lane of ['execution', 'webhook']) {
+    const hostBudget = createHostBudget({ slots: 1, lanes: { [lane]: 1 } });
+    const s = createRootScheduler({ subscriptions: f.inbox.subscriptions(), hostBudget, clock: () => 100 });
+    try {
+      const sent = await s.dispatch();
+      assert.equal(sent.length, lane === 'webhook' ? 1 : 0);
+      assert.equal(f.runs, sent.length);
+    } finally { await s.stop(); }
+  }
+  await f.engine.check();
 });

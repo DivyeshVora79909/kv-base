@@ -2408,6 +2408,31 @@ are measured local observations, not a general capacity or heap guarantee.
   `hostBudget.tryAcquire('execution')` or `hostBudget.tryAcquire('repair')`, skip work
   on `undefined` and call the returned release function in a `finally` block.
 
+  To reserve independent webhook capacity, use `lanes` in place of the
+  two reserve options. Each number reserves worker calls on this host.
+  The unreserved slots remain available to all three lanes.
+
+  ```js
+  const shared = createHostBudget({ slots: 6, lanes: { repair: 1, execution: 2, webhook: 1 } })
+  const inboxOnly = createHostBudget({ slots: 4, lanes: { webhook: 4 } })
+  ```
+
+  The first host shares two spare slots. On the second host only webhook
+  workers can run. The built-in inbox sets `lane: 'webhook'`. Trusted
+  subscriptions otherwise default to `lane: 'execution'`. Without `lanes`,
+  both draw from the original execution pool. Independent reservations
+  protect slots from other lanes. Lower scheduler concurrency, priority,
+  admission conditions and job budgets still affect which jobs run.
+
+  `supports(lane)` reports whether the host can ever run that lane.
+  `available(lane)` reports current capacity. For a mixed wave, also
+  respect `workerLimits().total` because the individual ceilings overlap.
+  Queue summaries and listeners omit permanently disabled lanes. A
+  repair-only scheduler skips worker discovery. A mixed directory scan
+  can still encounter disabled roots. A host without repair capacity
+  leaves automatic marker processing off. Keep a capable host running
+  for every required lane. Direct drains remain privileged manual calls.
+
 - **Authoritative server-controlled state resources (`defineStateMachine`)**:
   Compiles either a single state-event model (`mode: 'single'`) or separate per-state participant
   models (`mode: 'per-state'`) onto a shared chronological AVL with transition validation,

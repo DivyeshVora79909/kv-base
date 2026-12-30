@@ -266,6 +266,7 @@ export function createTenantHost({
       if (
         !actual ||
         actual.resource !== group.resource ||
+        (actual.lane ?? 'execution') !== group.lane ||
         (actual.due ?? 'nextDue') !== group.due ||
         actual.maxWorkers !== group.maxWorkers ||
         !isDeepStrictEqual(actual.admitWhen, group.admitWhen) ||
@@ -283,8 +284,9 @@ export function createTenantHost({
     routes.set(runtime, { byRoot, unsubscribe, users: 0 });
     const key = (index, partition) => rootKey(catalog, { tenant: runtime.tenant, index, partition });
     for (const entry of runtime.subscriptions) {
+      if (scheduling.hostBudget && !scheduling.hostBudget.supports(entry.lane ?? 'execution')) continue;
       const signature = canonical(entry.index);
-      const { index, partition, resource, priority, due, maxWorkers, admitWhen } = entry;
+      const { index, partition, resource, lane, priority, due, maxWorkers, admitWhen } = entry;
       byRoot.set(key(index, partition), {
         actual: entry,
         route: {
@@ -292,6 +294,7 @@ export function createTenantHost({
           index,
           partition,
           resource,
+          lane,
           priority,
           due,
           ...(maxWorkers !== undefined ? { maxWorkers } : {}),

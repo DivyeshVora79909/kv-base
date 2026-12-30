@@ -15,19 +15,59 @@ export function checkHostBudget(budget) {
   if (budget !== undefined && !hostBudgets.has(budget)) invalid('Expected a shared host budget');
 }
 
-export function createHostBudget({ slots, repairReserve = 0, executionReserve = 0 } = {}) {
-  if (![slots, repairReserve, executionReserve].every(Number.isSafeInteger) ||
-      slots < 1 || repairReserve < 0 || executionReserve < 0 ||
-      repairReserve >= slots || executionReserve >= slots || repairReserve + executionReserve > slots)
-    invalid('Invalid host slot count or reservations');
-  const active = { repair: 0, execution: 0 };
-  function available(kind) {
-    if (kind === 'repair') return slots - active.repair - Math.max(executionReserve, active.execution);
-    if (kind === 'execution') return slots - active.execution - Math.max(repairReserve, active.repair);
-    invalid('Unknown host budget operation');
+export function createHostBudget({ slots, repairReserve, executionReserve, lanes, ...unknown } = {}) {
+  const split = lanes !== undefined;
+  if (Reflect.ownKeys(unknown).length || !Number.isSafeInteger(slots) || slots < 1)
+    invalid('Invalid host slot count or option');
+  if (split) {
+    if (repairReserve !== undefined || executionReserve !== undefined || !lanes ||
+        typeof lanes !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(lanes)))
+      invalid('Expected lane reservations without separate reserve options');
+    for (const key of Reflect.ownKeys(lanes)) {
+      const d = Object.getOwnPropertyDescriptor(lanes, key);
+      if (!['execution', 'webhook', 'repair'].includes(key) || !d.enumerable || !Object.hasOwn(d, 'value'))
+        invalid('Invalid host lane');
+    }
+  }
+  const reserve = split
+    ? { execution: 0, webhook: 0, repair: 0, ...lanes }
+    : {
+        execution: executionReserve === undefined ? 0 : executionReserve,
+        repair: repairReserve === undefined ? 0 : repairReserve,
+      };
+  let free = slots;
+  for (const n of Object.values(reserve)) {
+    if (!Number.isSafeInteger(n) || n < 0 || n > free || (!split && n === slots))
+      invalid('Invalid host slot count or reservations');
+    free -= n;
+  }
+  const active = split ? { repair: 0, execution: 0, webhook: 0 } : { repair: 0, execution: 0 };
+  const kinds = Object.keys(active);
+  // The two-lane API treats webhook calls as ordinary execution.
+  function lane(kind) {
+    if (kind === 'webhook' && !split) return 'execution';
+    if (!kinds.includes(kind)) invalid('Unknown host budget operation');
+    return kind;
+  }
+  function supports(kind) {
+    return reserve[lane(kind)] + free > 0;
+  }
+  function capacity(kind) {
+    let remaining = slots - active[kind];
+    for (const other of kinds)
+      if (other !== kind) remaining -= Math.max(reserve[other], active[other]);
+    return remaining;
+  }
+  const available = kind => capacity(lane(kind));
+  // Free slots can be used by either worker lane. Never add the two
+  // individual ceilings when sizing a simultaneous wave.
+  function workerLimits() {
+    const total = slots - Math.max(reserve.repair, active.repair) - active.execution - (active.webhook ?? 0);
+    return { total, execution: available('execution'), webhook: available('webhook') };
   }
   function tryAcquire(kind) {
-    if (available(kind) <= 0) return;
+    kind = lane(kind);
+    if (capacity(kind) <= 0) return;
     active[kind]++;
     let held = true;
     return () => {
@@ -35,7 +75,7 @@ export function createHostBudget({ slots, repairReserve = 0, executionReserve = 
       held = false;
     };
   }
-  const budget = Object.freeze({ available, tryAcquire, state: () => ({ slots, ...active }) });
+  const budget = Object.freeze({ supports, available, workerLimits, tryAcquire, state: () => ({ slots, ...active }) });
   hostBudgets.add(budget);
   return budget;
 }

@@ -1109,6 +1109,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
       invalid('Reconciliation interval must be a positive timer delay');
     checkHostBudget(hostBudget);
     reconcilerConfig = { hostBudget, controller, estimators, policies, intervalMs, sampleSystem, onError };
+    if (hostBudget && !hostBudget.supports('repair')) return stopReconciler;
     reconcilerActive = true;
     scheduleReconciler(intervalMs);
     return stopReconciler;

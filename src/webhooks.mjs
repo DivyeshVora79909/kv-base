@@ -224,7 +224,7 @@ export function createWebhookInbox({ engine, providers, clock = Date.now, checkF
     if (!handlers.has(provider) || !Number.isSafeInteger(maxJobs) || maxJobs < 1) invalid();
     return worker.drain({ partition: [provider, 'pending'], maxJobs: Math.min(128, maxJobs) });
   }
-  const { subscriptions } = worker;
+  const subscriptions = () => worker.subscriptions().map(entry => ({ ...entry, lane: 'webhook' }));
   return Object.freeze({
     receive,
     drain,

@@ -323,3 +323,29 @@ test('warm invertible estimates replace one contribution without folding its nei
   e.reset();
   assert.equal(e.estimate().estimated.aggregates.total, 0n);
 });
+
+test('explicit lanes allow a dedicated host and share only unreserved capacity', () => {
+  for (const lanes of [{ bogus: 0 }, { repair: -1 }, { execution: 0.1 }, { webhook: 4, execution: 1 }, null, []])
+    assert.throws(() => createHostBudget({ slots: 4, lanes }), { code: 'INVALID_CONTROLLER' });
+  assert.throws(() => createHostBudget({ slots: 4, lanes: {}, repairReserve: 1 }), { code: 'INVALID_CONTROLLER' });
+  for (const lane of ['repair', 'execution', 'webhook']) {
+    const budget = createHostBudget({ slots: 2, lanes: { [lane]: 2 } });
+    for (const other of ['repair', 'execution', 'webhook'])
+      if (other !== lane) assert.equal(budget.tryAcquire(other), undefined);
+    const a = budget.tryAcquire(lane), b = budget.tryAcquire(lane);
+    assert.equal(budget.tryAcquire(lane), undefined);
+    a(); a(); b();
+    assert.equal(budget.available(lane), 2);
+  }
+  const lanes = { execution: 1, repair: 1, webhook: 1 };
+  const pool = createHostBudget({ slots: 4, lanes });
+  lanes.webhook = 0;
+  const a = pool.tryAcquire('execution'), b = pool.tryAcquire('execution');
+  assert.equal(pool.available('execution'), 0);
+  assert.equal(pool.available('webhook'), 1);
+  const c = pool.tryAcquire('repair'), d = pool.tryAcquire('webhook');
+  assert.deepEqual(pool.state(), { slots: 4, execution: 2, repair: 1, webhook: 1 });
+  assert.equal(pool.tryAcquire('repair'), undefined);
+  c(); b(); a(); d();
+  assert.equal(pool.available('webhook'), 2);
+});

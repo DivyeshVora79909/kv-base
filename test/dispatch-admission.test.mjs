@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createEngine, createMemoryStore, createReactiveTriggers, createRootScheduler, defineQueue, prepareCatalog } from '../src/index.mjs';
+import { createEngine, createHostBudget, createMemoryStore, createReactiveTriggers, createRootScheduler, defineQueue, prepareCatalog } from '../src/index.mjs';
 
 async function queues(rows) {
   const queue = defineQueue({ model: 'Task', group: 'group', states: ['pending'] });
@@ -282,4 +282,70 @@ test('integrated triggers use the exact admission clock and host readings once',
   t.after(scheduler.stop);
   await scheduler.dispatch();
   assert.deepEqual({ samples, fired, observed }, { samples: 1, fired: 1, observed: now });
+});
+
+test('webhook capacity stays available behind higher-ranked jobs and parallel waves', async t => {
+  const { queue, engine } = await queues([['a','a'], ['aa','a'], ['b','b'], ['c','c'], ['cc','c']]);
+  const calls = [];
+  const hostBudget = createHostBudget({ slots: 3, lanes: { webhook: 1, execution: 1, repair: 1 } });
+  const subscriptions = queue.subscriptions(engine, ['a', 'b', 'c'], async ({ partition }) => {
+    calls.push([partition[0], hostBudget.state()]);
+    return { outcomes: [1] };
+  }).map(e => ({ ...e, priority: e.resource.charCodeAt(0), lane: e.resource === 'c' ? 'webhook' : 'execution' }));
+  assert.throws(() => createRootScheduler({ subscriptions: [{ ...subscriptions[0], lane: 'repair' }] }),
+    { code: 'INVALID_SCHEDULE' });
+  const scheduler = createRootScheduler({
+    clock: () => 1, subscriptions, hostBudget, maxWorkersPerGroup: 2, concurrency: 2, jobsPerWorker: 1,
+  });
+  t.after(scheduler.stop);
+  await scheduler.dispatch({ maxJobs: 2 });
+  assert.deepEqual(calls.map(([name]) => name), ['a', 'c']);
+  for (const [, state] of calls) assert.deepEqual(state, { slots: 3, repair: 0, execution: 1, webhook: 1 });
+  const hold = hostBudget.tryAcquire('execution');
+  calls.length = 0;
+  await scheduler.dispatch({ maxJobs: 2 });
+  assert.deepEqual(calls.map(([name]) => name), ['c']);
+  hold();
+  assert.deepEqual(hostBudget.state(), { slots: 3, repair: 0, execution: 0, webhook: 0 });
+});
+
+test('a dedicated webhook host skips unrelated priority heads within the bounded page', async t => {
+  const { queue, engine } = await queues([['a','a'], ['b','b'], ['c','c']]);
+  const calls = [];
+  const hostBudget = createHostBudget({ slots: 1, lanes: { webhook: 1 } });
+  const subscriptions = queue.subscriptions(engine, ['a', 'b', 'c'], async ({ partition }) => {
+    calls.push(partition[0]);
+    return { outcomes: [true] };
+  }).map(e => ({ ...e, priority: e.resource.charCodeAt(0), lane: e.resource === 'c' ? 'webhook' : 'execution' }));
+  const scheduler = createRootScheduler({
+    clock: () => 1, subscriptions, hostBudget, concurrency: 1, reconcileBatchSize: 1,
+  });
+  t.after(scheduler.stop);
+  for (let i = 0; i < 2 && !calls.length; i++) await scheduler.dispatch();
+  assert.deepEqual(calls, ['c']);
+});
+
+test('dedicated hosts do not subscribe to disabled roots or scan for impossible work', async t => {
+  const { queue, engine } = await queues([['a','high'], ['b','low']]);
+  let watches = 0, reads = 0, scans = 0;
+  const tracked = {
+    ...engine,
+    read: fn => { reads++; return engine.read(fn); },
+    subscribeIndex(...args) { watches++; return engine.subscribeIndex(...args); },
+  };
+  const subscriptions = queue.subscriptions(tracked, ['high','low'], async () => ({ outcomes: [] }))
+    .map(entry => ({ ...entry, lane: entry.resource === 'high' ? 'execution' : 'webhook' }));
+  const repair = createRootScheduler({
+    subscriptions, hostBudget: createHostBudget({ slots: 3, lanes: { repair: 3 } }),
+    discover() { scans++; return []; },
+  });
+  t.after(repair.stop);
+  await repair.reconcile();
+  assert.deepEqual({ watches, reads, scans }, { watches: 0, reads: 0, scans: 0 });
+  const hooks = createRootScheduler({ subscriptions, hostBudget: createHostBudget({ slots: 1, lanes: { webhook: 1 } }) });
+  t.after(hooks.stop);
+  assert.deepEqual(await hooks.reconcile(), { roots: 1, failed: 0 });
+  assert.equal((await hooks.summary('high')).count, 0n);
+  assert.equal((await hooks.summary('low')).count, 1n);
+  assert.equal(watches, 1);
 });

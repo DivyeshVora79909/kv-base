@@ -1,5 +1,22 @@
 # Checkpoints and acceptance gates
 
+## Per-host webhook, execution and repair capacity, 2026-12-30 UTC
+
+At `e2e33bb148ce31ff92c9fbef6acb85d8188d81d6` the packaged native run
+passed 1184 tests with zero skips. Six new cases cover dedicated hosts,
+mixed reservations, a real inbox, parallel job ranks and tenant eviction.
+A host dedicated to repair went from one listener, one root read and one
+directory scan to zero of each in the focused test. Existing combined
+worker reservations retain their behavior.
+
+Node v24.22.1 passed 865 checks with 166 FoundationDB skips using
+`node --test --test-concurrency=4 --test-reporter=tap test/*.test.mjs`.
+An external enumeration compared shared spare capacity against 494
+reservation configurations for one to eight slots, 22670 feasible active
+states and 68010 individual admissions. Repeated releases restored the
+initial counts. This tests process-local accounting. It makes no guarantee
+of throughput or of meeting deadlines across hosts.
+
 ## Available worker ranks, 2026-12-30 UTC
 
 At `3256637e17fd66b999aa530437103904a08fb5d4` the native package run

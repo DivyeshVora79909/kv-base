@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import {
   prepareCatalog,
   createEngine,
+  createHostBudget,
   createKeyring,
   createTenantHost,
   openSqliteStore,
@@ -457,4 +458,31 @@ test('sparse admission survives eviction, rediscovery and a fractional threshold
   assert.equal(outcome.error, undefined);
   assert.equal((await reader.scheduler.summary()).groups, 0);
   assert.equal(reader.cache().runtimes, 0);
+});
+
+test('sparse discovery retains the worker lane when recreating a tenant', async t => {
+  const { host, store } = await fixture(t);
+  const keyring = createKeyring({ keys: { first: Buffer.alloc(32, 2) }, activeKey: 'first' });
+  const hostBudget = createHostBudget({ slots: 1, lanes: { webhook: 1 } });
+  const reader = host(store, reportCatalog, {
+    maxIdleTenants: 0, clock: () => 100, scheduling: { hostBudget },
+    configure: () => ({
+      keyring, logins: { owner: 'operator' }, getRestoreFence: () => 'one', passwordPolicy: { N: 1024 },
+      queues: args => reportQueues(args).map(entry => ({ ...entry, lane: 'webhook' })),
+    }),
+  });
+  t.after(reader.close);
+  await reader.create(enroll('a'));
+  await reader.withTenant('a', ({ engine }) => engine.mutate([{ type: 'put', record: report('a') }]));
+  const hold = hostBudget.tryAcquire('webhook');
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual(await reader.scheduler.reconcile(), { roots: 1, failed: 0 });
+    assert.equal(reader.cache().runtimes, 0);
+    assert.deepEqual(await reader.scheduler.dispatch(), []);
+  }
+  hold();
+  const [outcome] = await reader.scheduler.dispatch();
+  assert.equal(outcome?.tenant, 'a');
+  assert.equal(outcome.error, undefined);
+  assert.equal((await reader.scheduler.summary()).groups, 0);
 });
