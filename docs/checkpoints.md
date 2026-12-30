@@ -1,5 +1,16 @@
 # Checkpoints and acceptance gates
 
+## Exact modes across projected roots, 2026-12-30 UTC
+
+The isolated native suite at `909557dfb98ea0b4131c4e42f056e25b445bbe1c`
+passed 1070 tests with zero skips. An independent example at this baseline
+projected totals 3, 1, 3 ordered by group, which allowed the longest run to
+be reported as the mode. The compiler now rejects the incompatible mapping.
+On Node v24.22.1 the revised checkout passed all twelve local cases with
+`node --test --test-reporter=tap --test-name-pattern='ordered mode|exact mode|mode monoid' test/execution-contracts.test.mjs test/phase2*.test.mjs`.
+These cover numeric and string inputs, ranges and dynamic projections.
+No arbitrary-order exact mode algorithm is implied.
+
 ## Compile projection graphs once, 2026-12-30 UTC
 
 At `5573451b2ab0faf6ba038e54c33c7ebfc93d789f` the native suite passed 1059

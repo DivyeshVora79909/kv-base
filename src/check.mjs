@@ -140,8 +140,11 @@ async function checkProjections(tx, catalog, tenant, trees, runtime, projectionT
       const partition = decodeDomain(spec.contract.partition, result.partition ?? []);
       const order = decodeDomain(spec.contract.order, result.order);
       const values = Object.create(null);
-      for (const [key, agg] of Object.entries(spec.contract.aggregates))
-        values[key] = agg.implementation.lift(decodeDomain(spec.contract.inputs[agg.input], result.inputs[agg.input]));
+      for (const [key, agg] of Object.entries(spec.contract.aggregates)) {
+        const value = decodeDomain(spec.contract.inputs[agg.input], result.inputs[agg.input]);
+        if (agg.implementation.requiresInputOrder) ensure(value === order[0], 'Projection mode ordering');
+        values[key] = agg.implementation.lift(value);
+      }
       const member = { sourceId, slot: spec.id, order, contributions: values };
       const scope = { tenant: owner, view: spec.view, partition };
       const id = canonical([owner, partition]);

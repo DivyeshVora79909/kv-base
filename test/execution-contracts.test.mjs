@@ -1011,3 +1011,64 @@ for (const [reason, change] of Object.entries({
   change(p);
   assert.throws(() => prepareCatalog(entries().definition, { derivedIndexes: [p] }), { code: 'INVALID_DERIVED' });
 });
+
+function modalProjection(id, direct) {
+  const p = projection(id);
+  p.aggregates = { popular: { monoid: 'mode', input: 'x' } };
+  if (!direct) p.projection.order = [{ partition: 0 }];
+  return p;
+}
+
+test('projection compiler / exact mode rejects ordering by a different selector', () => {
+  const bad = modalProjection('strict', false);
+  assert.throws(() => prepareCatalog(entries().definition, { derivedIndexes: [bad] }), { code: 'INVALID_DERIVED' });
+});
+
+test('projection compiler / exact mode requires a common comparison domain', () => {
+  const p = modalProjection('strict', true);
+  p.roles.value = 'string';
+  assert.throws(() => prepareCatalog(entries().definition, { derivedIndexes: [p] }), { code: 'INVALID_DERIVED' });
+});
+
+contract('ordered mode / string mode counts all source groups by tenant', async (t, store) => {
+  const p = projection('popular');
+  p.roles.value = p.inputs.x = 'string';
+  p.aggregates = { popular: { monoid: 'stringMode', input: 'x' } };
+  p.projection = { order: [{ tenant: true }], inputs: { x: { tenant: true } } };
+  const e = engineFor(store, prepareCatalog(entries().definition, { derivedIndexes: [p] }));
+  await e.mutate([entry('a', 1, 3), entry('b', 2, 1)]);
+  await drain(e);
+  const { popular } = (await e.derived.readSummary('popular')).aggregates;
+  assert.deepEqual([popular.modeValue, popular.modeFreq], [tenant, 2n]);
+  await e.check({ projectionTenants: [tenant] });
+});
+
+contract('ordered mode / strict and eventual summaries count separated duplicates after reordering', async (t, store) => {
+  const catalog = prepareCatalog(entries().definition, {
+    derivedIndexes: [modalProjection('strict', true), modalProjection('popular', true)],
+  });
+  const e = engineFor(store, catalog);
+  await e.mutate([entry('a', 1, 3), entry('b', 2, 1), entry('c', 3, 3)]);
+  await drain(e);
+  for (const id of ['strict', 'popular']) {
+    const { popular } = (await e.derived.readSummary(id)).aggregates;
+    assert.deepEqual([popular.modeValue, popular.modeFreq], [3n, 2n]);
+    const cut = (await e.derived.readRange(id, [], { lower: { value: [3n] } })).popular;
+    assert.deepEqual([cut.modeValue, cut.modeFreq], [3n, 2n]);
+  }
+  await e.check({ projectionTenants: [tenant] });
+});
+
+contract('ordered mode / dynamic projection cannot publish a longest streak as the mode', async (t, store) => {
+  const p = modalProjection('strict', false);
+  delete p.projection;
+  p.project = ({ partition, aggregates }) => ({
+    order: [partition[0]], inputs: { x: aggregates.total },
+  });
+  const e = engineFor(store, prepareCatalog(entries().definition, { derivedIndexes: [p] }));
+  await e.mutate([entry('control', 5, 5)]);
+  const before = await snapshot(store);
+  await assert.rejects(e.mutate([entry('a', 1, 3), entry('b', 2, 1), entry('c', 3, 3)]), { code: 'INVALID_DERIVED' });
+  assert.deepEqual(await snapshot(store), before);
+  await e.check();
+});

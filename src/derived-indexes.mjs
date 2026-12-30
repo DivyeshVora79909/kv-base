@@ -198,6 +198,8 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     const contributions = Object.create(null);
     for (const [name, agg] of Object.entries(spec.contract.aggregates)) {
       const inputVal = decodeDomain(spec.contract.inputs[agg.input], projected.inputs[agg.input]);
+      if (agg.implementation.requiresInputOrder && order[0] !== inputVal)
+        invalid(`Projection ${spec.id} must order by the input of ${name}`);
       contributions[name] = agg.implementation.lift(inputVal);
     }
     // Transactional derived indexes are tenant-scoped by default unless the

@@ -2,7 +2,7 @@ import { assignPhysicalIds, sharedProjections, catalogManifest, derivedManifestD
 import { validatePath, selectPath } from './reference-path.mjs';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { canonical, cloneData, freezeDeep, fingerprint, decodeDomain, assertJson, selectValue } from './values.mjs';
-import { standardMonoids } from './monoids.mjs';
+import { checkOrderedInputs, standardMonoids } from './monoids.mjs';
 import { compileDerivedGraph } from './derived-graph.mjs';
 import { lowerIndexes } from './index-declaration.mjs';
 import { defineStateMachine } from './state-resources.mjs';
@@ -315,22 +315,7 @@ export function prepareCatalog(
       object(membership.inputs, 'Membership inputs');
       if (Object.keys(membership.inputs).length !== Object.keys(contract.inputs).length || Object.keys(membership.inputs).some(key => !own(contract.inputs, key))) fail('Membership input mismatch');
       for (const [key, expected] of Object.entries(contract.inputs)) selector(spec, membership.inputs[key], expected, declaration.models, allowsType);
-      // Equal-run `mode`/`stringMode` monoids are exact ONLY when equal values
-      // are contiguous in the index ordering (i.e. input matches order[0]).
-      for (const [aggName, aggSpec] of Object.entries(contract.aggregates)) {
-        if (
-          (aggSpec.monoid === 'mode' && effectiveMonoids.mode === standardMonoids.mode) ||
-          (aggSpec.monoid === 'stringMode' && effectiveMonoids.stringMode === standardMonoids.stringMode)
-        ) {
-          const order0 = Array.isArray(membership.order) ? membership.order[0] : membership.order;
-          const inputSel = membership.inputs[aggSpec.input];
-          if (canonical(order0) !== canonical(inputSel)) {
-            fail(
-              `Exact ${aggSpec.monoid} aggregate "${aggName}" on ${id}.${membership.slot} requires ordering by its input (order[0] must equal inputs.${aggSpec.input})`,
-            );
-          }
-        }
-      }
+      checkOrderedInputs(contract, membership, `${id}.${membership.slot}`, 'INVALID_CATALOG');
       if (membership.window && [...membership.partition, ...membership.order, ...Object.values(membership.inputs)].some(s=>s.path))
         fail('Charges must use local immutable inputs');
       if (!['reject', 'skip'].includes(membership.onMissing)) fail('Membership requires onMissing policy');

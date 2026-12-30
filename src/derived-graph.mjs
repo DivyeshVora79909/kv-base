@@ -1,4 +1,5 @@
 import { derivedManifestDescriptor } from './catalog-storage.mjs';
+import { checkOrderedInputs } from './monoids.mjs';
 import { resolveIndex } from './index-declaration.mjs';
 import { assertJson, decodeDomain, fail, freezeDeep } from './values.mjs';
 
@@ -124,6 +125,7 @@ function validateShape(id, projection, contract) {
   if (partition.length !== contract.partition.length || order.length !== contract.order.length ||
       names.length !== Object.keys(inputs).length || names.some(k => !own(inputs, k)))
     invalid(`Projection ${id} must map the declared partition, order and inputs exactly`);
+  checkOrderedInputs(contract, projection, id, 'INVALID_DERIVED');
   function constant(expr, domain) {
     if (!own(expr, 'constant')) return;
     try { decodeDomain(domain, expr.constant); }

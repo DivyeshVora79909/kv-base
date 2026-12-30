@@ -2183,6 +2183,11 @@ are measured local observations, not a general capacity or heap guarantee.
 - **Statistical, state-machine monoids and packed multi-order AVLs**:
   `standardMonoids` adds exact BigInt `variance`, `moments`, `mode` and `stringMode` alongside
   `sum`, `prefix`, `min`, `max` (with optional `remove`/`estimate`/`bounds` hooks).
+  An exact mode requires identical selectors and comparison domains for its input
+  and the first ordering component. This applies to record memberships and
+  projections over root summaries, including monoid aliases. A custom projection
+  is checked on each returned contribution. A mismatch rejects the transaction,
+  leaving an eventual marker available for repair. For an unrelated ordering,
   `createFrequencyMonoid(states)` maintains exact frequency vectors and modes;
   `createStateMachineMonoid({ states, initial, allow })` validates chronological transition
   histories associatively in `O(1)` at the root. Ordering groups with `packed: true` store all

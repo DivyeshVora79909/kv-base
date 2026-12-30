@@ -1,4 +1,4 @@
-import { compareDomain, decodeDomain, fail, freezeDeep } from './values.mjs';
+import { canonical, compareDomain, decodeDomain, fail, freezeDeep } from './values.mjs';
 
 const integer = value => decodeDomain('integer', value);
 const text = value => decodeDomain('string', value);
@@ -16,11 +16,24 @@ function pickMode(domain, candidates) {
   return [bestVal, bestFreq];
 }
 
+// Run-length summaries need equal values to be contiguous. The same proof
+// applies to selector mappings from source records and from root summaries.
+export function checkOrderedInputs(contract, mapping, label, code) {
+  const first = Array.isArray(mapping.order) ? mapping.order[0] : mapping.order;
+  const domain = Array.isArray(contract.order) ? contract.order[0] : contract.order;
+  for (const [name, agg] of Object.entries(contract.aggregates)) {
+    if (agg.implementation.requiresInputOrder &&
+        (domain !== contract.inputs[agg.input] || canonical(first) !== canonical(mapping.inputs[agg.input])))
+      fail(code, `Exact ${agg.monoid} aggregate "${name}" on ${label} requires ordering by its input (order[0] must equal inputs.${agg.input})`);
+  }
+}
+
 function makeModeMonoid(domain) {
   const decode = value => decodeDomain(domain, value);
   return {
     version: '1',
     inputDomain: domain,
+    requiresInputOrder: true,
     identity: () => ({
       size: 0n,
       firstValue: null,
