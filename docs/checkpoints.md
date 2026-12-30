@@ -1,5 +1,25 @@
 # Checkpoints and acceptance gates
 
+## Bounded scheduling across discovery passes, 2026-12-30 UTC
+
+Parent `d68913a372ff667d276dbb072d05195f8db8a95d` passed 1,210/1,210
+in the isolated verification environment (Node v24.22.1, SQLite,
+SurrealKV 1.4.0, FoundationDB 7.3.81 and Dragonfly 2.2.1 on one machine).
+Three new resident-limit controls failed against that parent.
+`node --test --test-name-pattern='bounded discovery|packed schedule' test/root-scheduler.test.mjs test/tenant-host.test.mjs`
+passed 7/7 after implementing retention, protecting deletes during
+notification overflow, splitting packed pages and rotating after blocked
+admissions. An earlier local pass before the retry rotation ran 888
+successfully and skipped 166 native checks.
+
+Synthetic cold discovery on this host measured additional retained JS heap
+after an explicit GC. A 50,000-root stream retained about 149 MiB with full
+residency and about 1.5 MiB with a 256-group window. A 100,000-root stream
+at the same cap retained about 1.5 MiB. The test used generated sleeping
+headers, one resource, no worker I/O and no custom runtime projections.
+This measures retained objects. Temporary allocations, RSS and the cost
+of tenant discovery still matter. No deployment-scale claim follows.
+
 ## Aligned multi-source projections, 2026-12-30 UTC
 
 The parent `25b35c397b05c5d4b9b62925dcefecaf905691fb` passed all 1,197

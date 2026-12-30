@@ -883,3 +883,103 @@ test('capacity can disappear while exact queue counts are in flight', async t =>
   await scheduler.dispatch();
   assert.deepEqual(f.sent, ['one']);
 });
+
+test('bounded discovery keeps ready rank ahead of sleepers and rotates peers across unordered passes', async t => {
+  const { scannedRoot } = await import('../src/root-scheduler.mjs');
+  const { reportCatalog:catalog } = await import('../examples/reports.mjs');
+  const index = ['Report',['format','state'],['dueAt']], partition = ['summary','queued'];
+  const queued = (tenant, nextDue, priority = 0) => ({
+    engine: { tenant, catalog, read: assert.fail }, resource:'report', priority, partition, index, run: assert.fail,
+    [scannedRoot]: {head:'row',partition,size:1,aggregates:{nextDue}},
+  });
+  let entries = Array.from({length:1024}, (_,i) => queued('t' + i,BigInt(2000 - i)));
+  const config = {discover:() => entries, clock:() => 100, reconcileBatchSize:17};
+  const s = createRootScheduler({...config,maxDiscoveredGroups:3});
+  t.after(s.stop);
+  assert.deepEqual(await s.reconcile(),{roots:1024,failed:0});
+  assert.deepEqual((await s.peek()).map(g => g.wake),[977n,978n,979n]);
+  assert.equal(s.progress().residentGroups,3);
+  const ready = Array.from({length:9}, (_,i) => queued('ready'+i,10n));
+  entries.push(...ready, queued('urgent',100n,-1));
+  const seen = new Set();
+  for(let i=0;i<6;i++){
+    entries.reverse();
+    const {failed} = await s.reconcile();
+    assert.equal(failed,0);
+    const current = (await s.peek()).map(g => g.tenant);
+    assert.equal(current.length,3);
+    assert.ok(current.includes('urgent'));
+    current.forEach(id=>seen.add(id));
+  }
+  assert.equal(seen.size,10);
+  for(const size of [0,1.5,-1,null])
+    assert.throws(()=>createRootScheduler({...config,maxDiscoveredGroups:size}),{code:'INVALID_SCHEDULE'});
+});
+
+test('bounded discovery releases watchers, including empty roots, and excludes fixed registrations from the cap',async t=>{
+  const { reportCatalog:catalog } = await import('../examples/reports.mjs');
+  const index = ['Report',['format','state'],['dueAt']], partition = ['summary','queued'];
+  let watching = 0;
+  const make = (tenant, nextDue) => ({
+    engine:{tenant,catalog,subscribeIndex(){watching++;return ()=>watching--;},
+      read:fn=>fn({get:()=>nextDue===null ? undefined : {head:'row',partition,size:1,aggregates:{nextDue}}})},
+    resource:'report',index,partition,run:assert.fail,
+  });
+  const list = [make('far',30n),make('absent',null),make('soon',20n)];
+  const s = createRootScheduler({discover:()=>list,maxDiscoveredGroups:1,
+    subscriptions:[make('fixed',90n)],clock:()=>0,reconcileBatchSize:1});
+  t.after(s.stop);
+  for(let i=0;i<4;i++){
+    await s.reconcile();
+    assert.deepEqual((await s.peek()).map(g=>g.tenant),['soon','fixed']);
+    assert.equal(watching,2);
+  }
+  await s.stop();
+  assert.equal(watching,0);
+});
+
+test('bounded discovery checks the live header when deletions during a slow pass exceed the hint budget', async t=>{
+  const {scannedRoot} = await import('../src/root-scheduler.mjs');
+  const {reportCatalog:catalog} = await import('../examples/reports.mjs');
+  const partition=['summary','queued'], index=['Report',['format','state'],['dueAt']];
+  let reads=0;
+  const stale=tenant=>({
+    engine:{tenant,catalog,read:fn=>fn({get(){reads++;return undefined;}})},
+    partition,index,resource:'report',run:assert.fail,
+    [scannedRoot]:{head:'old',partition,size:1,aggregates:{nextDue:0n}},
+  });
+  const gate=Promise.withResolvers(), entered=Promise.withResolvers();
+  const s=createRootScheduler({maxDiscoveredGroups:1,reconcileBatchSize:1,
+    discover:async function*(){
+      entered.resolve();
+      await gate.promise;
+      yield stale('a');
+      yield stale('b');
+    },
+  });
+  t.after(()=>{gate.resolve();return s.stop()});
+  const pass=s.reconcile();
+  await entered.promise;
+  await s.announce([stale('a')]);
+  await s.announce([stale('b')]);
+  gate.resolve();
+  await pass;
+  assert.equal(reads,3);
+  assert.deepEqual(await s.peek(),[]);
+});
+
+test('bounded discovery lets another ready queue through after an unavailable worker condition',async t=>{
+  const now={time:10},a=await fixture('a',now),b=await fixture('b',now);
+  for (const f of [a,b]) await f.accept('queued');
+  const queue=f=>effectSubscriptions(f.engine,f.worker).find(x=>x.partition[0]==='email.send'&&x.partition[1]==='pending');
+  const entries=[{...queue(a),priority:-1,admitWhen:{cpuAvailable:{gte:0.9}}},{...queue(b),priority:1}];
+  const s=createRootScheduler({discover:()=>entries,clock:a.clock,maxDiscoveredGroups:1,retryMs:1,
+    sampleSystem:()=>({cpuAvailable:0.5})});
+  t.after(s.stop);
+  await s.reconcile();
+  assert.deepEqual(await s.dispatch(),[]);
+  now.time+=100;
+  await s.reconcile();
+  assert.deepEqual((await s.dispatch()).map(r=>r.tenant),['b']);
+  assert.deepEqual(a.sent,[]);
+});

@@ -486,3 +486,83 @@ test('sparse discovery retains the worker lane when recreating a tenant', async 
   assert.equal(outcome.error, undefined);
   assert.equal((await reader.scheduler.summary()).groups, 0);
 });
+
+test('bounded discovery drains every durable tenant after a lost notification and repeated eviction', async t => {
+  const {host,store}=await fixture(t);
+  const reader=host(store,reportCatalog,{clock:()=>10,maxIdleTenants:0,
+    scheduling:{maxDiscoveredGroups:2,reconcileBatchSize:1,concurrency:2}});
+  t.after(reader.close);
+  await reader.scheduler.reconcile();
+  const writer=host();
+  const tenants=['a','b','c','d','e','f','g'];
+  for(const tenant of tenants) await writer.create({...enroll(tenant),sources:[report(tenant)]});
+  await writer.close();
+  const seen=[];
+  for(let round=0;round<tenants.length;round++){
+    assert.equal((await reader.scheduler.reconcile()).failed,0);
+    const {groups}=await reader.scheduler.summary();
+    assert.ok(groups<=2);
+    if(!groups)break;
+    for(const result of await reader.scheduler.dispatch({maxJobs:2})){
+      assert.equal(result.error,undefined);
+      seen.push(result.tenant);
+    }
+    assert.equal(reader.cache().runtimes,0);
+  }
+  assert.deepEqual(seen.sort(),tenants);
+  assert.equal((await reader.scheduler.reconcile()).roots,0);
+});
+
+test('packed schedule discovery splits a two-order root across one-entry pages', async t => {
+  const {host,store} = await fixture(t);
+  const definition = structuredClone(reportCatalog.definition);
+  const model = definition.models.Report;
+  const first = model.indexes[0], original = model.memberships[0];
+  model.schema.properties.alt = {type:'string'};
+  model.indexes[0] = {
+    packed:true, partitionFields:first.partitionFields, roles:{ format:'string',state:'string' },
+    orderings:['dueAt','alt'].map(field=>({
+      version:'1',orderFields:[field],roles:{[field]:'integer'},inputs:first.inputs,aggregates:first.aggregates,
+    })),
+  };
+  const index = ['Report',first.partitionFields,['alt']];
+  model.memberships.push({...original,slot:'alt',index,order:[{field:'alt'}],
+    inputs:{...original.inputs,due:{field:'alt'}}});
+  const catalog = prepareCatalog(definition);
+  const keyring = createKeyring({ keys: { first: Buffer.alloc(32, 2) }, activeKey: 'first' });
+  const options = {scheduling:{reconcileBatchSize:1}, configure:()=>({
+    keyring,logins:{owner:'operator'},getRestoreFence:()=> 'one',passwordPolicy:{N:1024},
+    queues:({engine})=>[original.index,index].map((index,i)=>({
+      engine,index,partition:['summary','queued'],resource:'r'+i,run:assert.fail,
+    })),
+  })};
+  const writer = host(store,catalog,options), row = report('packed');
+  row.data.alt='50';
+  await writer.create({...enroll('packed'),sources:[row]});
+  await writer.close();
+  const reader = host(store,catalog,options);
+  t.after(reader.close);
+  assert.deepEqual(await reader.scheduler.reconcile(),{roots:2,failed:0});
+  assert.deepEqual((await reader.scheduler.peek()).map(g=>g.nextDue),[0n,50n]);
+});
+
+test('bounded discovery coalesces hints, defers overflow and recovers every entry from durable queues',async t=>{
+  const {host,store}=await fixture(t);
+  const reader=host(store,reportCatalog,{maxIdleTenants:0,clock:()=>10,
+    scheduling:{maxDiscoveredGroups:2,reconcileBatchSize:1}});
+  t.after(reader.close);
+  const tenants=['a','b','c','d','e'];
+  for(const tenant of tenants)await reader.create(enroll(tenant));
+  await reader.scheduler.reconcile();
+  for(const tenant of tenants) await reader.withTenant(tenant,({engine})=>engine.mutate([{type:'put',record:report(tenant)}]));
+  assert.equal(reader.scheduler.progress().queuedHints,2);
+  assert.equal(reader.scheduler.progress().deferredHints,3);
+  const done=[];
+  for(let i=0;i<tenants.length;i++){
+    await reader.scheduler.flush();
+    done.push(...(await reader.scheduler.dispatch({maxJobs:2})).map(r=>r.tenant));
+    await reader.scheduler.reconcile();
+  }
+  assert.deepEqual(done.sort(),tenants);
+  assert.equal(reader.scheduler.progress().residentGroups,0);
+});

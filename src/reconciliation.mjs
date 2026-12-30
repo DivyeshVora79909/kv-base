@@ -52,7 +52,7 @@ export async function* discoveryBatches(source, limit, signal) {
 
 // Walks never overlap. Only publication of one bounded batch enters the
 // scheduler's serialized section. A manual caller can finish a paced pass now.
-export function reconciliation({ walk, report }) {
+export function reconciliation({ walk, report, maxSuperseded = Infinity }) {
   let running,
     current,
     timer,
@@ -151,8 +151,13 @@ export function reconciliation({ walk, report }) {
   return {
     progress,
     reconcile: () => begin(true),
-    supersede(id) {
-      if (running) current.newer.add(id);
+    supersede(id, group) {
+      if (!running) return;
+      if (group) group.newer = current.id;
+      if (current.newer.size < maxSuperseded) current.newer.add(id);
+      // After the tombstone budget fills, protect still-attached groups by
+      // stamp. Reread later candidates in case an absent key was deleted.
+      else current.reread = true;
     },
     start(ms) {
       interval = ms;

@@ -5,6 +5,7 @@ import { resolveIndex } from './index-declaration.mjs';
 import { rootKey, physicalRootKey, readPhysicalHeader } from './keys.mjs';
 import { countThrough } from './tree.mjs';
 import { checkHostBudget, matchesCondition } from './feedback-controller.mjs';
+import { rootWindow } from './root-window.mjs';
 import { rootIndexes } from './root-indexes.mjs';
 import { canonical, decodeDomain, fail } from './values.mjs';
 
@@ -121,6 +122,7 @@ export function createRootScheduler({
   concurrency = 4,
   maxWorkersPerGroup = 1,
   reconcileBatchSize = 256,
+  maxDiscoveredGroups,
   retryMs = 1000,
   onError = () => {},
   capacity,
@@ -141,6 +143,7 @@ export function createRootScheduler({
     !positive(maxWorkersPerGroup) ||
     !positive(retryMs) ||
     !positive(reconcileBatchSize) ||
+    (maxDiscoveredGroups !== undefined && (!positive(maxDiscoveredGroups) || !discover)) ||
     typeof clock !== 'function' ||
     typeof onError !== 'function' ||
     (capacity !== undefined && typeof capacity !== 'function') ||
@@ -160,6 +163,9 @@ export function createRootScheduler({
   };
   const indexes = rootIndexes(projection, dispatchOrder),
     { summary, first } = indexes;
+  const window = maxDiscoveredGroups && rootWindow(maxDiscoveredGroups);
+  if (window) window.begin(now());
+  let displaced = 0, deferredHints = 0;
   const fixed = new Set(),
     notices = new Map(),
     groups = new Map(),
@@ -195,7 +201,7 @@ export function createRootScheduler({
   }
   function mark(group) {
     if (!closed && groups.get(group.id) === group) {
-      maintenance.supersede(group.id);
+      maintenance.supersede(group.id, group);
       dirty.add(group);
       wake();
     }
@@ -206,6 +212,7 @@ export function createRootScheduler({
       scope: { view },
     } = group;
     if (group.admitWhen) gated--;
+    window?.forget(group);
     groups.delete(group.id);
     dirty.delete(group);
     fixed.delete(group);
@@ -289,13 +296,13 @@ export function createRootScheduler({
         id = candidate.id;
       if (ids.has(id)) invalid();
       ids.add(id);
-      if (pass?.newer.has(id)) continue;
+      if (pass && (pass.newer.has(id) || groups.get(id)?.newer === pass.id)) continue;
       const old = match(candidate);
       if (!supports(candidate.lane)) continue;
       if (pass && old?.seen === pass.id) invalid();
       const group = old ?? candidate;
       if (!old) additions.push(group);
-      batch.push({ group, run: candidate.run, head: pass ? candidate.header : undefined });
+      batch.push({ group, run: candidate.run, head: pass && !pass.reread ? candidate.header : undefined });
       candidate.header = undefined;
     }
     attach(additions, true);
@@ -306,7 +313,7 @@ export function createRootScheduler({
         dirty.delete(group);
         // A hint predating this walk is covered by the newer observation.
         notices.delete(group.id);
-      } else maintenance.supersede(group.id);
+      } else maintenance.supersede(group.id, group);
     }
     return batch;
   }
@@ -357,11 +364,18 @@ export function createRootScheduler({
     for (const { group, head, failed: unavailable } of batch) {
       if (
         groups.get(group.id) !== group ||
-        pass?.newer.has(group.id) ||
+        (pass && (pass.newer.has(group.id) || group.newer === pass.id)) ||
         dirty.has(group) ||
         notices.has(group.id)
-      )
+      ) {
+        // A superseded first observation must not leave an unindexed
+        // registration alive for every distinct writer in a long walk.
+        if (window && group.discovered && !group.row && groups.get(group.id) === group) {
+          if (dirty.has(group)) deferredHints++;
+          detach(group);
+        }
         continue;
+      }
       if (!unavailable) {
         try {
           if (
@@ -374,7 +388,7 @@ export function createRootScheduler({
             invalid();
           const change = indexes.plan(group, head);
           if (change) changes.push(change);
-          if (head === undefined && group.sparse) empty.push(group);
+          if (head === undefined && (group.sparse || (window && group.discovered))) empty.push(group);
           continue;
         } catch (error) {
           report(error);
@@ -382,10 +396,25 @@ export function createRootScheduler({
       }
       failed++;
       if (group.row) changes.push({ group });
+      if (window && group.discovered) empty.push(group);
     }
-    await indexes.publish(changes);
+    let published = changes;
+    if (window) {
+      const retained = window.select(changes);
+      published = retained.changes;
+      try {
+        await indexes.publish(retained.changes);
+      } catch (error) {
+        for (const { group } of batch)
+          if (group.discovered && !group.row && groups.get(group.id) === group) detach(group);
+        window.reset(groups.values());
+        throw error;
+      }
+      displaced += retained.displaced.size;
+      retained.displaced.forEach(detach);
+    } else await indexes.publish(changes);
     empty.forEach(detach);
-    if (changes.length && pass) wake();
+    if (published.length && pass) wake();
     return { roots: batch.length, failed };
   }
 
@@ -408,7 +437,7 @@ export function createRootScheduler({
     }
     for (const { group } of batch) {
       dirty.delete(group);
-      maintenance.supersede(group.id);
+      maintenance.supersede(group.id, group);
     }
     await observe(batch);
     return publish(batch);
@@ -435,7 +464,13 @@ export function createRootScheduler({
   function announce(entries) {
     return serialize(async () => {
       if (!discover || !Array.isArray(entries)) invalid();
-      const result = await refresh(accept(entries));
+      const result = { roots: 0, failed: 0 };
+      const width = window ? reconcileBatchSize : entries.length || 1;
+      for (let i = 0; i < entries.length; i += width) {
+        const page = await refresh(accept(entries.slice(i, i + width)));
+        result.roots += page.roots;
+        result.failed += page.failed;
+      }
       wake();
       return result;
     });
@@ -445,7 +480,13 @@ export function createRootScheduler({
     const hint = { ...entry, [scannedRoot]: null },
       { id, lane } = subscription(hint);
     if (!supports(lane)) return;
-    maintenance.supersede(id);
+    const current = groups.get(id);
+    if (window && current?.sparse) return mark(current);
+    if (window && !notices.has(id) && notices.size >= maxDiscoveredGroups) {
+      deferredHints++;
+      return; // Complete durable discovery covers excess hints.
+    }
+    maintenance.supersede(id, current);
     notices.set(id, hint);
     wake();
   }
@@ -454,6 +495,8 @@ export function createRootScheduler({
     const { stats, signal } = pass,
       last = sequence,
       unavailable = new Set();
+    const retainedTenants = window && new Set(Array.from(groups.values(), g => g.scope.tenant));
+    if (window) await serialize(() => window.begin(now()));
     async function apply(entries, explicit = false, units = entries.length) {
       if (closed) return;
       if (entries.length) {
@@ -489,14 +532,15 @@ export function createRootScheduler({
       if (closed) return;
       stats.tenants += tenants ?? 0;
       stats.failed += failures.length;
-      for (const tenant of failures) unavailable.add(tenant);
+      for (const tenant of failures)
+        if (!retainedTenants || retainedTenants.has(tenant)) unavailable.add(tenant);
       await apply(entries, false, tenants);
     }
     // Never infer absence from a truncated traversal or unavailable tenant.
     if (closed) return;
     const sweep = async candidates => {
       await serialize(async () => {
-        const missing = candidates.filter(group => groups.get(group.id) === group && !pass.newer.has(group.id));
+        const missing = candidates.filter(group => groups.get(group.id) === group && !pass.newer.has(group.id) && group.newer !== pass.id);
         await remove(missing);
         stats.removed += missing.length;
       });
@@ -515,8 +559,12 @@ export function createRootScheduler({
     }
     if (missing.length && !closed) await sweep(missing);
   }
-  const maintenance = reconciliation({ walk, report });
-  const { reconcile, progress } = maintenance;
+  const maintenance = reconciliation({ walk, report, maxSuperseded: maxDiscoveredGroups });
+  const { reconcile } = maintenance;
+  const progress = () => window ? {
+    ...maintenance.progress(), maxDiscoveredGroups, residentGroups: window.size(),
+    queuedHints: notices.size, displaced, deferredHints,
+  } : maintenance.progress();
   function register(entries) {
     return serialize(async () => {
       if (!Array.isArray(entries) || !entries.length) invalid();
@@ -852,6 +900,7 @@ export function createRootScheduler({
       for (const group of groups.values()) detach(group);
       await Promise.allSettled([...active].map(worker => worker.task));
       notices.clear();
+      window?.reset([]);
       indexes.close();
     }));
   }

@@ -398,7 +398,8 @@ export function createTenantHost({
               if (entry) entries.push({ ...entry.route, [scannedRoot]: header });
             }
           }
-          if (entries.length) yield entries;
+          // One packed KV entry can expand into several scheduled orders.
+          for (let i = 0; i < entries.length; i += limit) yield entries.slice(i, i + limit);
           if (page.rows.length < limit) break;
           gt = page.rows.at(-1).key;
         }

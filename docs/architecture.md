@@ -481,6 +481,19 @@ remain visible. Startup statistics are partial. Remote commits that race a
 page can require another pass. Between batches the walker yields to I/O.
 Later automatic passes spread earlier observed work over a target interval.
 
+With an explicit resident limit K, keep the worst retained candidate at
+the head of a heap. Compare each observed change against that heap before
+editing the volatile AVLs. Eviction drops the route and releases any watch.
+Rebuild the heap when superseded entries exceed the live budget. One
+cutoff per pass keeps selection transitive. Dispatch checks the live clock.
+Remember failures only for tenants present at the start of a pass.
+If the supersession set fills, stamp live groups and reread newly discovered
+headers to protect deletes. Bound pending notifications separately.
+Overflow is recoverable from the next complete walk. The space bound covers
+O(K) retained routes plus fixed subscriptions, active handlers and in-flight
+pages. The walk still examines the full directory and may have to reopen
+more tenant runtimes. Physical packs expand into bounded logical pages.
+
 Two volatile trees order roots globally and per resource. A host projection
 can add dimensions, orders and summaries using ordinary catalog declarations.
 A changed aggregate refreshes projections even when count and due time

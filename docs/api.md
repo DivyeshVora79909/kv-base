@@ -1777,6 +1777,28 @@ absence sweep and returns `discoveryError`. A shared host that cannot read
 one tenant keeps that tenant's entries and can remove confirmed missing
 roots elsewhere.
 
+Set `maxDiscoveredGroups` on a scheduler with a complete `discover` source
+(or `scheduling.maxDiscoveredGroups` on the tenant host) to retain a bounded
+working set. The default keeps all discovered queues. A positive limit
+caps resident discovered queues and separately caps pending hints and
+remembered superseded keys. Fixed subscriptions and active tasks have
+independent lifetimes. With a cap, `summary`, `peek`, runtime projections
+and capacity queries describe **only the resident set plus fixed groups**.
+`progress()` adds `residentGroups`, `maxDiscoveredGroups`, `queuedHints`
+and cumulative `displaced` and `deferredHints` counters. Completion describes
+directory coverage, even when most entries did not fit.
+
+The window keeps ready queues ahead of sleepers, then the nearest future
+wake times. At each pass equal-priority peers rotate by queue identity.
+A retrying group triggers a rotation across ranks for the next ready
+window so an unavailable worker condition can yield to other queues.
+Normal dispatch still applies the configured rank and exact eligibility
+checks inside the window. A displaced queue or excess hint may wait for
+later discovery passes. Enable periodic reconciliation or call `reconcile()`
+repeatedly when driving a capped scheduler by hand. Size the window and
+pass interval for the tolerated delay. This mode trades complete runtime
+totals and potentially longer waits for bounded resident state.
+
 For additional runtime indexes supply `projection: {catalog, model, project}`.
 `project({tenant,index,partition,resource,priority,count,nextDue,wake,aggregates})`
 receives detached values. Return model data, converting exact integers to
