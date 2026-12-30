@@ -49,29 +49,65 @@ export function createRamEstimator({
   let processingBuffer = new Map();
   let overflowCount = 0, processingOverflow = 0;
 
+  // Build a pending fold only on demand. It can survive a single edit
+  // when every aggregate supports exact, order-independent removal.
+  const definitions = Object.entries(compiled);
+  const reversible = definitions.every(([, m]) => m.commutative === true && typeof m.remove === 'function');
+  let warm;
+  function accumulate(state, entry, replaced) {
+    const update = replaced !== undefined;
+    const before = update ? replaced : entry.oldContrib, after = entry.newContrib;
+    state.sizeDelta += Number(after !== null) - Number(before !== null);
+    if (!update) {
+      state.count++;
+      state.removing ||= entry.existedBefore;
+      if (state.oldest === null || entry.firstAt < state.oldest) state.oldest = entry.firstAt;
+    }
+    for (const part of state.parts) {
+      const { name, m } = part;
+      if (typeof m.estimate !== 'function') continue;
+      if (before && Object.hasOwn(before, name)) {
+        if (update) part.added = m.remove(part.added, before[name]);
+        else part.removed = m.combine(part.removed, before[name]);
+      }
+      if (after && Object.hasOwn(after, name)) part.added = m.combine(part.added, after[name]);
+    }
+  }
+  function adjust(entry, replaced) {
+    if (!warm) return;
+    const state = warm;
+    warm = undefined;
+    accumulate(state, entry, replaced);
+    warm = state;
+  }
+
   function observe(sourceKey, { oldContrib = null, newContrib = null, at = Date.now(), sourceDigest = null, unbounded = false } = {}) {
     if (typeof sourceKey !== 'string' || !sourceKey.length) invalid('sourceKey must be a nonempty string');
     reconcileEpoch++;
     if (unbounded) isUnboundedUnknown = true;
     const existing = activeBuffer.get(sourceKey);
     if (existing) {
+      const replaced = existing.newContrib;
       existing.newContrib = newContrib ? structuredClone(newContrib) : null;
       existing.existsAfter = newContrib !== null;
       existing.sourceDigest = sourceDigest;
+      adjust(existing, replaced);
       return { buffered: true, overflowed: false };
     }
     if (activeBuffer.size >= maxPendingEntries) {
       overflowCount++;
       return { buffered: false, overflowed: true };
     }
-    activeBuffer.set(sourceKey, {
+    const entry = {
       oldContrib: oldContrib ? structuredClone(oldContrib) : null,
       newContrib: newContrib ? structuredClone(newContrib) : null,
       existedBefore: oldContrib !== null,
       existsAfter: newContrib !== null,
       firstAt: Number(at),
       sourceDigest,
-    });
+    };
+    activeBuffer.set(sourceKey, entry);
+    adjust(entry);
     return { buffered: true, overflowed: false };
   }
 
@@ -104,6 +140,7 @@ export function createRamEstimator({
     if (processingBuffer.size > 0) invalid('A reconciliation batch is already in progress');
     reconcileEpoch++;
     processingOverflow = overflowCount;
+    warm = undefined;
     const selected = keys ?? [...activeBuffer.keys()];
     for (const key of selected) {
       const entry = activeBuffer.get(key);
@@ -133,6 +170,7 @@ export function createRamEstimator({
     isHydrated = true;
     reconcileEpoch++;
     if (clearUnbounded) isUnboundedUnknown = false;
+    warm = undefined;
 
     if (reconciledKeys instanceof Map) {
       for (const [key, persistedEntry] of reconciledKeys) {
@@ -175,6 +213,7 @@ export function createRamEstimator({
 
   /** Roll back a failed reconciliation batch without losing newer active changes. */
   function abortReconcile() {
+    warm = undefined;
     reconcileEpoch++;
     for (const [key, entry] of processingBuffer) {
       if (activeBuffer.has(key)) {
@@ -195,6 +234,7 @@ export function createRamEstimator({
 
   /** Disposable reset from durable persisted root summary after crash/restart. */
   function reset(newPersisted, { externalDirtyCount = 0, unboundedUnknown: unknownUnbounded = false } = {}) {
+    warm = last = undefined;
     persisted = newPersisted ? structuredClone(newPersisted) : emptySummary();
     isHydrated = newPersisted !== undefined;
     baselineExternalDirty = externalDirtyCount;
@@ -229,7 +269,7 @@ export function createRamEstimator({
   // Processing and active versions of the same key form one transition.
   // Fold from the earliest baseline directly to the latest contribution.
   function pendingEntries() {
-    if (!processingBuffer.size) return [...activeBuffer.values()];
+    if (!processingBuffer.size) return activeBuffer.values();
     const entries = [];
     for (const [key, before] of processingBuffer) {
       const after = activeBuffer.get(key);
@@ -258,17 +298,19 @@ export function createRamEstimator({
   }
 
   function fold(externalDirtyCount, unverified) {
-    let sizeDelta = 0;
-    let oldestPendingAt = null;
-    const allPending = pendingEntries();
-    for (const entry of allPending) {
-      if (!entry.existedBefore && entry.existsAfter) sizeDelta += 1;
-      else if (entry.existedBefore && !entry.existsAfter) sizeDelta -= 1;
-      if (oldestPendingAt === null || entry.firstAt < oldestPendingAt) oldestPendingAt = entry.firstAt;
+    const state = warm ?? { count: 0, sizeDelta: 0, oldest: null, removing: false, parts: [] };
+    if (!warm) {
+      for (const [name, m] of definitions) {
+        state.parts.push(typeof m.estimate === 'function'
+          ? { name, m, added: m.identity(), removed: m.identity() }
+          : { name, m });
+      }
+      for (const entry of pendingEntries()) accumulate(state, entry);
+      if (reversible && !processingBuffer.size) warm = state;
     }
-
+    const { count, sizeDelta, oldest: oldestPendingAt } = state;
     const totalExternalDirty = Math.max(externalDirtyCount, baselineExternalDirty);
-    const unknownDirty = overflowCount + Math.max(0, totalExternalDirty - allPending.length);
+    const unknownDirty = overflowCount + Math.max(0, totalExternalDirty - count);
     const estimatedSize = Math.max(0, persisted.size + sizeDelta);
     const unknownDirtyBounded = isHydrated && !isUnboundedUnknown && !unverified;
     let uncertain = !unknownDirtyBounded || unknownDirty > 0;
@@ -284,26 +326,16 @@ export function createRamEstimator({
 
     const estimatedAggregates = Object.create(null);
     const aggregateBounds = Object.create(null);
-    for (const [name, m] of Object.entries(compiled)) {
+    for (const { name, m, added, removed } of state.parts) {
       const base = persisted.aggregates[name] ?? m.identity();
       if (typeof m.estimate === 'function') {
-        let added = m.identity();
-        let removed = m.identity();
-        for (const entry of allPending) {
-          if (entry.newContrib && Object.hasOwn(entry.newContrib, name)) {
-            added = m.combine(added, entry.newContrib[name]);
-          }
-          if (entry.oldContrib && Object.hasOwn(entry.oldContrib, name)) {
-            removed = m.combine(removed, entry.oldContrib[name]);
-          }
-        }
         // Min/max can incorporate additions, but removing a current
         // extremum loses information that only the ordered index retains.
-        if (typeof m.remove !== 'function' && allPending.some(entry => entry.existedBefore))
+        if (typeof m.remove !== 'function' && state.removing)
           uncertain = true;
         estimatedAggregates[name] = m.estimate(base, added, removed);
       } else {
-        if (allPending.length) uncertain = true;
+        if (count) uncertain = true;
         estimatedAggregates[name] = base;
       }
       if (typeof m.bounds === 'function') {
@@ -320,8 +352,8 @@ export function createRamEstimator({
       persisted,
       estimated: { size: estimatedSize, aggregates: estimatedAggregates },
       bounds: { size: sizeBounds, aggregates: aggregateBounds },
-      pendingCount: allPending.length + unknownDirty,
-      bufferedCount: allPending.length,
+      pendingCount: count + unknownDirty,
+      bufferedCount: count,
       processingCount: processingBuffer.size,
       activeCount: activeBuffer.size,
       overflowCount,

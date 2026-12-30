@@ -2305,6 +2305,13 @@ are measured local observations, not a general capacity or heap guarantee.
   individual counts can overlap. Partial acknowledgements leave unproved
   replacements uncertain. Repeated estimates with the same evidence can
   reuse a fold. Returned values are detached from the stored baseline.
+
+  If every aggregate declares `commutative: true` and implements exact
+  `remove(total, part)`, subsequent observations adjust the cached totals
+  in work proportional to the aggregate count for fixed-size summaries.
+  The built-in sum, variance, moments and frequency vectors support this.
+  The first read after a repair or reset folds the remaining buffer.
+  Ordered and non-invertible aggregates retain the conservative path.
   When a baseline changes, the engine discards stale arithmetic
   and reports any remaining uncertainty. A removed minimum or maximum can
   leave an estimate uncertain until the ordered index is updated. These values

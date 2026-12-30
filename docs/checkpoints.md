@@ -1,5 +1,18 @@
 # Checkpoints and acceptance gates
 
+## Incremental RAM totals, 2026-12-30 UTC
+
+At `ea1c7fab090cc28e00034a86c988d64024a50422` the native suite passed
+1171 tests with zero skips. The revised checkout passed 849 tests with
+166 FoundationDB skips on Node v24.22.1 using
+`node --test --test-concurrency=4 --test-reporter=tap test/*.test.mjs`.
+Two replacements among 100 buffered keys used one addition and two
+removals for the sum. A separate seeded replay recomputed sum, variance
+inputs, fourth moments and frequency vectors from the original values in
+6000 checks with 125 aborts and 375 partial commits. The optimization
+requires commutativity and exact removal. Bounds for incomplete evidence
+and ordered operations still need the conservative path.
+
 ## Overlapping estimate updates, 2026-12-30 UTC
 
 The packaged native suite at `632adc68d148fad69e9a59e179a90d102491c159`

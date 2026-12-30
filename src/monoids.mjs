@@ -99,6 +99,7 @@ export function createFrequencyMonoid(states, { version = '1' } = {}) {
     version: `${version}:${sorted.join(',')}`,
     inputDomain: 'string',
     states: sorted,
+    commutative: true,
     identity: zero,
     lift: value => {
       const s = text(value);
@@ -211,6 +212,7 @@ export function createStateMachineMonoid({ states, initial, allow, version = '1'
 /** Constant-field exact summaries. BigInt byte/arithmetic cost is additional. */
 export const standardMonoids = freezeDeep({
   sum: {
+    commutative: true,
     version: '1',
     inputDomain: 'integer',
     identity: () => 0n,
@@ -262,6 +264,7 @@ export const standardMonoids = freezeDeep({
     },
   },
   variance: {
+    commutative: true,
     version: '1',
     inputDomain: 'integer',
     identity: () => ({ n: 0n, sum: 0n, sumSquares: 0n }),
@@ -286,6 +289,7 @@ export const standardMonoids = freezeDeep({
     },
   },
   moments: {
+    commutative: true,
     version: '1',
     inputDomain: 'integer',
     identity: () => ({ n: 0n, m1: 0n, m2: 0n, m3: 0n, m4: 0n }),

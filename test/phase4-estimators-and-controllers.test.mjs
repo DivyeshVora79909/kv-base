@@ -300,3 +300,26 @@ test('estimates reuse the last fold only until evidence or buffer state changes'
   e.reset({ size: 1, aggregates: { total: 3n } });
   assert.equal(e.estimate().estimated.aggregates.total, 3n);
 });
+
+test('warm invertible estimates replace one contribution without folding its neighbors', () => {
+  let adds = 0, removals = 0;
+  const sum = { ...standardMonoids.sum,
+    combine(a,b) { adds++; return a + b; },
+    remove(a,b) { removals++; return a - b; },
+  };
+  const e = createRamEstimator({ aggregates: { total: 'sum' }, monoids: { sum },
+    initialPersisted: { size: 0, aggregates: { total: 0n } } });
+  for (let i = 0; i < 100; i++) e.observe(String(i), { newContrib: { total: 2n }, at: i });
+  assert.equal(e.estimate().estimated.aggregates.total, 200n);
+  adds = 0;
+  e.observe('10', { oldContrib: { total: 2n }, newContrib: { total: 8n } });
+  assert.equal(e.estimate().estimated.aggregates.total, 206n);
+  e.observe('12', { oldContrib: { total: 2n } });
+  const row = e.estimate();
+  assert.equal(row.estimated.size, 99);
+  assert.equal(row.estimated.aggregates.total, 204n);
+  assert.equal(row.oldestPendingAt, 0);
+  assert.deepEqual({ adds, removals }, { adds: 1, removals: 2 });
+  e.reset();
+  assert.equal(e.estimate().estimated.aggregates.total, 0n);
+});
