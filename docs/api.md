@@ -1655,8 +1655,20 @@ fractions from 0 through 1. Missing or invalid readings block the corresponding
 condition. One observation is shared by the gates and execution controller
 per dispatch. The controller must return a nonnegative safe integer `admit`.
 A blocked subscription waits for `retryMs` while dispatch considers a bounded
-page of other groups. Advisory trigger callbacks remain independent. Conditions
-can change after admission. Host measurements confer no durable rights or leases.
+page of other groups. Conditions can change after admission. Host measurements
+confer no durable rights or leases.
+
+Advisory triggers observe admitted work. The scheduler passes its captured
+clock and any host readings into `evaluate(metrics, {now, system})`. Standalone
+evaluation uses the registry clock and sampler. Missing or invalid resource
+measurements do not match a condition. Clock readings and cooldowns use
+integer milliseconds. Large exact dates arrive as BigInt. Callbacks can
+await scheduler reads because evaluation runs outside the scheduler lock.
+Manual `dispatch` waits for its advisory call alongside the workers. Automatic
+dispatch keeps at most one observer running and one latest snapshot waiting.
+A slow observer can miss intermediate snapshots. Shutdown discards queued
+observations and does not wait for advisory code. Use durable queue records
+for work that must survive missed signals.
 
 To rank ready roots by more fields, supply the scheduler with
 `dispatchOrder:{fields:['class','largestFirst'],project:({priority,count})=>[priority,-count]}`.

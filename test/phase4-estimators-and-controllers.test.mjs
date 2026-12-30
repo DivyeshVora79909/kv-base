@@ -190,3 +190,28 @@ test('reconciliation priorities give the earliest missed deadline precedence eve
   ], 1500);
   assert.deepEqual(ranked.map(x => x.id), ['small', 'growing', 'fresh']);
 });
+
+test('trigger conditions reject absent, incomparable and non-finite observations', async () => {
+  const triggers = createReactiveTriggers({ triggers: [
+    { when: { cpuAvailable: { gte: 0.8 } }, handler: () => true },
+    { when: { nextDue: { lte: 'now' } }, handler: () => true },
+  ] });
+  for (const value of [undefined, 'unavailable', NaN, Infinity, {}, null]) {
+    assert.deepEqual(await triggers.evaluate({ cpuAvailable: value, nextDue: value }), []);
+  }
+  assert.deepEqual(await triggers.evaluate({}), []);
+});
+
+test('trigger comparisons and cooldowns preserve the last millisecond of large timestamps', async () => {
+  let now = 2n ** 54n;
+  const triggers = createReactiveTriggers({
+    clock: () => now,
+    triggers: [{ when: { nextDue: { lte: 'now' } }, cooldownMs: 1, handler: () => 'ok' }],
+  });
+  assert.equal((await triggers.evaluate({ nextDue: now })).length, 1);
+  assert.equal((await triggers.evaluate({ nextDue: now })).length, 0);
+  now++;
+  assert.equal((await triggers.evaluate({ nextDue: now })).length, 1);
+  now++;
+  assert.equal((await triggers.evaluate({ nextDue: now + 1n })).length, 0);
+});

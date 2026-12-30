@@ -1,5 +1,16 @@
 # Checkpoints and acceptance gates
 
+## Reentrant advisory callbacks, 2026-12-30 UTC
+
+The native suite at `b94e75670c0fcb66093534d2dd8566489db93516` passed
+1100 tests with zero skips. New cases exposed a callback waiting for its own
+scheduler lock, delayed workers, missing resource readings matching thresholds,
+rounded millisecond timestamps and two different snapshots of one admission.
+On Node v24.22.1 the revised code passed 25 local checks with
+`node --test --test-reporter=tap test/dispatch-admission.test.mjs test/phase4*.test.mjs test/phase-integration.test.mjs`.
+A paused observer allowed three independent worker admissions. Trigger
+observations can be coalesced and do not guarantee delivery.
+
 ## Bounded reconciliation and sparse discovery, 2026-12-30 UTC
 
 At `768e742f27f85d7d5b5b1ba030a69a3981cbe468` the native suite passed

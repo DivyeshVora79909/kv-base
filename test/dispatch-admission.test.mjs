@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createEngine, createMemoryStore, createRootScheduler, defineQueue, prepareCatalog } from '../src/index.mjs';
+import { createEngine, createMemoryStore, createReactiveTriggers, createRootScheduler, defineQueue, prepareCatalog } from '../src/index.mjs';
 
 async function queues(rows) {
   const queue = defineQueue({ model: 'Task', group: 'group', states: ['pending'] });
@@ -173,4 +173,83 @@ test('invalid controller decisions cannot bypass worker limits', async t => {
     await assert.rejects(scheduler.dispatch(), { code: 'INVALID_SCHEDULE' });
   }
   assert.deepEqual(calls, []);
+});
+
+test('advisory callbacks can await their own scheduler without blocking workers', { timeout: 5000 }, async t => {
+  const { queue, engine } = await queues([['a', 'mail']]);
+  const started = Promise.withResolvers();
+  const subscriptions = queue.subscriptions(engine, ['mail'], async () => {
+    started.resolve('running');
+    return { outcomes: [1] };
+  });
+  let seen, expired;
+  // Release a broken implementation as well so its shutdown can complete.
+  const timeout = new Promise(resolve => { expired = setTimeout(() => resolve('blocked'), 1500); });
+  t.after(() => clearTimeout(expired));
+  const scheduler = createRootScheduler({
+    subscriptions, clock: () => 5,
+    reactiveTriggers: {
+      async evaluate(metrics) {
+        const observed = await Promise.race([
+          Promise.all([started.promise, scheduler.summary('mail')]).then(([status, summary]) => [status, summary.count]),
+          timeout,
+        ]);
+        seen = { observed, pending: metrics.pending };
+      },
+    },
+  });
+  t.after(scheduler.stop);
+  await scheduler.dispatch({ maxJobs: 1 });
+  assert.deepEqual(seen, { observed: ['running', 1n], pending: 1 });
+});
+
+test('a slow automatic observer cannot consume the next worker slot', { timeout: 5000 }, async t => {
+  const { queue, engine } = await queues([['a', 'mail'], ['b', 'mail'], ['c', 'mail']]);
+  const done = Promise.withResolvers(), release = Promise.withResolvers();
+  let fired = 0, processed = 0;
+  const worker = queue.worker({
+    engine, groups: ['mail'], clock: () => 10,
+    process: record => {
+      if (++processed === 3) done.resolve('drained');
+      return { data: { ...record.data, state: 'done' } };
+    },
+  });
+  const scheduler = createRootScheduler({
+    clock: () => 10, concurrency: 1, retryMs: 10, subscriptions: worker.subscriptions(),
+    reactiveTriggers: { async evaluate() { fired++; await release.promise; } },
+  });
+  let timer;
+  try {
+    scheduler.start({ maxJobs: 1, reconcileMs: 1000 });
+    const timeout = new Promise(resolve => { timer = setTimeout(() => resolve('blocked'), 1500); });
+    assert.equal(await Promise.race([done.promise, timeout]), 'drained');
+    assert.equal(fired, 1);
+  } finally {
+    release.resolve();
+    clearTimeout(timer);
+    await scheduler.stop();
+  }
+  await engine.check();
+});
+
+test('integrated triggers use the exact admission clock and host readings once', async t => {
+  const { queue, engine } = await queues([['a', 'mail']]);
+  const subscriptions = queue.subscriptions(engine, ['mail'], async () => ({ outcomes: [1] }));
+  const now = (2n ** 54n) + 1n;
+  let samples = 0, fired = 0, observed;
+  const sampleSystem = () => { samples++; return { cpuAvailable: 0.8 }; };
+  const scheduler = createRootScheduler({
+    subscriptions, clock: () => now,
+    sampleSystem, admitWhen: { cpuAvailable: { gte: 0.7 } },
+    reactiveTriggers: createReactiveTriggers({
+      sampleSystem, clock: () => 10,
+      triggers: [{
+        when: { cpuAvailable: { gte: 0.8 }, now: { eq: now } },
+        handler({ context }) { observed = context.now; fired++; },
+      }],
+    }),
+  });
+  t.after(scheduler.stop);
+  await scheduler.dispatch();
+  assert.deepEqual({ samples, fired, observed }, { samples: 1, fired: 1, observed: now });
 });

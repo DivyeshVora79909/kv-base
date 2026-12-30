@@ -174,7 +174,12 @@ export function createExecutionController({
   return { recordOutcome, observeArrivalRate, targetWorkers };
 }
 
+const numeric = value => typeof value === 'bigint' || Number.isFinite(value);
+
 function compareMetric(actual, expected) {
+  const comparable = numeric(actual) && numeric(expected) ||
+    (typeof actual === 'string' || typeof actual === 'boolean') && typeof actual === typeof expected;
+  if (!comparable) return null;
   // Native relational comparison preserves fractional thresholds and exact
   // BigInt millisecond values, including equality at a mixed-type boundary.
   return actual < expected ? -1 : actual > expected ? 1 : 0;
@@ -186,9 +191,12 @@ export function matchesCondition(actual, cond, now) {
     const target = cond === 'now' ? now : cond;
     return compareMetric(actual, target) === 0;
   }
-  for (const [op, raw] of Object.entries(cond)) {
+  const comparisons = Object.entries(cond);
+  if (!comparisons.length || Array.isArray(cond)) return false;
+  for (const [op, raw] of comparisons) {
     const target = raw === 'now' ? now : raw;
     const cmp = compareMetric(actual, target);
+    if (cmp === null) return false;
     if (op === 'gt' && !(cmp > 0)) return false;
     else if (op === 'gte' && !(cmp >= 0)) return false;
     else if (op === 'lt' && !(cmp < 0)) return false;
@@ -205,29 +213,35 @@ export function matchesCondition(actual, cond, now) {
  * Evaluates declarative `when` clauses against RAM summary metrics and system
  * observations (time, CPU, memory) without spawning per-subscription threads.
  */
-export function createReactiveTriggers({ triggers = [], clock = Date.now, sampleSystem = () => ({ cpuAvailable: 1, memoryAvailable: 1 }) } = {}) {
+export function createReactiveTriggers({ triggers = [], clock = Date.now, sampleSystem = () => ({}) } = {}) {
   const registered = triggers.map((t, i) => {
     if (!t || typeof t !== 'object' || !t.when || typeof t.when !== 'object' || typeof t.handler !== 'function')
       invalid('Trigger requires when object and handler function');
-    return { id: t.id ?? `trigger-${i}`, when: t.when, handler: t.handler, cooldownMs: t.cooldownMs ?? 0, lastFiredAt: -Infinity };
+    const cooldownMs = t.cooldownMs ?? 0;
+    if (!Number.isSafeInteger(cooldownMs) || cooldownMs < 0) invalid('Invalid trigger cooldown');
+    return { id: t.id ?? 'trigger-' + i, when: t.when, handler: t.handler, cooldownMs: BigInt(cooldownMs), lastFiredAt: null };
   });
 
-  async function evaluate(metrics = {}) {
-    const now = Number(clock());
-    const sys = sampleSystem() ?? {};
+  async function evaluate(metrics = {}, { now = clock(), system } = {}) {
+    if (typeof now !== 'bigint' && !Number.isSafeInteger(now)) invalid('Expected an integer millisecond clock');
+    const timestamp = BigInt(now);
+    const sys = system ?? sampleSystem() ?? {};
     const context = { ...sys, ...metrics, now };
     const fired = [];
     for (const trigger of registered) {
-      if (trigger.cooldownMs > 0 && now - trigger.lastFiredAt < trigger.cooldownMs) continue;
+      if (trigger.cooldownMs && trigger.lastFiredAt !== null && timestamp - trigger.lastFiredAt < trigger.cooldownMs) continue;
       let ok = true;
       for (const [field, cond] of Object.entries(trigger.when)) {
-        if (!matchesCondition(context[field], cond, now)) {
+        const value = context[field];
+        const fraction = field === 'cpuAvailable' || field === 'memoryAvailable';
+        if (!Object.hasOwn(context, field) || (fraction && (!Number.isFinite(value) || value < 0 || value > 1)) ||
+            !matchesCondition(value, cond, now)) {
           ok = false;
           break;
         }
       }
       if (ok) {
-        trigger.lastFiredAt = now;
+        trigger.lastFiredAt = timestamp;
         const result = await trigger.handler({ triggerId: trigger.id, now, context });
         fired.push({ id: trigger.id, result });
       }

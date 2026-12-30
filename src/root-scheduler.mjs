@@ -14,6 +14,8 @@ export const knownRoot = Symbol('known queue route');
 const positive = n => Number.isSafeInteger(n) && n > 0;
 const invalid = () => fail('INVALID_SCHEDULE', 'Invalid root schedule or budget');
 const maxTimer = 2147483647;
+// Preserve the usual number API while keeping larger counts and dates exact.
+const metric = v => v !== null && v >= Number.MIN_SAFE_INTEGER && v <= Number.MAX_SAFE_INTEGER ? Number(v) : v;
 
 // Conditions on a host snapshot control admission only. They never replace
 // transactional job eligibility, quota and lease checks in the handler.
@@ -612,10 +614,10 @@ export function createRootScheduler({
     await refresh();
     const current = now(),
       info = await summary(resource);
-    if (info.wake === null || info.wake > current || active.size >= concurrency) return [];
-    const system = sampleSystem && (executionController || hostConditions || gated)
+    if (info.wake === null || info.wake > current || active.size >= concurrency) return { tasks: [] };
+    const system = sampleSystem && (executionController || reactiveTriggers || hostConditions || gated)
       ? { ...sampleSystem() } : {};
-    if (!permits(hostConditions, system, current)) return [];
+    if (!permits(hostConditions, system, current)) return { tasks: [] };
     const slots = Math.min(maxJobs, concurrency - active.size);
     // Look past blocked heads without scanning the entire ready set. Defer
     // rejected groups on the existing wake ordering so later pages progress.
@@ -639,7 +641,7 @@ export function createRootScheduler({
       selected.push(group);
       if (selected.length === slots) break;
     }
-    if (!selected.length) return [];
+    if (!selected.length) return { tasks: [] };
     const { counts, due, unordered } = await countSelected(selected, current);
     const load = capacity
       ? {
@@ -660,7 +662,7 @@ export function createRootScheduler({
       : maxJobs;
     if (!Number.isSafeInteger(budget) || budget < 0 || budget > maxJobs) invalid();
     const available = budget - reserved;
-    if (available <= 0) return [];
+    if (available <= 0) return { tasks: [] };
     let limit = Math.min(concurrency - active.size, available);
     if (executionController) {
       const decision = executionController.targetWorkers({
@@ -670,20 +672,7 @@ export function createRootScheduler({
       });
       if (!Number.isSafeInteger(decision?.admit) || decision.admit < 0) invalid();
       limit = Math.min(limit, decision.admit);
-      if (limit <= 0) return [];
-    }
-    if (reactiveTriggers) {
-      try {
-        await reactiveTriggers.evaluate({
-          pending: Number(info.count),
-          due: Number(due),
-          readyGroups: selected.length,
-          nextDue: info.nextDue === null ? null : Number(info.nextDue),
-          resource,
-        });
-      } catch (error) {
-        report(error);
-      }
+      if (limit <= 0) return { tasks: [] };
     }
     if (jobsPerWorker) {
       const target = BigInt(jobsPerWorker);
@@ -694,10 +683,10 @@ export function createRootScheduler({
         if (resource && resource !== running.resource) continue;
         if (running.jobs < jobsPerWorker) remaining -= target - BigInt(running.jobs);
       }
-      if (remaining <= 0n) return [];
+      if (remaining <= 0n) return { tasks: [] };
       limit = Math.min(limit, Number((remaining + target - 1n) / target));
     }
-    if (closed) return [];
+    if (closed) return { tasks: [] };
     const ready = selected.filter(g => !dirty.has(g) && !notices.has(g.id) && counts.get(g) > 0);
     // Distribute up to `limit` worker slots across ready groups; respect per-group
     // `maxWorkers` (so handlers that cannot run concurrently stay at 1 even when
@@ -739,12 +728,42 @@ export function createRootScheduler({
         }
       }
     }
-    return assignments.map(({ group, jobs, workerIndex, offset }) => launch(group, jobs, workerIndex, offset));
+    const observation = reactiveTriggers && assignments.length ? {
+      metrics: {
+        pending: metric(info.count), due: metric(due), readyGroups: ready.length,
+        nextDue: metric(info.nextDue), resource,
+      },
+      snapshot: { now: metric(current), system: sampleSystem ? system : undefined },
+    } : undefined;
+    const tasks = assignments.map(({ group, jobs, workerIndex, offset }) => launch(group, jobs, workerIndex, offset));
+    return { tasks, observation };
+  }
+
+  // Advisory observers can query the scheduler. Never await them on its
+  // serialized chain. A slow observer has at most one replacement snapshot.
+  async function observeAdmission(observation) {
+    if (!observation) return;
+    try { await reactiveTriggers.evaluate(observation.metrics, observation.snapshot); }
+    catch (error) { report(error); }
+  }
+  let observing = false, latest;
+  async function observeAutomatic(observation) {
+    if (!observation || closed) return;
+    latest = observation;
+    if (observing) return;
+    observing = true;
+    try {
+      while (latest && !closed) {
+        const snapshot = latest;
+        latest = undefined;
+        await observeAdmission(snapshot);
+      }
+    } finally { observing = false; }
   }
   async function dispatch(options) {
     if (!progress().pass && !started) await reconcile();
-    const tasks = await serialize(() => admit(options));
-    const results = await Promise.all(tasks);
+    const { tasks, observation } = await serialize(() => admit(options));
+    const [results] = await Promise.all([Promise.all(tasks), observeAdmission(observation)]);
     if (!closed && tasks.length) await serialize(() => refresh());
     return results;
   }
@@ -760,11 +779,12 @@ export function createRootScheduler({
     if (closed) return;
     polling = true;
     wakePending = false;
-    let delay = retryMs;
+    let delay = retryMs, observation;
     try {
       await serialize(async () => {
-        const tasks = await admit({ maxJobs }, true);
-        for (const task of tasks) task.catch(report);
+        const work = await admit({ maxJobs }, true);
+        observation = work.observation;
+        for (const task of work.tasks) task.catch(report);
         delay = maxTimer;
         if (active.size >= concurrency || reserved >= maxJobs) return;
         // Skip active roots in the ordered prefix. Completion signals another
@@ -782,6 +802,7 @@ export function createRootScheduler({
     } finally {
       polling = false;
       arm(wakePending || dirty.size || notices.size ? 0 : delay);
+      void observeAutomatic(observation);
     }
   }
   function start({ reconcileMs: interval = 60000, maxJobs: budget = 100 } = {}) {
