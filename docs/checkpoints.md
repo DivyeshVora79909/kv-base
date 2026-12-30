@@ -1,5 +1,16 @@
 # Checkpoints and acceptance gates
 
+## Authentication publication boundary, 2026-12-30 UTC
+
+At `c15898bbf576c0aa4a945f9454594db8afd79e28` the native suite passed
+1105 tests without skips. New tests showed successful publication beyond a
+challenge deadline and following retirement or replacement of the credential.
+The revised checkout passed 807 tests with 166 FoundationDB skips on Node
+v24.22.1 using `node --test --test-concurrency=4 --test-reporter=tap test/*.test.mjs`.
+The expiry and retirement cases use a controlled verifier and session
+writer. Both the successful event and session remain absent on rejection.
+External WebAuthn verification is still the operator's responsibility.
+
 ## Reentrant advisory callbacks, 2026-12-30 UTC
 
 The native suite at `b94e75670c0fcb66093534d2dd8566489db93516` passed

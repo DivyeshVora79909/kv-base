@@ -22,6 +22,7 @@ export function createIdentityProofs(configuration) {
   if (!engine?.store?.capabilities?.durable || typeof identity?.inspectActorInTransaction !== 'function' || typeof identity?.issueSessionInTransaction !== 'function' || typeof identity?.authenticateInTransaction !== 'function' || typeof keyring?.digest !== 'function' || typeof keyring?.seal !== 'function' || typeof getRestoreFence !== 'function' || typeof clock !== 'function') fail('INVALID_PROOF', 'Durable identity and trusted custody configuration required');
   assertJson(configuration.deliveryContext); assertJson(configuration.contacts); assertJson(configuration.channels);
   const tenant = engine.tenant, catalog = engine.catalog, deliveryContext = cloneData(configuration.deliveryContext), contacts = cloneData(configuration.contacts), channels = cloneData(configuration.channels);
+  if (authChannel !== undefined && authChannel?.tenant !== tenant) fail('FORBIDDEN', 'Authentication channel tenant differs');
   fields(deliveryContext, ['tenant', 'actor']); if (identity.tenant !== tenant || deliveryContext.tenant !== tenant) fail('FORBIDDEN', 'Proof identity or delivery tenant differs'); id(deliveryContext.actor);
   fields(channels, ['email', 'phone'], []); if (!Object.keys(channels).length) fail('INVALID_PROOF', 'Configure a delivery channel');
   for (const [channel, configuration] of Object.entries(channels)) {

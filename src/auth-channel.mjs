@@ -289,6 +289,7 @@ export function createAuthChannel({
   decodeDomain('id', tenant);
   if (!identity || typeof identity.issueSessionInTransaction !== 'function')
     invalid('Identity instance is required');
+  if (identity.tenant !== tenant) invalid('Identity tenant mismatch');
   if (contactVerifier !== undefined && typeof contactVerifier !== 'function')
     invalid('contactVerifier must be a function');
   if (passkeyVerifier !== undefined && typeof passkeyVerifier !== 'function')
@@ -306,15 +307,17 @@ export function createAuthChannel({
   const authEngine = createEngine({ store, catalog, tenant: authTenant });
   const challenges = new Map();
   const now = () => {
-    const t = clock();
-    return typeof t === 'bigint' ? Number(t) : t;
+    const value = clock();
+    const t = typeof value === 'bigint' ? Number(value) : value;
+    if (!Number.isSafeInteger(t) || t < 0) invalid('Expected a nonnegative millisecond clock');
+    return t;
   };
   let seq = 0;
   const nextId = prefix => `${prefix}_${now()}_${++seq}_${randomBytes(6).toString('hex')}`;
 
   function pruneExpiredChallenges(currentMs) {
     for (const [id, entry] of challenges) {
-      if (entry.expiresAt < currentMs) challenges.delete(id);
+      if (entry.expiresAt <= currentMs) challenges.delete(id);
     }
   }
 
@@ -575,13 +578,14 @@ export function createAuthChannel({
         index: AUTH_PASSKEY_INDEX,
         partition: [credentialId],
       });
-      if (!root) return null;
+      if (!root) denied('Unknown or inactive passkey');
       const rec = await tx.get(sourceKey(authTenant, root.sourceId));
-      return rec?.data?.active ? rec.data : null;
+      if (rec?.model !== 'AuthPasskey' || !rec.data.active || rec.data.credentialId !== credentialId)
+        denied('Unknown or inactive passkey');
+      if (!(await hasVerifiedContactInTx(tx, rec.data.actor)))
+        denied('A verified email or phone identity is required even for passkey login');
+      return { recordId: rec.id, actor: rec.data.actor };
     });
-    if (!pk) denied('Unknown or inactive passkey');
-    const verified = await authEngine.read(tx => hasVerifiedContactInTx(tx, pk.actor));
-    if (!verified) denied('A verified email or phone identity is required even for passkey login');
 
     // Concurrent starts may have filled the channel during the awaited reads.
     // Check and publish in one synchronous turn, with a fresh expiry clock.
@@ -592,9 +596,11 @@ export function createAuthChannel({
     const challengeId = nextId('chg');
     const challenge = randomBytes(32).toString('base64url');
     const expiresAt = issuedAt + challengeTtlMs;
+    if (!Number.isSafeInteger(expiresAt)) invalid('Challenge deadline overflow');
     challenges.set(challengeId, {
       challenge,
       credentialId,
+      recordId: pk.recordId,
       actor: pk.actor,
       expiresAt,
     });
@@ -611,7 +617,12 @@ export function createAuthChannel({
     const entry = challenges.get(challengeId);
     challenges.delete(challengeId); // One-time challenge consumption
     pruneExpiredChallenges(at);
-    if (!entry || entry.expiresAt < at) denied('Challenge missing or expired');
+    if (!entry || entry.expiresAt <= at) denied('Challenge missing or expired');
+    function liveTime() {
+      const time = now();
+      if (time >= entry.expiresAt) denied('Challenge expired');
+      return time;
+    }
 
     let valid = false;
     if (passkeyVerifier) {
@@ -645,9 +656,15 @@ export function createAuthChannel({
       denied('Invalid passkey attestation');
     }
 
-    // Single atomic transaction: recheck verified contact + record rate-limited
-    // AuthLoginEvent + issue session together or roll back all of them.
+    // The verifier ran outside the transaction. Protect the original
+    // credential record against retirement, reassignment or replacement
+    // while rechecking the contact and publishing the event and session.
+    const acceptedAt = liveTime();
     const session = await store.transact(async tx => {
+      const credential = await tx.get(sourceKey(authTenant, entry.recordId));
+      if (credential?.model !== 'AuthPasskey' || !credential.data.active ||
+          credential.data.actor !== entry.actor || credential.data.credentialId !== entry.credentialId)
+        denied('Passkey changed during verification');
       if (!(await hasVerifiedContactInTx(tx, entry.actor)))
         denied('A verified email or phone identity is required');
       await recordLoginEventInTx(tx, {
@@ -655,10 +672,10 @@ export function createAuthChannel({
         method: 'passkey',
         channel: 'passkey',
         outcome: 'ok',
-        at,
+        at: acceptedAt,
       });
       return identity.issueSessionInTransaction(tx, entry.actor);
-    });
+    }, { beforeCommit: liveTime });
     return { ...session, actor: entry.actor, method: 'passkey' };
   }
 
@@ -694,6 +711,7 @@ export function createAuthChannel({
   }
 
   return freezeDeep({
+    tenant,
     authEngine,
     registerIdentity,
     verifyIdentityWithProof,

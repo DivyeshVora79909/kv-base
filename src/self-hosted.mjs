@@ -141,7 +141,7 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
     if (authChannelConfig) {
       authChannel = typeof authChannelConfig.loginWithIdentifier === 'function'
         ? authChannelConfig
-        : createAuthChannel({ store: storage, tenant: descriptor.tenant, identity, clock, ...authChannelConfig });
+        : createAuthChannel({ ...authChannelConfig, store: storage, tenant: descriptor.tenant, identity, clock });
     }
     custody = createCredentialCustody({ catalog, keyring, getAuthority: tx => identity.getAuthorityInTransaction(tx), getRestoreFence, getPreviousRestoreFence: () => descriptor.previousIncarnations ?? [], clock });
     proofs = createIdentityProofs({ engine, identity, keyring, getRestoreFence, custody, providers, deliveryContext, contacts, channels, clock, ...(authChannel ? { authChannel } : {}), ...(proofPolicy ? { proofPolicy } : {}) });

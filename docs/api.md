@@ -2328,7 +2328,16 @@ are measured local observations, not a general capacity or heap guarantee.
   (via a trusted proof/OTP `contactVerifier`, rechecking actor ownership inside the committing
   transaction). Passkey login consumes signed attestations from an external verifier
   (`externalVerifierKey` / `passkeyVerifier`), keeping WebAuthn ceremony and enrollment external,
-  with bounded pending challenges (`maxPendingChallenges`) and expiry eviction. Legacy `/v1/login`,
+  with bounded pending challenges (`maxPendingChallenges`) and expiry eviction.
+  A one-use challenge belongs to one channel instance. Route completion to
+  that instance or begin again after eviction or restart. The original
+  credential record must remain active for the same actor and identifier.
+  The deadline is exclusive, checked at presentation, after external
+  verification and at the adapter's last precommit hook. Storage may take
+  longer to acknowledge a commit. Identity, channel, service and OTP
+  configuration must agree on `tenant`, including caller-supplied channels.
+  Host configuration binds the store, tenant, identity and clock.
+  Legacy `/v1/login`,
   direct `identity.login` (via `onLoginInTransaction`), `/v1/auth/identifier/login`,
   `/v1/auth/passkey/finish`, and `createIdentityProofs` OTP completion/failure all enforce
   mandatory verified contact, rolling rate limits, `AuthLoginEvent` recording and session

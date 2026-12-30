@@ -6,7 +6,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  createAuthChannel, createDerivedRuntime, createEngine, createIdentity, createKeyring, createMemoryStore, mutate,
+  createAuthChannel, createDerivedRuntime, createEngine, createIdentity, createKeyring, createMemoryStore, createService, mutate,
   openFoundationDbStore, openSqliteStore, openSurrealKvStore, prepareCatalog, readStateHistory, treeAggregate, treeReadWindow,
 } from '../src/index.mjs';
 import { rootKey, sourceKey, sourcePrefix } from '../src/keys.mjs';
@@ -1149,4 +1149,65 @@ contract('sparse repair / empty gaps cost at most two seeks, sparse visits follo
   await probe(64, 0, 2);
   assert.equal(await total(e, 'sparse'), 13n);
   await e.check({ projectionTenants: [tenant] });
+});
+
+for (const change of ['during verification', 'at publication', 'credential retired', 'credential replaced']) {
+  contract('passkey completion / ' + change, async (t, store) => {
+    let now = 100, finishing = false;
+    const actor = 'user', credentialId = 'fixture', session = 'fixture/session';
+    const channel = createAuthChannel({
+      store: {
+        ...store,
+        transact(fn, options = {}) {
+          return store.transact(fn, {
+            ...options,
+            async beforeCommit(event) {
+              if (finishing && change === 'at publication') now = 150;
+              await options.beforeCommit?.(event);
+            },
+          });
+        },
+      },
+      tenant, clock: () => now, challengeTtlMs: 50,
+      identity: {
+        tenant,
+        async issueSessionInTransaction(tx, id) {
+          await tx.set(session, { actor: id });
+          return { expiresAt: '1000' };
+        },
+      },
+      passkeyVerifier: async () => {
+        if (change === 'during verification') now = 151;
+        return true;
+      },
+    });
+    await channel.registerIdentity({ actor, kind: 'email', identifier: 'owner@example.test', trustedBootstrap: true });
+    const { id } = await channel.attachPasskey({ actor, credentialId });
+    const challenge = await channel.beginPasskeyLogin({ credentialId });
+    const db = channel.authEngine;
+    if (change.startsWith('credential')) {
+      const current = await db.read(tx => tx.get(sourceKey(db.tenant, id)));
+      if (change === 'credential retired') {
+        current.data.active = false;
+        await db.mutate([{ type: 'put', record: current }]);
+      } else {
+        await db.mutate([{ type: 'delete', id }]);
+        await channel.attachPasskey({ actor, credentialId });
+      }
+    }
+    finishing = true;
+    await assert.rejects(channel.finishPasskeyLogin(challenge), { code: 'UNAUTHENTICATED' });
+    assert.equal(await store.read(tx => tx.get(session)), undefined);
+    assert.equal((await channel.loginAnalytics()).total, 0n);
+    assert.equal(channel.pendingChallenges(), 0);
+    await channel.check();
+  });
+}
+
+test('auth scope / fixed tenant configurations must agree before serving requests', () => {
+  const store = createMemoryStore(), engine = engineFor(store, entries());
+  const identity = { tenant, async issueSessionInTransaction() {} };
+  assert.throws(() => createAuthChannel({ store, tenant: 'other', identity }), { code: 'INVALID_AUTH' });
+  const authChannel = createAuthChannel({ store, tenant: 'other', identity: { ...identity, tenant: 'other' } });
+  assert.throws(() => createService({ engine, identity, authChannel, logins: {} }), { code: 'INVALID_SERVICE' });
 });

@@ -31,7 +31,7 @@ export function serviceHandler({ engine, identity, logins, authChannel, operatio
   maxBodyBytes = 262144, maxResponseBytes = 4194304, maxActive = 32, maxPageSize = 100,
   requestTimeoutMs = 30000, maxUploadBytes = 16777216, maxDownloadBytes = maxUploadBytes, clock = Date.now, onError = () => {}, getHealth = () => ({ status: 'ok' }), admitRequest = callback => callback(), ...unknown }) {
   if (Object.keys(unknown).length || !engine?.catalog || !identity || identity.tenant !== engine.tenant || !logins
-    || (authChannel !== undefined && typeof authChannel?.loginWithIdentifier !== 'function')
+    || (authChannel !== undefined && (authChannel?.tenant !== engine.tenant || typeof authChannel.loginWithIdentifier !== 'function'))
     || typeof clock !== 'function' || typeof getHealth !== 'function' || typeof admitRequest !== 'function' || ![maxBodyBytes, maxResponseBytes, maxActive, maxPageSize, requestTimeoutMs, maxUploadBytes, maxDownloadBytes].every(finite)) fail('INVALID_SERVICE', 'Invalid service configuration');
   if (objects && (objects.tenant !== engine.tenant || !engine.catalog.models[objects.model]?.access)) fail('INVALID_SERVICE', 'Objects must use the fixed service tenant and catalog');
   if (requestTimeoutMs > 2147483647) fail('INVALID_SERVICE', 'Request timeout exceeds native timer range');

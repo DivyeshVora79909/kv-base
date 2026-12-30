@@ -170,7 +170,7 @@ export function createTenantHost({
     authChannel = authChannelConfig
       ? typeof authChannelConfig.loginWithIdentifier === 'function'
         ? authChannelConfig
-        : createAuthChannel({ store, tenant, identity, clock, ...authChannelConfig })
+        : createAuthChannel({ ...authChannelConfig, store, tenant, identity, clock })
       : undefined;
     const objects =
       config.objects &&
