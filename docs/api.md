@@ -2058,11 +2058,18 @@ hints.stop(); // stops renewal. Already published information expires by TTL.
 
 Overlapping ordinary reads through the same advisory instance, derived
 runtime and partition can share one lookup. Each caller gets its own
-report object. The instance tracks at most `maxInFlight` prediction keys.
+report object. The instance tracks at most `maxInFlight + maxQueued` prediction keys.
 Completed reads leave no local cache. A fresh `refresh: true` request
 bypasses and detaches any earlier shared read for that key. Later readers
 stop joining a slow lookup after the shorter of `ttlMs` and `timeoutMs`.
 The underlying KV read still has the store's own deadline.
+
+At most `maxInFlight` cache commands run concurrently (default 16).
+Up to `maxQueued` additional reads (default 64) wait in arrival order
+within their original timeout. Set it to zero for immediate fallback.
+An expired queued read never starts. When the queue fills or all active
+commands are stalled, predictions fall back to KV. Optional publications
+can be dropped at capacity. Bound application concurrency separately.
 
 Each instance owns an ephemeral server ID. `publishPresence()` also works
 without a timer. The default observations use OS CPU counter deltas and

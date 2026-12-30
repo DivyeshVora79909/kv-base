@@ -28,11 +28,12 @@ function cpuCounters() {
  */
 export function createDragonflyAdvisories({
   client, deployment, clock = Date.now, sampleSystem,
-  ttlMs = 15000, timeoutMs = 100, maxInFlight = 16, maxBytes = 65536,
+  ttlMs = 15000, timeoutMs = 100, maxInFlight = 16, maxQueued = 64, maxBytes = 65536,
 } = {}) {
   if (typeof client?.sendCommand !== 'function' || typeof clock !== 'function' ||
       typeof deployment !== 'string' || !deployment ||
       (sampleSystem !== undefined && typeof sampleSystem !== 'function') ||
+      !natural(maxQueued) || maxQueued > 2147483647 ||
       ![ttlMs, timeoutMs, maxInFlight, maxBytes].every(n => natural(n) && n > 0 && n <= 2147483647))
     invalid();
 
@@ -53,17 +54,41 @@ export function createDragonflyAdvisories({
     return { cpuAvailable, memoryAvailable: freemem() / totalmem() };
   }
 
-  // Keep timed-out commands counted until their actual settlement. An
-  // unreachable server cannot leave an unlimited trail of pending promises.
-  async function command(args) {
-    if (pending >= maxInFlight) return;
-    pending++;
-    let deadline;
-    const request = Promise.resolve().then(() => client.sendCommand(args))
-      .catch(() => undefined).finally(() => { pending--; });
-    try {
-      return await Promise.race([request, new Promise(resolve => { deadline = setTimeout(resolve, timeoutMs); })]);
-    } finally { clearTimeout(deadline); }
+  // Queue compact reads only. A queued request spends its original time
+  // budget. Keep a timed-out command counted until the client settles it.
+  const waiting = new Set();
+  let stalled = 0;
+  function command(args) {
+    if (pending >= maxInFlight &&
+        (args[0] !== 'GETRANGE' || waiting.size >= maxQueued || stalled === pending)) return;
+    return new Promise(resolve => {
+      const until = performance.now() + timeoutMs;
+      let expired = false;
+      function expire() {
+        if (!waiting.delete(start)) stalled++;
+        expired = true;
+        resolve();
+      }
+      const timer = setTimeout(expire, timeoutMs);
+      function start() {
+        waiting.delete(start);
+        if (performance.now() >= until) {
+          clearTimeout(timer);
+          resolve();
+          return;
+        }
+        pending++;
+        Promise.resolve().then(() => client.sendCommand(args)).catch(() => undefined).then(value => {
+          clearTimeout(timer);
+          if (expired) stalled--;
+          pending--;
+          resolve(value);
+          while (pending < maxInFlight && waiting.size) waiting.values().next().value();
+        });
+      }
+      if (pending < maxInFlight) start();
+      else waiting.add(start);
+    });
   }
 
   async function fetch(key) {
@@ -136,7 +161,7 @@ export function createDragonflyAdvisories({
       return structuredClone(await current.result);
 
     const result = observe(derived, spec, id, tuple, key, false);
-    if (!current && reading.size >= maxInFlight) return result;
+    if (!current && reading.size >= maxInFlight + maxQueued) return result;
     reading.set(key, { derived, started, result });
     try { return await result; }
     finally {

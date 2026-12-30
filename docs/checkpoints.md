@@ -1,5 +1,20 @@
 # Checkpoints and acceptance gates
 
+## Bounded prediction bursts, 2026-12-30 UTC
+
+At `d9b85896c2bb5771d1c12a4bcc6cf1c6ae1e8dab`, four local clients
+issued 64 simultaneous warm reads each. With one or 16 distinct keys
+per client, there were no store reads. With 64 keys per client, 192 of
+256 requests fell through to KV. The same workload on the revised
+adapter returned all 256 from Dragonfly with zero KV reads and at most
+16 active commands per client. Each distinct key still requires its
+own cache lookup. Saturation and timeout still allow fallback.
+
+The check used Node v24.22.1 and Dragonfly 2.2.1 on one machine with
+Memory, SQLite, SurrealKV 1.4.0 and FoundationDB 7.3.81 in turn.
+`node --test --test-reporter=tap test/dragonfly.test.mjs` passed all
+14 tests with the local socket, including queue expiry and errors.
+
 ## Concurrent advisory reads, 2026-12-30 UTC
 
 At `19426d5365a89caaf2e270c7c00d14bf624691d3` the packaged native

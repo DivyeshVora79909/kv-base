@@ -301,3 +301,71 @@ test('new callers can bypass a stalled shared read after the join deadline', { t
     await slow;
   }
 });
+
+test('four adapters each read 64 distinct warm predictions without overflowing to storage', async t => {
+  const f = await fixture(t), e = f.engine();
+  let reads = 0;
+  const engine = { ...e, derived: { ...e.derived, readEstimate(...args) {
+    reads++;
+    return e.derived.readEstimate(...args);
+  } } };
+  const hosts = Array.from({ length: 4 }, () => f.host());
+  const read = (h, i) => h.readPrediction(engine, 'ownerLoad', ['A', 'mail_' + i]);
+  for (let i = 0; i < 64; ++i) await read(hosts[0], i);
+  for (const width of [1, 16, 64]) {
+    reads = 0;
+    f.commands.length = 0;
+    const all = await Promise.all(hosts.flatMap(h => Array.from({ length: 64 }, (_, i) => read(h, i % width))));
+    assert.equal(reads, 0, 'store reads for ' + width + ' distinct keys per client');
+    assert.equal(f.commands.length, width * hosts.length);
+    assert.ok(all.every(r => r.source === 'dragonfly' && r.aggregates.jobs === '0'));
+  }
+});
+
+test('a full advisory queue has a finite deadline and never sends an expired read', { timeout: 3000 }, async t => {
+  const f = await fixture(t), e = f.engine();
+  const delayed = Promise.withResolvers(), entered = Promise.withResolvers();
+  let calls = 0;
+  const client = { sendCommand() {
+    calls++;
+    entered.resolve();
+    return delayed.promise;
+  } };
+  const a = f.host({ client, maxInFlight: 1, maxQueued: 1, timeoutMs: 75 });
+  for (const maxQueued of [-1, 0.5, Infinity]) assert.throws(() => f.host({ maxQueued }), { code: 'INVALID_ADVISORY' });
+  const read = i => a.readPrediction(e, 'ownerLoad', ['A', String(i)]);
+  const running = read(1);
+  await entered.promise;
+  let finished = false;
+  const queued = read(2).then(r => { finished = true; return r; });
+  assert.equal((await read(3)).source, 'kv');
+  assert.equal(finished, false);
+  assert.deepEqual((await Promise.all([running, queued])).map(r => r.source), ['kv','kv']);
+  delayed.resolve('');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 1);
+});
+
+test('queued cache reads drain in order with bounded concurrency, even after an error', { timeout: 4000 }, async t => {
+  const entered = Array.from({ length: 4 }, () => Promise.withResolvers());
+  const f = await fixture(t), gates = [], a = f.host({
+    maxInFlight: 1, maxQueued: 3,
+    client: { async sendCommand(args) {
+      const gate = Promise.withResolvers();
+      entered[gates.length].resolve();
+      gates.push(gate);
+      await gate.promise;
+      return f.connection.sendCommand(args);
+    } },
+  });
+  const finished = [];
+  const requests = [0, 1, 2, 3].map(i => a.readPresence('host' + i).then(() => finished.push(i)));
+  for (let i = 0; i < 4; ++i) {
+    await entered[i].promise;
+    assert.equal(gates.length, i + 1);
+    if (!i) gates[i].reject(Error('offline'));
+    else gates[i].resolve();
+  }
+  await Promise.all(requests);
+  assert.deepEqual(finished, [0,1,2,3]);
+});
