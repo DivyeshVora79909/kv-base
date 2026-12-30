@@ -586,33 +586,20 @@ export function createRootScheduler({
   }
   // Count only selected queues. Unrelated future backlog never sets the
   // worker target. A custom unsorted minimum can prove only one due item.
-  async function countSelected(page, current) {
-    const counts = new Map();
-    let due = 0n,
-      unordered = 0;
-    await Promise.all(
-      page.map(async group => {
-        const { engine, scope } = group;
-        try {
-          let count;
-          if (engine.catalog.indexes[scope.view].orderedMinima.includes(group.due)) {
-            count = await engine.read(tx => countThrough(tx, engine.catalog, scope, current));
-            due += BigInt(count);
-          } else {
-            count = 1;
-            unordered++;
-          }
-          counts.set(group, count);
-          if (!count) mark(group);
-        } catch (error) {
-          backoff(group);
-          mark(group);
-          report(error);
-          counts.set(group, 0);
-        }
-      }),
-    );
-    return { counts, due, unordered };
+  async function countCandidate(group, current) {
+    const { engine, scope } = group;
+    if (!engine.catalog.indexes[scope.view].orderedMinima.includes(group.due))
+      return { count: 1, ordered: false };
+    try {
+      const count = await engine.read(tx => countThrough(tx, engine.catalog, scope, current));
+      if (!count) mark(group);
+      return { count, ordered: true };
+    } catch (error) {
+      backoff(group);
+      mark(group);
+      report(error);
+      return { count: 0, ordered: true };
+    }
   }
   async function admit({ maxJobs = 100, resource = '' } = {}, automatic = false) {
     if (!positive(maxJobs)) invalid();
@@ -635,20 +622,35 @@ export function createRootScheduler({
     // running, start additional workers after its last reserved rank.
     const startRank = new Map();
     for (const { id, end } of active) startRank.set(id, Math.max(startRank.get(id) ?? 0, end));
-    const selected = [];
-    for (const group of page) {
-      if ((activePerGroup.get(group.id) ?? 0) >= groupCap(group) || dirty.has(group) || notices.has(group.id)) continue;
-      if (startRank.has(group.id) && BigInt(startRank.get(group.id)) >= group.row.contributions.count) continue;
-      if (!permits(group.admitWhen, system, current)) {
-        group.retryAt = current + BigInt(retryMs);
-        mark(group);
-        continue;
+    const counts = new Map();
+    let due = 0n, unordered = 0, cursor = 0;
+    while (cursor < page.length && counts.size < slots) {
+      const batch = [];
+      while (cursor < page.length && batch.length < slots - counts.size) {
+        const group = page[cursor++];
+        if ((activePerGroup.get(group.id) ?? 0) >= groupCap(group) || dirty.has(group) || notices.has(group.id)) continue;
+        if (startRank.has(group.id) && BigInt(startRank.get(group.id)) >= group.row.contributions.count) continue;
+        if (!permits(group.admitWhen, system, current)) {
+          group.retryAt = current + BigInt(retryMs);
+          mark(group);
+          continue;
+        }
+        batch.push(group);
       }
-      selected.push(group);
-      if (selected.length === slots) break;
+      if (!batch.length) break;
+      const sizes = await Promise.all(batch.map(group => countCandidate(group, current)));
+      for (const [i, group] of batch.entries()) {
+        const { count, ordered } = sizes[i];
+        // The total may include future jobs. If this host already reserved
+        // the whole due prefix, fill the slot from the rest of this page.
+        if (startRank.has(group.id) && startRank.get(group.id) >= count) continue;
+        counts.set(group, count);
+        if (ordered) due += BigInt(count);
+        else unordered++;
+      }
     }
-    if (!selected.length) return { tasks: [] };
-    const { counts, due, unordered } = await countSelected(selected, current);
+    if (!counts.size) return { tasks: [] };
+    const selected = [...counts.keys()];
     const load = capacity
       ? {
           ...(await indexes.demand(resource, current)),

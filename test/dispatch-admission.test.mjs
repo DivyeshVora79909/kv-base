@@ -13,9 +13,9 @@ async function queues(rows) {
     name: 'admission', version: '1', models: { Task: { schema, ...queue.declaration } },
   });
   const store = createMemoryStore(), tenant = 'one', engine = createEngine({ store, catalog, tenant });
-  await engine.mutate(rows.map(([id, group]) => ({
+  await engine.mutate(rows.map(([id, group, dueAt = '1']) => ({
     type: 'put',
-    record: { id, owner: 'u', tenant, model: 'Task', createdAt: '0', data: { group, state: 'pending', dueAt: '1' } },
+    record: { id, owner: 'u', tenant, model: 'Task', createdAt: '0', data: { group, state: 'pending', dueAt } },
   })));
   return { queue, engine };
 }
@@ -152,6 +152,36 @@ test('overlapping dispatches skip in-flight ranks and release the remaining slot
     await started.promise;
     await scheduler.dispatch({ maxJobs: 3 });
     assert.deepEqual(calls, [['high', 0, 1], ['high', 1, 1], ['low', 0, 1]]);
+  } finally {
+    release.resolve();
+    await first;
+  }
+});
+
+test('future ranks in a busy group cannot hide another eligible queue', { timeout: 5000 }, async t => {
+  const { queue, engine } = await queues([['a', 'high'], ['b', 'high', '10'], ['c', 'low']]);
+  const calls = [], started = Promise.withResolvers(), release = Promise.withResolvers();
+  let now = 1;
+  const subscriptions = queue.subscriptions(engine, ['high', 'low'], async ({ partition, offset, maxJobs }) => {
+    calls.push([partition[0], offset, maxJobs]);
+    if (calls.length === 1) {
+      started.resolve();
+      await release.promise;
+    }
+    return { outcomes: [1] };
+  }).map(e => ({ ...e, priority: e.resource === 'high' ? -1 : 0 }));
+  const scheduler = createRootScheduler({
+    subscriptions, clock: () => now, maxWorkersPerGroup: 2, concurrency: 2, jobsPerWorker: 1,
+  });
+  t.after(scheduler.stop);
+  const first = scheduler.dispatch({ maxJobs: 1 });
+  try {
+    await started.promise;
+    await scheduler.dispatch({ maxJobs: 2 });
+    assert.deepEqual(calls, [['high', 0, 1], ['low', 0, 1]]);
+    now = 10;
+    await scheduler.dispatch({ maxJobs: 2 });
+    assert.deepEqual(calls[2], ['high', 1, 1]);
   } finally {
     release.resolve();
     await first;

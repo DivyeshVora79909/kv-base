@@ -1,5 +1,20 @@
 # Checkpoints and acceptance gates
 
+## Available worker ranks, 2026-12-30 UTC
+
+At `3256637e17fd66b999aa530437103904a08fb5d4` the native package run
+passed 1183 tests with zero skips. In a new two-worker regression, one
+active priority root had a single due job and another future job. The
+other eligible queue got no worker. Dispatch now checks the remaining
+due prefix against local reservations and continues on the same bounded
+page. Advancing the clock admits the next rank of the original queue.
+
+On Node v24.22.1 the updated scheduler, dispatch and tenant-host tests
+passed 50 checks. Running
+`node --test --test-concurrency=4 --test-reporter=tap test/*.test.mjs`
+passed 859 with 166 FoundationDB skips. Rank positions remain local
+hints and can shift under concurrent edits.
+
 ## State windows and generated validation, 2026-12-30 UTC
 
 The packaged native suite at `85e829d8e8dbb268b8bf885dd4fb229f445f381d`

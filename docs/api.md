@@ -1748,7 +1748,10 @@ O(log n) node reads per group and reads no task bodies. `selectedDue` sums
 these counts as a bigint. `selectedGroups` includes the `unorderedGroups`
 whose custom minimum permits only a conservative one-job offer each.
 With `jobsPerWorker`, start with selected due work plus one per unordered group.
-Selected counts exclude roots at their worker cap. Subtract only the unfilled portion of each
+Selected counts exclude roots at their worker cap or whose entire due
+prefix this host already reserved. Future jobs in a busy root cannot
+occupy a slot ahead of other eligible roots on the same bounded page.
+Subtract only the unfilled portion of each
 active worker's target in scope, then divide positive remaining demand by the
 target and round up. Job reservations and concurrency still cap dispatch. Group
 shares are capped at the respective count. These observations can come
