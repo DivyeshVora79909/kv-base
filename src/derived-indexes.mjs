@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { forBatches, readBatches } from './kv-data.mjs';
 import { prepareCatalog } from './catalog.mjs';
 import { checkProjectionSource, checkSharedProjection, derivedManifestDescriptor, validGeneration } from './catalog-storage.mjs';
 import { resolveIndex } from './index-declaration.mjs';
@@ -85,14 +86,19 @@ async function sourceGeneration(tx, catalog, tenant, projectionId) {
   return gen.generation;
 }
 
-async function readSourceHeader(tx, catalog, scope, generation) {
-  const rawKey = physicalRootKey(catalog, scope);
-  generation ??= await sourceGeneration(tx, catalog, scope.tenant);
-  const key = generation > 0
-    ? `generation/v1/${canonical(scope.tenant)}/${catalog.storageId}/${generation}/${rawKey}`
-    : rawKey;
-  const raw = await tx.get(key);
-  return readPhysicalHeader(catalog, scope.view, raw);
+async function sourceHeaders(tx, catalog, scopes, projectionId) {
+  const generations = new Map();
+  await forBatches(new Set(scopes.map(s => s.tenant)), 8, async tenant => {
+    generations.set(tenant, await sourceGeneration(tx, catalog, tenant, projectionId));
+  });
+  const keys = scopes.map(scope => {
+    const rawKey = physicalRootKey(catalog, scope), generation = generations.get(scope.tenant);
+    return generation > 0
+      ? `generation/v1/${canonical(scope.tenant)}/${catalog.storageId}/${generation}/${rawKey}`
+      : rawKey;
+  });
+  const rows = await readBatches(tx, keys);
+  return rows.map((raw, i) => readPhysicalHeader(catalog, scopes[i].view, raw));
 }
 
 /** Compile declarative derived indexes (indexes over index summaries) with
@@ -220,38 +226,50 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     };
   }
 
-  async function markDirty(tx, spec, srcKey, sourceScope, changedMask) {
-    const shard = shardOf(srcKey, spec.shards);
-    const pKey = pendingKey(spec.id, shard, srcKey);
-    const existing = await tx.get(pKey);
-    if (existing) {
-      const mergedMask = BigInt(existing.changedMask) | changedMask;
-      if (mergedMask === BigInt(existing.changedMask)) return false; // Coalesced no-op
-      await tx.set(pKey, {
-        ...existing,
-        changedMask: mergedMask.toString(),
-      });
-      return true;
-    }
-    const now = Number(clock());
-    await tx.set(pKey, {
-      firstDirtyAt: now,
-      changedMask: changedMask.toString(),
-      sourceScope,
-      srcKey,
-      shard,
+  function checkMarker(spec, marker, srcKey, shard) {
+    const scope = marker?.sourceScope;
+    const parent = spec.source.kind === 'derived' && specs[spec.source.derivedId];
+    if (!scope || scope.view !== (parent ? parent.view : spec.sourceView) ||
+        !Number.isSafeInteger(marker.firstDirtyAt) || marker.firstDirtyAt < 0 ||
+        marker.srcKey !== srcKey || marker.shard !== shard ||
+        (parent ? parent.id + ':' + canonical([scope.tenant, scope.partition]) : rootKey(catalog, scope)) !== srcKey)
+      fail('CORRUPT_STATE', 'Dirty marker identity mismatch');
+  }
+
+  // Each source contributes once per projection. Protect both the absence
+  // and the presence of its marker before issuing independent writes.
+  async function markDirtyBatch(tx, items) {
+    if (!items.length) return;
+    const shards = items.map(({ spec, srcKey }) => shardOf(srcKey, spec.shards));
+    const keys = items.map(({ spec, srcKey }, i) => pendingKey(spec.id, shards[i], srcKey));
+    if (new Set(keys).size !== keys.length) invalid('Repeated dirty source in one batch');
+    const previous = await readBatches(tx, keys);
+    await forBatches(items, 8, async ({ spec, srcKey, sourceScope, mask, observation }, i) => {
+      const existing = previous[i], shard = shards[i];
+      // Estimators must treat an extended mask as pre-existing debt too.
+      if (observation) observation.wrote = existing === undefined;
+      if (existing !== undefined) {
+        checkMarker(spec, existing, srcKey, shard);
+        const merged = BigInt(existing.changedMask) | mask;
+        if (merged !== BigInt(existing.changedMask))
+          await tx.set(keys[i], { ...existing, changedMask: merged.toString() });
+        return;
+      }
+      const firstDirtyAt = Number(clock());
+      if (!Number.isSafeInteger(firstDirtyAt) || firstDirtyAt < 0) invalid('Invalid dirty marker clock');
+      await tx.set(keys[i], { firstDirtyAt, changedMask: mask.toString(), sourceScope, srcKey, shard });
+      await tx.set(readyKey(spec.id, shard, firstDirtyAt, srcKey), 1);
     });
-    await tx.set(readyKey(spec.id, shard, now, srcKey), 1);
-    return true;
   }
 
   async function applyDerivedBatchInTx(tx, spec, items, seeding = false) {
     if (spec.consistency === 'eventual' || spec.shared)
       await checkSharedProjection(tx, catalog, spec.id, seeding);
     // items: [{ srcKey, sourceScope, header }]
-    const edits = partitionEdits(derivedCatalog, new Map());
     const touchedPartitions = new Map();
-    const beforeHeaders = new Map();
+    const edits = partitionEdits(derivedCatalog, new Map(), (_, scope, before, after) => {
+      touchedPartitions.set(canonical([scope.tenant, scope.partition]), { scope, before, after });
+    });
     const persistedByPartition = new Map(); // pKey -> Map<srcKey, { contributions, sourceDigest }>
 
     const recordPersisted = (pKey, srcKey, contributions, sourceDigest) => {
@@ -263,9 +281,10 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
       map.set(srcKey, { contributions, sourceDigest });
     };
 
-    for (const { srcKey, sourceScope, header } of items) {
-      const cKey = contribKey(spec.id, srcKey);
-      const oldOcc = await tx.get(cKey);
+    const keys = items.map(({ srcKey }) => contribKey(spec.id, srcKey));
+    const previous = await readBatches(tx, keys);
+    for (const [i, { srcKey, sourceScope, header }] of items.entries()) {
+      const cKey = keys[i], oldOcc = previous[i];
       const newOcc = projectToOccurrence(spec, srcKey, sourceScope, header);
       const digest = headerDigest(header);
       if (oldOcc && (!newOcc || canonical([oldOcc.tenant, oldOcc.partition]) !== canonical([newOcc.tenant, newOcc.partition]))) {
@@ -279,11 +298,9 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
       for (const occ of [oldOcc, newOcc]) {
         if (!occ) continue;
         const pKey = canonical([occ.tenant, occ.partition]);
-        if (!touchedPartitions.has(pKey)) {
-          const scope = { tenant: occ.tenant, view: spec.view, partition: occ.partition };
-          touchedPartitions.set(pKey, scope);
-          beforeHeaders.set(pKey, await tx.get(rootKey(derivedCatalog, scope)));
-        }
+        // Reserve the slot in source order. Storage completions may arrive
+        // out of order, but validators and child projections must not.
+        touchedPartitions.set(pKey, undefined);
       }
       edits.add(oldOcc ? [oldOcc] : [], newOcc ? [newOcc] : []);
       if (newOcc) await tx.set(cKey, newOcc);
@@ -296,8 +313,8 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     // Enforce declared derived validators on every touched final root before
     // committing so a rejecting validator aborts the entire transaction.
     if (spec.contract.validators?.length) {
-      for (const scope of touchedPartitions.values()) {
-        const aggregates = await treeAggregate(tx, derivedCatalog, scope);
+      for (const { scope, after } of touchedPartitions.values()) {
+        const { aggregates } = summaryFromHeader(spec, after);
         for (const rule of spec.contract.validators) {
           const ok = rule.implementation.validate(structuredClone(aggregates), { scope: structuredClone(scope) });
           if (ok && typeof ok.then === 'function') Promise.resolve(ok).catch(() => {});
@@ -310,9 +327,8 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     const downstream = derivedSubscribers[spec.id] ?? [];
     const changedResults = [];
     const downstreamByChild = new Map(); // childId -> { child, items: [] }
-    for (const [pKey, scope] of touchedPartitions) {
-      const before = beforeHeaders.get(pKey);
-      const after = await tx.get(rootKey(derivedCatalog, scope));
+    const dirty = [];
+    for (const [pKey, { scope, before, after }] of touchedPartitions) {
       const dSrcKey = `${spec.id}:${pKey}`;
       changedResults.push({ derivedId: spec.id, partition: scope.partition, before, after });
       if (!downstream.length) continue;
@@ -328,10 +344,11 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
           }
           bucket.items.push({ srcKey: dSrcKey, sourceScope: scope, header: after });
         } else {
-          await markDirty(tx, child, dSrcKey, scope, mask);
+          dirty.push({ spec: child, srcKey: dSrcKey, sourceScope: scope, mask });
         }
       }
     }
+    await markDirtyBatch(tx, dirty);
     for (const { child, items } of downstreamByChild.values()) {
       await applyDerivedBatchInTx(tx, child, items, seeding);
     }
@@ -426,7 +443,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
       return rootKey(derivedCatalog, { tenant: '__derived__', view: spec.view, partition });
     });
     const epochs = items.map(({ est }) => est.epoch());
-    const headers = await store.read(tx => tx.getMany(keys));
+    const headers = await store.read(tx => readBatches(tx, keys));
 
     // On first local notification account for pre-existing durable work.
     // Explicit refreshes below also check upstream work in the same snapshot.
@@ -596,7 +613,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
    * `transitions`: [{ tenant, view, partition, beforeHeader, afterHeader }]
    */
   async function recordSourceTransitions(tx, transitions) {
-    const marked = [];
+    const marked = [], dirty = [];
     const txBySpec = new Map(); // derivedId -> { spec, items: [] }
     for (const { tenant, view, partition, beforeHeader, afterHeader } of transitions) {
       const subs = sourceSubscribers[view];
@@ -616,11 +633,13 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
           }
           bucket.items.push({ srcKey, sourceScope: scope, header: afterHeader });
         } else {
-          const wrote = await markDirty(tx, spec, srcKey, scope, mask);
-          marked.push({ derivedId: spec.id, srcKey, sourceScope: scope, wrote, beforeHeader, afterHeader });
+          const observation = { derivedId: spec.id, srcKey, sourceScope: scope, beforeHeader, afterHeader };
+          marked.push(observation);
+          dirty.push({ spec, srcKey, sourceScope: scope, mask, observation });
         }
       }
     }
+    await markDirtyBatch(tx, dirty);
     for (const { spec, items } of txBySpec.values()) {
       await applyDerivedBatchInTx(tx, spec, items);
     }
@@ -634,13 +653,16 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
   async function transactWithDerived(scopesToWatch, mutationFn) {
     let observed = [];
     const result = await store.transact(async tx => {
-      const normalized = scopesToWatch.map(s => {
+      const distinct = new Map();
+      for (const s of scopesToWatch) {
         const idx = resolveIndex(catalog, s.index);
-        return { tenant: s.tenant, view: idx.view, partition: s.partition };
-      });
-      const before = await Promise.all(normalized.map(s => readSourceHeader(tx, catalog, s)));
+        const scope = { tenant: s.tenant, view: idx.view, partition: decodeDomain(idx.contract.partition, s.partition) };
+        distinct.set(rootKey(catalog, scope), scope);
+      }
+      const normalized = [...distinct.values()];
+      const before = await sourceHeaders(tx, catalog, normalized);
       const res = await mutationFn(tx);
-      const after = await Promise.all(normalized.map(s => readSourceHeader(tx, catalog, s)));
+      const after = await sourceHeaders(tx, catalog, normalized);
       const transitions = normalized.map((s, i) => ({
         ...s,
         beforeHeader: before[i],
@@ -761,34 +783,28 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
         started.push(est);
       }
       outcome = await store.transact(async tx => {
-        const markers = await tx.getMany(candidates.map(c => c.pendingKey));
+        const markers = await readBatches(tx, candidates.map(c => c.pendingKey));
         const active = [];
         for (let i = 0; i < candidates.length; i++) {
           const marker = markers[i], candidate = candidates[i];
           if (marker === undefined) continue;
-          if (marker.srcKey !== candidate.srcKey || marker.shard !== candidate.shard)
-            fail('CORRUPT_STATE', 'Dirty marker identity mismatch');
+          checkMarker(spec, marker, candidate.srcKey, candidate.shard);
           active.push({ candidate, marker });
         }
         if (!active.length) return { processed: 0, changes: [], persistedByPartition: new Map() };
 
-        const items = [], generations = new Map();
-        for (const { marker } of active) {
-          let header;
-          if (spec.source.kind === 'index') {
-            const { tenant } = marker.sourceScope;
-            if (!generations.has(tenant)) generations.set(tenant, await sourceGeneration(tx, catalog, tenant, spec.id));
-            header = await readSourceHeader(tx, catalog, marker.sourceScope, generations.get(tenant));
-          } else {
-            header = await tx.get(rootKey(derivedCatalog, marker.sourceScope));
-          }
-          items.push({ srcKey: marker.srcKey, sourceScope: marker.sourceScope, header });
-        }
+        const scopes = active.map(({ marker }) => marker.sourceScope);
+        const headers = spec.source.kind === 'index'
+          ? await sourceHeaders(tx, catalog, scopes, spec.id)
+          : await readBatches(tx, scopes.map(scope => rootKey(derivedCatalog, scope)));
+        const items = active.map(({ marker }, i) => ({
+          srcKey: marker.srcKey, sourceScope: scopes[i], header: headers[i],
+        }));
         const { changes, persistedByPartition } = await applyDerivedBatchInTx(tx, spec, items);
-        for (const { candidate, marker } of active) {
+        await forBatches(active, 8, async ({ candidate, marker }) => {
           await tx.delete(candidate.pendingKey);
           await tx.delete(readyKey(derivedId, candidate.shard, marker.firstDirtyAt, marker.srcKey));
-        }
+        });
         return { processed: active.length, changes, persistedByPartition };
       });
     } catch (error) {
@@ -868,11 +884,12 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
         if (spec.consistency === 'transactional') {
           items.push({ srcKey, sourceScope: scope, header });
         } else {
-          await markDirty(tx, spec, srcKey, scope, spec.subscribedMask);
+          items.push({ spec, srcKey, sourceScope: scope, mask: spec.subscribedMask });
         }
       }
       if (items.length) {
-        await applyDerivedBatchInTx(tx, spec, items, true);
+        if (spec.consistency === 'transactional') await applyDerivedBatchInTx(tx, spec, items, true);
+        else await markDirtyBatch(tx, items);
       }
     }
   }

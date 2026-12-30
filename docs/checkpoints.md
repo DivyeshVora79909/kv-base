@@ -1,5 +1,17 @@
 # Checkpoints and acceptance gates
 
+## Bulk projection reads and packed cursors, 2026-12-30 UTC
+
+The native suite at `0bafa02d1640429931cc75655038ea375bb4c6df` passed
+1133 tests with zero skips. On Node v24.22.1 the revised checkout passed
+832 tests with 166 FoundationDB skips using
+`node --test --test-concurrency=4 --test-reporter=tap test/*.test.mjs`.
+New tests count source header reads, check protected point batches and
+inject a failure during acknowledgement after the parent and child edits.
+A substituted source partition now aborts repair. Reverting a packed edit
+keeps both original revisions. The batching tests measure API calls.
+A store with a read cache can still load the same number of distinct keys.
+
 ## Index declarations and origin coverage, 2026-12-30 UTC
 
 At `a8b3a9edf623592d285074c7d556554172d08f9b` the native suite passed

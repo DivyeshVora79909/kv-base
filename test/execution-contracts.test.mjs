@@ -9,7 +9,8 @@ import {
   createAuthChannel, createDerivedRuntime, createEngine, createIdentity, createKeyring, createMemoryStore, createService, defineIndex, mutate,
   openFoundationDbStore, openSqliteStore, openSurrealKvStore, prepareCatalog, readStateHistory, treeAggregate, treeReadWindow,
 } from '../src/index.mjs';
-import { rootKey, sourceKey, sourcePrefix } from '../src/keys.mjs';
+import { createMutation } from '../src/stage.mjs';
+import { physicalRootKey, rootKey, sourceKey, sourcePrefix } from '../src/keys.mjs';
 import { causalAnchor, causalCalculations, causalDefinition, causalIndex, causalOutput, causalRecord } from '../examples/causal.mjs';
 
 const tenant = 'shop';
@@ -1243,4 +1244,90 @@ contract('index handles / add a second aggregate over populated dimensions and r
   assert.equal(await read(sourceIndex), 16n);
   assert.equal(await read(minimum.index), 7n);
   await fresh.check();
+});
+
+for (const packed of [false, true]) {
+  contract('bulk projection / one header read per physical root and bounded reports, packed=' + packed, async (t, store) => {
+    const catalog = entries({ projections: ['parent','strict'], packed });
+    const points = [], batches = [], scans = [];
+    const e = engineFor({ ...store, transact: (fn, options) => store.transact(tx => fn({
+      ...tx,
+      get(key) { points.push(key); return tx.get(key); },
+      getMany(keys) { batches.push(keys); return tx.getMany(keys); },
+      scan(query) { scans.push(query); return tx.scan(query); },
+    }), options) }, catalog);
+    const rows = Array.from({ length: 16 }, (_, i) => entry('line-' + i, i, i + 1));
+    const roots = rows.map((_, i) => physicalRootKey(catalog, { tenant, index: sourceIndex, partition: [BigInt(i)] }));
+    const groupRead = part => batches.some(keys => keys.length === rows.length && keys.every(k => k.includes(part)));
+    await e.mutate(rows);
+    assert.equal(await total(e, 'strict'), sum(rows));
+    const readKeys = points.concat(batches.flat());
+    for (const key of roots) assert.equal(readKeys.filter(k => k === key).length, 1);
+    assert.ok(groupRead('/dirty/pending/parent/'));
+    assert.ok(groupRead('/contrib/strict/'));
+    batches.length = scans.length = 0;
+    const result = await e.derived.reconcileBatch('parent', { limit: rows.length });
+    assert.equal(result.processed, rows.length);
+    assert.equal(scans.length, 0, 'discovery is outside the write transaction');
+    assert.ok(batches.some(keys => keys.length === roots.length && roots.every(k => keys.includes(k))));
+    assert.ok(groupRead('/contrib/parent/'));
+    assert.equal(await total(e, 'parent'), sum(rows));
+    await e.check({ projectionTenants: [tenant] });
+  });
+}
+
+contract('packed / reverted work preserves both cursor revisions and creates no new debt', async (t, store) => {
+  const catalog = entries({ projections: ['parent'], packed: true });
+  const e = engineFor(store, catalog);
+  const row = entry('line', 1, 7);
+  await e.mutate([row]);
+  await drain(e);
+  const key = physicalRootKey(catalog, { tenant, index: sourceIndex, partition: [1n] });
+  const before = await e.read(tx => tx.get(key));
+  assert.equal(Object.keys(before).length, 2);
+  await e.transact(async tx => {
+    const mutation = await createMutation(tx, catalog, tenant);
+    await mutation.stage([entry('line', 1, 9)]);
+    await mutation.stage([row]);
+    await mutation.finish();
+  });
+  assert.deepEqual(await e.read(tx => tx.get(key)), before);
+  assert.equal(await pending(e, 'parent'), 0);
+});
+
+contract('bulk projection / drain siblings and roll back acknowledgements on failure', async (t, store) => {
+  const catalog = entries({ projections: ['parent', 'child'] });
+  const e = engineFor(store, catalog);
+  const rows = Array.from({ length: 12 }, (_, i) => entry('line-' + i, i, i + 1));
+  await e.mutate(rows);
+  const before = await snapshot(store);
+  let started = 0, finished = 0;
+  const failing = engineFor({ ...store, transact: (fn, options) => store.transact(tx => fn({
+    ...tx, async delete(key) {
+      if (!key.includes('/dirty/ready/parent/')) return tx.delete(key);
+      if (++started === 1) throw Error('acknowledgement failed');
+      await new Promise(resolve => setImmediate(resolve));
+      await tx.delete(key);
+      finished++;
+    },
+  }), options) }, catalog);
+  await assert.rejects(failing.derived.reconcileBatch('parent'), /acknowledgement failed/);
+  assert.equal(started, 8);
+  assert.equal(finished, started - 1);
+  assert.deepEqual(await snapshot(store), before);
+  await drain(e);
+  assert.equal(await total(e, 'child'), sum(rows));
+});
+
+contract('bulk projection / never consume a marker with a substituted partition', async (t, store) => {
+  const e = engineFor(store, entries({ projections: ['parent'] }));
+  await e.mutate([entry('a', 1, 7), entry('b', 2, 3)]);
+  const [one, two] = await e.derived.discoverDirty('parent');
+  await store.transact(async tx => {
+    const [first, second] = await tx.getMany([one.pendingKey, two.pendingKey]);
+    await tx.set(one.pendingKey, { ...first, sourceScope: second.sourceScope });
+  });
+  const before = await snapshot(store);
+  await assert.rejects(e.derived.reconcileBatch('parent'), { code: 'CORRUPT_STATE' });
+  assert.deepEqual(await snapshot(store), before);
 });

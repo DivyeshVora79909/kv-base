@@ -4,8 +4,8 @@ import { rebuilding, checkTransition, checkWindows } from './constraints.mjs';
 import { readBatches } from './kv-data.mjs';
 import { validateRecord, projectRecord } from './catalog.mjs';
 import { canonical, decodeDomain, selectValue } from './values.mjs';
-import { rootKey, packedRootKey, ownerKey, sourceKey, catalogKey, incomingPrefix, incomingKey, claimKey, activeGenerationKey, definitionsKey } from './keys.mjs';
-import { partitionEdits, readRoot, treeAggregate } from './tree.mjs';
+import { physicalRootKey, readPhysicalHeader, ownerKey, sourceKey, catalogKey, incomingPrefix, incomingKey, claimKey, activeGenerationKey, definitionsKey } from './keys.mjs';
+import { partitionEdits, readTreeSummary, treeAggregate } from './tree.mjs';
 import { affectedPathContributors, loadPathSources } from './reference-path.mjs';
 
 // The engine collects scopes across composed mutations. Only the transaction
@@ -13,14 +13,6 @@ import { affectedPathContributors, loadPathSources } from './reference-path.mjs'
 export const stagedRoots = Symbol('staged roots');
 export const derivedHook = Symbol('derived hook');
 export const mappedTenant = Symbol('mapped tenant');
-const readHeader = async (tx, catalog, scope) => {
-  const idx = catalog.indexes?.[scope.view];
-  if (idx?.packKey !== undefined) {
-    const container = await tx.get(packedRootKey(catalog, scope.tenant, idx.packKey, scope.partition));
-    return container?.[scope.view];
-  }
-  return tx.get(rootKey(catalog, scope));
-};
 const fail = (code, message) => { throw Object.assign(new Error(message), { code }); };
 const equal = (a, b) => canonical(a) === canonical(b);
 function relations(catalog, record) {
@@ -156,7 +148,15 @@ export async function createMutation(tx, catalog, tenant, beforeTrees) {
     if (active?.generation !== 0 || active.catalog !== catalog.identity)
       fail('INVALID_MUTATION', 'An active generation requires its engine transaction');
   }
-  const entries = new Map(), originalRevisions = new Map(), beforeDerivedHeaders = hook ? new Map() : undefined;
+  const entries = new Map(), originalRevisions = new Map(), headers = hook ? new Map() : undefined;
+  // Keep the first and final header per subscribed ordering across all
+  // settlement stages. The tree already has both versions, even in a pack.
+  const capture = hook && ((key, scope, beforeHeader, afterHeader) => {
+    if (catalog.derivedGraph && !catalog.derivedGraph.sourceSubscribers[scope.view]) return;
+    const previous = headers.get(key);
+    if (previous) previous.afterHeader = afterHeader;
+    else headers.set(key, { ...scope, beforeHeader, afterHeader });
+  });
   let stages = 0;
   const referenceWork = { pathReads: 0, reverseVisits: 0, scannedKeys: 0 };
   let state = 'open';
@@ -229,15 +229,9 @@ export async function createMutation(tx, catalog, tenant, beforeTrees) {
       for (const id of affected) finals.set(id, byId.has(id) ? byId.get(id).next : originals.get(id));
       const finalContext = await loadPathSources(tx, catalog, tenant, [...finals.values()], referenceWork);
       stages++;
-      const projections = [], edits = partitionEdits(catalog,originalRevisions), changedIds = new Set(changed.map(command=>command.id));
+      const projections = [], edits = partitionEdits(catalog,originalRevisions,capture), changedIds = new Set(changed.map(command=>command.id));
       for (const [id, record] of finals) {
         const rows = record ? projectRecord(catalog, record, finalContext) : [];
-        if (beforeDerivedHeaders) {
-          for (const occ of [...before.get(id), ...rows]) {
-            const scope = scopeOf(occ), k = canonical(scope);
-            if (!beforeDerivedHeaders.has(k)) beforeDerivedHeaders.set(k, await readHeader(tx, catalog, scope));
-          }
-        }
         edits.add(before.get(id),rows,changedIds.has(id));
         const entry = entries.get(id);
         entry.next = record; entry.header ??= record; entry.nextOccurrences = rows;
@@ -266,7 +260,7 @@ export async function createMutation(tx, catalog, tenant, beforeTrees) {
       for (const entry of touched) if (entry.old && !entry.next) {
         const { id, model } = entry.old;
         for (const view of catalog.reverseViews[model] ?? []) {
-          if (await readRoot(tx, catalog, { tenant, view, partition:[id] }))
+          if ((await readTreeSummary(tx, catalog, { tenant, view, partition:[id] })).size)
             fail('DELETE_RESTRICTED', `Source ${id} still referenced`);
         }
         if (catalog.incomingModels.includes(model) && (await tx.scan({ prefix: incomingPrefix(catalog, tenant, id), limit: 1 })).length)
@@ -291,8 +285,12 @@ export async function createMutation(tx, catalog, tenant, beforeTrees) {
           for (const occurrence of [...oldOccurrences,...nextOccurrences])
             originalRevisions.delete(canonical(scopeOf(occurrence)));
         for (const [key,{scope,revision}] of originalRevisions) if (!scopes.has(key) && revision) {
-          const id=rootKey(catalog,scope), header=await tx.get(id);
-          if (header && header.revision!==revision) await tx.set(id,{...header,revision});
+          const id = physicalRootKey(catalog, scope), raw = await tx.get(id);
+          const header = readPhysicalHeader(catalog, scope.view, raw);
+          if (header && header.revision !== revision) {
+            const restored = { ...header, revision };
+            await tx.set(id, header === raw ? restored : { ...raw, [scope.view]: restored });
+          }
         }
       }
       if (!Array.isArray(extraScopes)) fail('INVALID_SCOPE', 'Expected final scope list');
@@ -337,14 +335,7 @@ export async function createMutation(tx, catalog, tenant, beforeTrees) {
       if (tx[stagedRoots] && tx[mappedTenant] === tenant) for (const [key, scope] of scopes) tx[stagedRoots].set(key, scope);
       if (hook && scopes.size) {
         const transitions = [];
-        for (const [key, scope] of scopes) {
-          const afterHeader = await readHeader(tx, catalog, scope);
-          transitions.push({
-            ...scope,
-            beforeHeader: beforeDerivedHeaders.get(key),
-            afterHeader,
-          });
-        }
+        for (const key of scopes.keys()) if (headers.has(key)) transitions.push(headers.get(key));
         const marked = await hook.recordSourceTransitions(tx, transitions);
         if (marked?.length) hook.observed.push(...marked);
       }

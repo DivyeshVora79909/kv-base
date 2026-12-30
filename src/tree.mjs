@@ -131,7 +131,7 @@ async function setHead(tx,catalog,scope,before,after) {
   else await tx.set(rootKey(catalog,scope),{head:after});
 }
 // Group projected occurrences without losing repeated membership slots.
-export function partitionEdits(catalog, originalRevisions) {
+export function partitionEdits(catalog, originalRevisions, onHeader) {
   const partitions = new Map();
   const packed = new Map();
   function collect(rows, side, changed) {
@@ -171,11 +171,11 @@ export function partitionEdits(catalog, originalRevisions) {
       // Disjoint roots own disjoint node keys. Overlap their I/O within this
       // transaction, draining the entire batch before validation or rollback.
       const edit = ({ scope, before, after, changed }) =>
-        editPartition(tx, catalog, scope, before, after, originalRevisions, changed);
+        editPartition(tx, catalog, scope, before, after, originalRevisions, changed, onHeader);
       const editPacked = async ({ tenant, packKey, partition, views }) => {
         const overlay = createPackedOverlay(tx, catalog, tenant, packKey, partition);
         for (const { scope, before, after, changed } of views.values()) {
-          await editPartition(overlay.viewTx(scope), catalog, scope, before, after, originalRevisions, changed);
+          await editPartition(overlay.viewTx(scope), catalog, scope, before, after, originalRevisions, changed, onHeader);
         }
         await overlay.flush();
       };
@@ -194,7 +194,7 @@ export function partitionEdits(catalog, originalRevisions) {
  * their head. Process a frontier together, then join from the leaves upwards.
  * A move removes its old key before the stable token gets its new position.
  */
-export async function editPartition(tx,catalog,scope,before,after,originalRevisions,sourceChanged) {
+export async function editPartition(tx,catalog,scope,before,after,originalRevisions,sourceChanged,onHeader) {
   const header=await tx.get(rootKey(catalog,scope));
   if (header!==undefined && (!header || typeof header.head!=='string')) fail('CORRUPT_STATE','Invalid root header');
   const writes=new Map(), c=context(tx,catalog,scope,writes);
@@ -324,10 +324,11 @@ export async function editPartition(tx,catalog,scope,before,after,originalRevisi
   if (originalRevisions && (sourceChanged || writes.size)) {
     const key=canonical(scope);
     if (!originalRevisions.has(key)) originalRevisions.set(key,{scope,revision:header?.revision});
-  }
-  if (originalRevisions && root && (sourceChanged || writes.size)) {
-    await tx.set(rootKey(catalog,scope),{head:token(root),revision:randomBytes(16).toString('hex'),
-      partition:scope.partition,size:root.size,aggregates:root.aggregates});
+    const nextHeader = root ? {head:token(root),revision:randomBytes(16).toString('hex'),
+      partition:scope.partition,size:root.size,aggregates:root.aggregates} : undefined;
+    if (nextHeader) await tx.set(rootKey(catalog,scope),nextHeader);
+    else await setHead(tx,catalog,scope,header?.head ?? null,null);
+    onHeader?.(key,scope,header,nextHeader);
   } else await setHead(tx,catalog,scope,header?.head ?? null,token(root));
 }
 export async function treeGet(tx,catalog,scope,key) {

@@ -112,6 +112,15 @@ workspace. Drain the batch before starting the next one or propagating a
 failure. Each group retains the sorted AVL bulk algorithm. Final checks
 and one commit still cover the complete mutation.
 
+The editor hands subscribers the headers it already read and staged. Keep
+the first and last versions across settlement and propagate only the final
+changed fields. A reverted ordering restores its own revision in the physical
+container. Reserve projection scopes in input order before overlapping reads.
+Group pending markers, source headers and previous contributions into protected
+point reads of at most 128 keys each. The worker checks the source identity,
+reads the active generation, applies the changes and clears both marker keys
+in the same transaction. Selection scans stay in a separate read transaction.
+
 Repeated references/participation require stable occurrence IDs and defined duplicate
 semantics. Structural occurrence count and distinct-source count are different.
 
