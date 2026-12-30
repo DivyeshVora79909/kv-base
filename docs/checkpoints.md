@@ -1,5 +1,23 @@
 # Checkpoints and acceptance gates
 
+## Compile projection graphs once, 2026-12-30 UTC
+
+At `5573451b2ab0faf6ba038e54c33c7ebfc93d789f` the native suite passed 1059
+tests with no skips. The eleven additional compiler cases failed on this
+baseline. The revised code passed all eleven with
+`node --test --test-name-pattern='projection compiler' test/execution-contracts.test.mjs`.
+The local suite passed 765 tests with 166 FoundationDB skips using
+`node --test --test-concurrency=4 --test-reporter=tap test/*.test.mjs`.
+
+Three Node v24.22.1 processes per revision used the owner-load catalog from
+`test/dragonfly.test.mjs`, one memory store, ten warmup engine constructions
+and 250 retained engines with distinct tenant IDs. The number of distinct
+`derived.derivedCatalog` objects fell from 250 to one. Median construction
+time went from 2265 ms to 12.2 ms. Median retained heap difference after
+`global.gc()` with `--expose-gc` fell from 7.31 MB to 2.65 MB. Catalog
+preparation, storage I/O, business operations and server startup are outside
+this measurement. Heap observations depend on GC and runtime version.
+
 ## Shared advisory observations, 2026-12-30 UTC
 
 The native suite at `0c28696620143c1aad7509c97ffe476991a0b74f` passed 1052

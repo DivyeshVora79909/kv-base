@@ -976,3 +976,38 @@ contract('subscriptions / separate tree size and an aggregate named size through
   assert.deepEqual(await counts(), [0, 0, 0, 0]);
   await e.check({ projectionTenants: [tenant] });
 });
+
+test('projection compiler / engines reuse immutable definitions and keep all working state independent', async () => {
+  const catalog = graphCatalog(), store = createMemoryStore();
+  const a = engineFor(store, catalog), b = engineFor(store, catalog);
+  assert.equal(a.derived.derivedCatalog === b.derived.derivedCatalog, true);
+  assert.equal(a.derived.specs === b.derived.specs, true);
+  assert.equal(a.derived.topoOrder === b.derived.topoOrder, true);
+  assert.ok(Object.isFrozen(a.derived.specs.parent));
+  assert.notEqual(a.derived, b.derived);
+  await a.mutate([entry('x', 2, 17)]);
+  assert.equal(a.derived.estimate('parent').bufferedCount, 1);
+  assert.equal(b.derived.estimate('parent').bufferedCount, 0);
+  await drain(b);
+  assert.equal(await total(a, 'child'), 17n);
+  assert.equal(a.derived.estimate('parent').bufferedCount, 1);
+  await a.derived.readEstimate('parent');
+  assert.equal(a.derived.estimate('parent').bufferedCount, 0);
+});
+
+for (const [reason, change] of Object.entries({
+  'unknown index': p => { p.source.index = ['Entry', ['group'], ['missing']]; },
+  'unknown field': p => { p.projection.inputs.x = { aggregate: 'missing' }; },
+  'bad partition selector': p => { p.projection.inputs.x = { partition: 1 }; },
+  'missing required input': p => { p.projection.inputs = {}; },
+  'extra input': p => { p.projection.inputs.y = { aggregate: 'total' }; },
+  'wrong order arity': p => { p.projection.order.push({ aggregate: 'total' }); },
+  'wrong partition arity': p => { p.projection.partition.push({ tenant: true }); },
+  'undeclared subscription': p => { p.subscribeFields = ['size']; },
+  'invalid shared flag': p => { p.shared = 'false'; },
+  'invalid declared constant': p => { p.projection.inputs.x = { constant: 'abc' }; },
+})) test('projection compiler / reject ' + reason + ' before opening any store', () => {
+  const p = projection('pending');
+  change(p);
+  assert.throws(() => prepareCatalog(entries().definition, { derivedIndexes: [p] }), { code: 'INVALID_DERIVED' });
+});

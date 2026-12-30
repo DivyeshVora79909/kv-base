@@ -2189,7 +2189,14 @@ are measured local observations, not a general capacity or heap guarantee.
   compatible orderings under one physical root key and one physical node key per record.
 - **Incremental derived indexes, sound dependencies and fair discovery (`createDerivedRuntime`)**:
   Declares `eventual` or `transactional` derived indexes over source index summaries or other
-  derived indexes, enforcing acyclicity at compilation. Dependency subscriptions are strictly
+  derived indexes. Catalog preparation resolves sources and validates graph
+  order, consistency, selected fields, tuple lengths, input names and constant
+  domains. Invalid declarations can now fail at preparation before an engine
+  opens. Tenant engines reuse one immutable compiled graph per prepared
+  catalog. Estimators, retry state and reconciliation cursors belong to the
+  runtime. Explicitly supplying the same runtime shares that runtime state.
+  Trusted functions are checked on real inputs at execution.
+  Dependency subscriptions are strictly
   deterministic: declarative `projection` specifications (`compileDeclarativeProjection`)
   infer dependencies from the selectors. The compiled `subscribedMask`
   distinguishes `{summary:'size'}` (permanent count) from a user-defined

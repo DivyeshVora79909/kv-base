@@ -3,6 +3,7 @@ import { validatePath, selectPath } from './reference-path.mjs';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { canonical, cloneData, freezeDeep, fingerprint, decodeDomain, assertJson, selectValue } from './values.mjs';
 import { standardMonoids } from './monoids.mjs';
+import { compileDerivedGraph } from './derived-graph.mjs';
 import { lowerIndexes } from './index-declaration.mjs';
 import { defineStateMachine } from './state-resources.mjs';
 
@@ -487,12 +488,10 @@ export function prepareCatalog(
   // eventual parent), and unknown sources at catalog preparation time.
   const derivedDescriptors = [];
   const derivedIds = new Set();
-  const derivedById = new Map();
   for (const def of allDerivedDefinitions) {
     const descriptor = derivedManifestDescriptor(def);
     if (derivedIds.has(descriptor.id)) fail(`Duplicate derived index ${descriptor.id}`);
     derivedIds.add(descriptor.id);
-    derivedById.set(descriptor.id, descriptor);
     if (descriptor.aggregates && typeof descriptor.aggregates === 'object') {
       for (const agg of Object.values(descriptor.aggregates)) {
         const impl = own(effectiveMonoids, agg?.monoid) ? effectiveMonoids[agg.monoid] : undefined;
@@ -509,40 +508,6 @@ export function prepareCatalog(
       usedValidators[rule.use] = { version: impl.version };
     }
     derivedDescriptors.push(descriptor);
-  }
-  if (derivedDescriptors.length) {
-    const inDeg = new Map();
-    const children = new Map();
-    for (const d of derivedDescriptors) inDeg.set(d.id, 0);
-    for (const d of derivedDescriptors) {
-      if (d.source.kind === 'derived') {
-        const parent = derivedById.get(d.source.derivedId);
-        if (!parent) fail(`Unknown upstream derived index ${d.source.derivedId}`, 'INVALID_DERIVED');
-        if (d.consistency === 'transactional' && !d.shared && parent.shared)
-          fail('A strict subscriber of a shared projection must declare shared scope', 'INVALID_DERIVED');
-        if (d.consistency === 'transactional' && parent.consistency !== 'transactional') {
-          fail(
-            `Transactional derived index ${d.id} cannot subscribe to eventual derived index ${parent.id}`,
-            'INVALID_DERIVED',
-          );
-        }
-        inDeg.set(d.id, inDeg.get(d.id) + 1);
-        if (!children.has(parent.id)) children.set(parent.id, []);
-        children.get(parent.id).push(d.id);
-      }
-    }
-    const q = [...inDeg.entries()].filter(([, deg]) => deg === 0).map(([id]) => id);
-    let visited = 0;
-    while (q.length) {
-      const cur = q.shift();
-      visited++;
-      for (const nxt of children.get(cur) ?? []) {
-        const nextDeg = inDeg.get(nxt) - 1;
-        inDeg.set(nxt, nextDeg);
-        if (nextDeg === 0) q.push(nxt);
-      }
-    }
-    if (visited !== derivedDescriptors.length) fail('Cyclic derived index dependency detected', 'INVALID_DERIVED');
   }
   const hasReferencePaths = Object.values(models).some(model => model.paths.length);
   const physicalIds = assignPhysicalIds(declared, indexes, previous);
@@ -569,7 +534,7 @@ export function prepareCatalog(
       viewBindings.get(index.view)?.every(b=>canonical(b.order[0])===canonical(b.inputs[agg.input])))
       .map(([name])=>name);
   }
-  return freezeDeep({
+  const prepared = {
     identity,
     manifest,
     storageId: manifest.storageId,
@@ -594,7 +559,10 @@ export function prepareCatalog(
     hasReferencePaths,
     reverseViews,
     incomingModels: [...incomingModels],
-  });
+  };
+  if (allDerivedDefinitions.length)
+    prepared.derivedGraph = compileDerivedGraph(prepareCatalog, prepared, allDerivedDefinitions, effectiveMonoids, effectiveValidators);
+  return freezeDeep(prepared);
 }
 
 export function validateRecord(prepared, record) {

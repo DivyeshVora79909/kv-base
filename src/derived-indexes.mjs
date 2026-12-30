@@ -6,11 +6,13 @@ import { standardMonoids } from './monoids.mjs';
 import { rootKey, physicalRootKey, readPhysicalHeader, activeGenerationKey, catalogKey, indexRootsPrefix, packedRootsPrefix } from './keys.mjs';
 import { partitionEdits, readTreeSummary, treeAggregate, treeSelect } from './tree.mjs';
 import { treeReadWindow } from './read-window.mjs';
-import { assertJson, canonical, decodeDomain, fail, fingerprint, freezeDeep } from './values.mjs';
+import { compileDerivedGraph } from './derived-graph.mjs';
+import { canonical, decodeDomain, fail, fingerprint, freezeDeep } from './values.mjs';
 import { createReconciliationController } from './feedback-controller.mjs';
 import { createRamEstimator } from './ram-estimator.mjs';
 
 export { derivedManifestDescriptor };
+export { compileDeclarativeProjection } from './derived-graph.mjs';
 
 const invalid = msg => fail('INVALID_DERIVED', msg);
 // A writer may share an actual runtime across tenants. It cannot replace the
@@ -54,20 +56,6 @@ function shardOf(key, shards) {
   return String(n).padStart(4, '0');
 }
 
-// Keep reserved metadata bits (`__exists`, `__size`) completely disjoint from
-// user aggregate names (`agg:<name>`) so an aggregate named `size` never
-// collides with the tree's permanent element count.
-function buildFieldBits(aggregateNames) {
-  const bits = Object.create(null);
-  bits.__size = 1n << 0n;
-  const sorted = [...aggregateNames].sort();
-  sorted.forEach((name, i) => {
-    bits[`agg:${name}`] = 1n << BigInt(i + 1);
-  });
-  bits.__exists = 1n << BigInt(sorted.length + 1);
-  return bits;
-}
-
 export function computeChangedMask(before, after, fieldBits) {
   let mask = 0n;
   if ((before === undefined) !== (after === undefined)) {
@@ -105,102 +93,6 @@ async function readSourceHeader(tx, catalog, scope, generation) {
     : rawKey;
   const raw = await tx.get(key);
   return readPhysicalHeader(catalog, scope.view, raw);
-}
-
-// String subscriptions on trusted callbacks are intentionally conservative
-// when "size" can refer to both a user aggregate and the permanent count.
-function explicitMask(id, fields, bits) {
-  let mask = bits.__exists;
-  for (const field of fields) {
-    const aggregate = bits['agg:' + field];
-    if (field === 'size') mask |= bits.__size;
-    else if (aggregate === undefined) invalid(`Derived index ${id} subscribes to unknown field ${field}`);
-    if (aggregate !== undefined) mask |= aggregate;
-  }
-  return mask;
-}
-
-function compileValueExpr(expr, upstreamBits, partitionArity, deps) {
-  if (!expr || typeof expr !== 'object' || Array.isArray(expr))
-    invalid('Declarative projection selector must be an object');
-  const keys = Object.keys(expr);
-  if (keys.length !== 1) invalid('Declarative projection selector requires exactly one key');
-  const key = keys[0];
-  if (key === 'tenant') {
-    if (expr.tenant !== true) invalid('tenant selector must be true');
-    return ctx => ctx.tenant;
-  }
-  if (key === 'sourceKey') {
-    if (expr.sourceKey !== true) invalid('sourceKey selector must be true');
-    return ctx => ctx.sourceKey;
-  }
-  if (key === 'summary') {
-    if (expr.summary !== 'size') invalid(`Unsupported summary selector ${expr.summary}`);
-    deps.add('__size');
-    // Permanent tree size is a safe JS integer; return BigInt so integer wire
-    // domains accept it directly without INVALID_VALUE conversion failures.
-    return ctx => BigInt(ctx.size);
-  }
-  if (key === 'aggregate') {
-    if (typeof expr.aggregate !== 'string' || !own(upstreamBits, `agg:${expr.aggregate}`))
-      invalid(`Unknown upstream aggregate ${expr.aggregate} in declarative projection`);
-    deps.add('agg:' + expr.aggregate);
-    const aggName = expr.aggregate;
-    return ctx => ctx.aggregates[aggName];
-  }
-  if (key === 'partition') {
-    if (!Number.isSafeInteger(expr.partition) || expr.partition < 0 || expr.partition >= partitionArity)
-      invalid(`Invalid upstream partition index ${expr.partition}`);
-    const idx = expr.partition;
-    return ctx => ctx.partition[idx];
-  }
-  if (key === 'constant') {
-    const val = expr.constant;
-    return () => val;
-  }
-  invalid(`Unsupported declarative projection selector ${key}`);
-}
-
-/** Compile a declarative, JSON-serializable derived projection specification
- * into a pure projection function AND statically extract its exact upstream
- * summary dependencies (100% sound — no dynamic probing or missed branches).
- */
-export function compileDeclarativeProjection(projection, upstreamBits, partitionArity) {
-  assertJson(projection);
-  if (!projection || typeof projection !== 'object' || Array.isArray(projection))
-    invalid('Declarative projection must be an object');
-  const allowed = ['partition', 'order', 'inputs'];
-  for (const k of Object.keys(projection)) if (!allowed.includes(k)) invalid(`Unknown projection key ${k}`);
-  if (!Array.isArray(projection.order) || !projection.order.length)
-    invalid('Declarative projection requires nonempty order array');
-  if (projection.partition !== undefined && !Array.isArray(projection.partition))
-    invalid('Declarative projection partition must be an array');
-  if (!projection.inputs || typeof projection.inputs !== 'object' || Array.isArray(projection.inputs))
-    invalid('Declarative projection requires inputs object');
-
-  const deps = new Set();
-  const partFns = (projection.partition ?? []).map(e => compileValueExpr(e, upstreamBits, partitionArity, deps));
-  const orderFns = projection.order.map(e => compileValueExpr(e, upstreamBits, partitionArity, deps));
-  const inputEntries = Object.entries(projection.inputs).map(([name, e]) => [
-    name,
-    compileValueExpr(e, upstreamBits, partitionArity, deps),
-  ]);
-
-  const project = ctx => ({
-    partition: partFns.map(fn => fn(ctx)),
-    order: orderFns.map(fn => fn(ctx)),
-    inputs: Object.fromEntries(inputEntries.map(([name, fn]) => [name, fn(ctx)])),
-  });
-  // Only the public field-name list is lossy. Compile the actual mask from
-  // typed selectors so a user aggregate called "size" cannot wake count-only
-  // subscribers or hide an independently requested permanent count.
-  let subscribedMask = upstreamBits.__exists;
-  const fields = new Set();
-  for (const key of deps) {
-    subscribedMask |= upstreamBits[key];
-    fields.add(key === '__size' ? 'size' : key.slice(4));
-  }
-  return { project, subscribeFields: [...fields].sort(), subscribedMask };
 }
 
 /** Compile declarative derived indexes (indexes over index summaries) with
@@ -241,153 +133,8 @@ export function createDerivedRuntime({
   if (!Number.isSafeInteger(maxPendingPerPartition) || maxPendingPerPartition < 1)
     invalid('maxPendingPerPartition must be a positive integer');
 
-  const byId = new Map();
-  const models = Object.create(null);
-  const rawDefs = new Map();
-
-  for (const def of definitions) {
-    // Validate common structure and semantics consistently with catalog fingerprinting
-    derivedManifestDescriptor(def);
-    if (byId.has(def.id)) invalid(`Duplicate derived index ${def.id}`);
-    const consistency = def.consistency ?? 'eventual';
-    const shards = def.shards ?? 4;
-    const modelName = `Derived_${def.id}`;
-    const partitionFields = def.partitionFields ?? [];
-    const orderFields = def.orderFields;
-    models[modelName] = {
-      schema: { type: 'object', properties: {}, additionalProperties: false },
-      indexes: [
-        {
-          version: def.version ?? '1',
-          partitionFields,
-          orderFields,
-          roles: def.roles,
-          inputs: def.inputs,
-          aggregates: def.aggregates,
-          ...(def.validators ? { validators: def.validators } : {}),
-        },
-      ],
-    };
-    rawDefs.set(def.id, { ...def, consistency, shards, modelName, partitionFields, orderFields });
-    byId.set(def.id, null);
-  }
-
-  const derivedCatalog = prepareCatalog(
-    { name: `${catalog.definition.name}:derived:${catalog.storageId}`, version: '1', models },
-    { monoids, validators },
-  );
-
-  // Resolve sources, field bitsets, subscription masks, and verify acyclicity
-  const sourceSubscribers = new Map(); // sourceKey -> [derivedSpec]
-  const derivedSubscribers = new Map(); // parentDerivedId -> [childDerivedSpec]
-  const sourceFieldBits = new Map(); // sourceView -> fieldBits
-
-  for (const [id, def] of rawDefs) {
-    const signature = [def.modelName, def.partitionFields, def.orderFields];
-    const index = resolveIndex(derivedCatalog, signature);
-    const fieldBits = buildFieldBits(Object.keys(index.contract.aggregates));
-
-    let upstreamBits, sourceView, upstreamContract;
-    if (def.source.kind === 'index') {
-      const srcIdx = resolveIndex(catalog, def.source.index);
-      sourceView = srcIdx.view;
-      upstreamContract = srcIdx.contract;
-      if (!sourceFieldBits.has(sourceView)) {
-        sourceFieldBits.set(sourceView, buildFieldBits(Object.keys(srcIdx.contract.aggregates)));
-      }
-      upstreamBits = sourceFieldBits.get(sourceView);
-    } else {
-      if (!rawDefs.has(def.source.derivedId)) invalid(`Unknown upstream derived index ${def.source.derivedId}`);
-      const parentDef = rawDefs.get(def.source.derivedId);
-      if (def.consistency === 'transactional' && !def.shared && parentDef.shared)
-        invalid('A strict subscriber of a shared projection must declare shared scope');
-      if (def.consistency === 'transactional' && parentDef.consistency !== 'transactional') {
-        invalid(`Transactional derived index ${id} cannot subscribe to eventual derived index ${parentDef.id}`);
-      }
-      const parentIdx = resolveIndex(derivedCatalog, [parentDef.modelName, parentDef.partitionFields, parentDef.orderFields]);
-      upstreamContract = parentIdx.contract;
-      upstreamBits = buildFieldBits(Object.keys(parentIdx.contract.aggregates));
-    }
-
-    // Deterministic dependency resolution:
-    // 1. Declarative `projection` statically extracts exact dependencies.
-    // 2. Explicit `subscribeFields` uses declared upstream fields.
-    // 3. JS `project` without explicit `subscribeFields` conservatively subscribes
-    //    to ALL upstream fields (never probe with dummy values!).
-    let projectFn = def.project;
-    let subscribeFields, inferredMask;
-    const allUpstreamNames = [
-      'size',
-      ...Object.keys(upstreamBits)
-        .filter(k => k.startsWith('agg:'))
-        .map(k => k.slice(4)),
-    ];
-    if (def.projection !== undefined) {
-      const compiled = compileDeclarativeProjection(def.projection, upstreamBits, upstreamContract.partition.length);
-      projectFn = compiled.project;
-      if (def.subscribeFields) {
-        for (const req of compiled.subscribeFields) {
-          if (!def.subscribeFields.includes(req))
-            invalid(`Derived index ${id} subscribeFields omits field ${req} referenced by declarative projection`);
-        }
-        subscribeFields = [...new Set(def.subscribeFields)].sort();
-      } else {
-        subscribeFields = compiled.subscribeFields;
-        inferredMask = compiled.subscribedMask;
-      }
-    } else if (def.subscribeFields) {
-      subscribeFields = [...new Set(def.subscribeFields)].sort();
-    } else {
-      subscribeFields = [...new Set(allUpstreamNames)].sort();
-    }
-
-    const subscribedMask = inferredMask ?? explicitMask(id, subscribeFields, upstreamBits);
-
-    const spec = freezeDeep({
-      id,
-      consistency: def.consistency,
-      shared: def.shared === true,
-      shards: def.shards,
-      source: def.source,
-      sourceView,
-      signature,
-      view: index.view,
-      contract: index.contract,
-      fieldBits,
-      upstreamBits,
-      subscribeFields,
-      subscribedMask,
-      strictFieldAccess: def.projection === undefined && def.subscribeFields !== undefined,
-      project: projectFn,
-    });
-    byId.set(id, spec);
-    if (def.source.kind === 'index') {
-      if (!sourceSubscribers.has(sourceView)) sourceSubscribers.set(sourceView, []);
-      sourceSubscribers.get(sourceView).push(spec);
-    } else {
-      if (!derivedSubscribers.has(def.source.derivedId)) derivedSubscribers.set(def.source.derivedId, []);
-      derivedSubscribers.get(def.source.derivedId).push(spec);
-    }
-  }
-
-  // Enforce acyclic derived dependency graph (Kahn's topological sort)
-  const inDegree = new Map();
-  for (const id of byId.keys()) inDegree.set(id, 0);
-  for (const [, children] of derivedSubscribers) {
-    for (const child of children) inDegree.set(child.id, inDegree.get(child.id) + 1);
-  }
-  const queue = [...inDegree.entries()].filter(([, d]) => d === 0).map(([id]) => id);
-  const topoOrder = [];
-  while (queue.length) {
-    const id = queue.shift();
-    topoOrder.push(id);
-    for (const child of derivedSubscribers.get(id) ?? []) {
-      const next = inDegree.get(child.id) - 1;
-      inDegree.set(child.id, next);
-      if (next === 0) queue.push(child.id);
-    }
-  }
-  if (topoOrder.length !== byId.size) invalid('Cyclic derived index dependency detected');
+  const { derivedCatalog, specs, topoOrder, sourceSubscribers, derivedSubscribers, sourceFieldBits } =
+    catalog.derivedGraph ?? compileDerivedGraph(prepareCatalog, catalog, definitions, monoids, validators);
 
   // Key helpers for durable coalesced dirty markers & stored contributions
   const pendingKey = (derivedId, shard, srcKey) => `${namespace}/dirty/pending/${derivedId}/${shard}/${srcKey}`;
@@ -557,7 +304,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     }
 
     // Propagate to downstream derived indexes (multi-level acyclic propagation)
-    const downstream = derivedSubscribers.get(spec.id) ?? [];
+    const downstream = derivedSubscribers[spec.id] ?? [];
     const changedResults = [];
     const downstreamByChild = new Map(); // childId -> { child, items: [] }
     for (const [pKey, scope] of touchedPartitions) {
@@ -595,7 +342,8 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
   const dirtyEvictedByDerived = new Map(); // derivedId -> number of evicted pending entries
   const coldStartChecked = new Set(); // derivedId checked for pre-existing durable dirty markers on startup
   const shardCursors = new Map(); // derivedId -> next rotating shard index
-  for (const [id, spec] of byId) {
+  for (const id of topoOrder) {
+    const spec = specs[id];
     if (spec.consistency === 'eventual') {
       autoEstimators.set(id, new Map());
       dirtyEvictedByDerived.set(id, 0);
@@ -615,7 +363,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
   function getPartitionEstimator(derivedId, partition = [], create = true) {
     const byPart = autoEstimators.get(derivedId);
     if (!byPart) return undefined;
-    const pKey = canonical(decodeDomain(byId.get(derivedId).contract.partition, partition));
+    const pKey = canonical(decodeDomain(specs[derivedId].contract.partition, partition));
     let est = byPart.get(pKey);
     if (est) {
       // Refresh LRU position
@@ -646,7 +394,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
       }
       byPart.delete(victimKey);
     }
-    const spec = byId.get(derivedId);
+    const spec = specs[derivedId];
     est = createRamEstimator({
       aggregates: spec.contract.aggregates,
       monoids,
@@ -671,7 +419,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
   async function hydrateEstimatorsBatch(items) {
     if (!items.length) return;
     const keys = items.map(({ derivedId, partition }) => {
-      const spec = byId.get(derivedId);
+      const spec = specs[derivedId];
       return rootKey(derivedCatalog, { tenant: '__derived__', view: spec.view, partition });
     });
     const epochs = items.map(({ est }) => est.epoch());
@@ -713,7 +461,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
 
     for (let i = 0; i < items.length; i++) {
       const { derivedId, est } = items[i];
-      const spec = byId.get(derivedId);
+      const spec = specs[derivedId];
       const info = unbufferedByDerived.get(derivedId) ?? { count: 0, unbounded: false };
       est.hydrate(summaryFromHeader(spec, headers[i]), {
         externalDirtyCount: info.count,
@@ -736,7 +484,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
   async function observeForAutoEstimators(observed) {
     const toHydrate = new Map(); // `${derivedId}:${pKey}` -> { derivedId, partition, est }
     for (const item of observed) {
-      const spec = byId.get(item.derivedId);
+      const spec = specs[item.derivedId];
       if (!spec || spec.consistency !== 'eventual') continue;
       const oldOcc = projectToOccurrence(spec, item.srcKey, item.sourceScope, item.beforeHeader);
       const newOcc = projectToOccurrence(spec, item.srcKey, item.sourceScope, item.afterHeader);
@@ -790,7 +538,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
   function estimate(derivedId, partition = []) {
     const est = getPartitionEstimator(derivedId, partition, false);
     if (!est) {
-      const spec = byId.get(derivedId);
+      const spec = specs[derivedId];
       if (!spec || spec.consistency !== 'eventual') return null;
       return createRamEstimator({
         aggregates: spec.contract.aggregates,
@@ -809,7 +557,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
   async function readEstimate(derivedId, partition = []) {
     const est = getPartitionEstimator(derivedId, partition, true);
     if (!est) return null;
-    const spec = byId.get(derivedId);
+    const spec = specs[derivedId];
     const epoch = est.epoch();
     const key = rootKey(derivedCatalog, derivedScope(spec, partition));
     const limit = Math.min(64, maxPendingPerPartition) + 1;
@@ -818,7 +566,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
       const [header, markers] = await Promise.all([tx.get(key), pending(derivedId, limit)]);
       let current = spec;
       while (current.source.kind === 'derived') {
-        current = byId.get(current.source.derivedId);
+        current = specs[current.source.derivedId];
         if (current.consistency !== 'eventual') break;
         if ((await pending(current.id, 1)).length)
           return { header, count: markers.length, upstream: true };
@@ -848,9 +596,9 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     const marked = [];
     const txBySpec = new Map(); // derivedId -> { spec, items: [] }
     for (const { tenant, view, partition, beforeHeader, afterHeader } of transitions) {
-      const subs = sourceSubscribers.get(view);
+      const subs = sourceSubscribers[view];
       if (!subs?.length) continue;
-      const fieldBits = sourceFieldBits.get(view);
+      const fieldBits = sourceFieldBits[view];
       const mask = computeChangedMask(beforeHeader, afterHeader, fieldBits);
       if (mask === 0n) continue;
       const scope = { tenant, view, partition };
@@ -908,7 +656,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
    * and returns the merged fair selection sorted oldest-first.
    */
   async function discoverDirty(derivedId, { limit = 64, advanceCursor = true } = {}) {
-    const spec = byId.get(derivedId);
+    const spec = specs[derivedId];
     if (!spec) invalid(`Unknown derived index ${derivedId}`);
     if (!Number.isSafeInteger(limit) || limit < 1) invalid('discoverDirty limit must be a positive integer');
     const startShard = shardCursors.get(derivedId) ?? 0;
@@ -1000,7 +748,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
    * and synchronizes auto-compiled per-partition RAM estimators.
    */
   async function reconcileBatch(derivedId, { limit = 64, candidates: preselected } = {}) {
-    const spec = byId.get(derivedId);
+    const spec = specs[derivedId];
     if (!spec) invalid(`Unknown derived index ${derivedId}`);
     if (spec.consistency !== 'eventual') invalid('Only eventual projections have repair work');
     if (preselected !== undefined && !Array.isArray(preselected)) invalid('Expected a candidate list');
@@ -1110,10 +858,10 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     let bytes = caps.maxCandidateBytes ?? Infinity;
     for (const id of topoOrder) {
       if (targetIds && !targetIds.has(id)) continue;
-      const spec = byId.get(id);
+      const spec = specs[id];
       // A newly installed subscriber can depend on a parent which has
       // already drained all of its work and may never change again.
-      const parent = spec.source.kind === 'derived' && byId.get(spec.source.derivedId);
+      const parent = spec.source.kind === 'derived' && specs[spec.source.derivedId];
       const source = parent ? derivedCatalog : catalog;
       const owner = parent && (parent.consistency === 'eventual' || parent.shared) ? '__derived__' : tenant;
       const view = parent ? parent.view : spec.sourceView;
@@ -1150,7 +898,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     let totalProcessed = 0,
       rounds = 0;
     for (const id of topoOrder) {
-      const spec = byId.get(id);
+      const spec = specs[id];
       if (spec.consistency !== 'eventual') continue;
       for (;;) {
         if (++rounds > maxRounds) fail('WORK_LIMIT', 'Reconciliation round budget exceeded');
@@ -1173,25 +921,25 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
   }
 
   async function readSummary(derivedId, partition = [], { tenant } = {}) {
-    const spec = byId.get(derivedId);
+    const spec = specs[derivedId];
     if (!spec) invalid(`Unknown derived index ${derivedId}`);
     return store.read(tx => readTreeSummary(tx, derivedCatalog, derivedScope(spec, partition, tenant)));
   }
 
   async function readRange(derivedId, partition = [], range = {}, { tenant } = {}) {
-    const spec = byId.get(derivedId);
+    const spec = specs[derivedId];
     if (!spec) invalid(`Unknown derived index ${derivedId}`);
     return store.read(tx => treeAggregate(tx, derivedCatalog, derivedScope(spec, partition, tenant), range));
   }
 
   async function selectRank(derivedId, partition = [], rank = 0, { tenant } = {}) {
-    const spec = byId.get(derivedId);
+    const spec = specs[derivedId];
     if (!spec) invalid(`Unknown derived index ${derivedId}`);
     return store.read(tx => treeSelect(tx, derivedCatalog, derivedScope(spec, partition, tenant), rank));
   }
 
   async function readWindow(derivedId, partition = [], options = {}, { tenant } = {}) {
-    const spec = byId.get(derivedId);
+    const spec = specs[derivedId];
     if (!spec) invalid(`Unknown derived index ${derivedId}`);
     return store.read(tx => treeReadWindow(tx, derivedCatalog, derivedScope(spec, partition, tenant), options));
   }
@@ -1228,7 +976,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     const discoveredById = new Map();
     const nowMs = Number(clock());
     for (const id of topoOrder) {
-      const spec = byId.get(id);
+      const spec = specs[id];
       if (spec.consistency !== 'eventual') continue;
       if (isolateOnError && (derivedBackoffUntil.get(id) ?? 0) > nowMs) continue;
       const policy = policies[id] ?? {};
@@ -1348,7 +1096,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     derivedCatalog,
     namespace,
     topoOrder,
-    specs: Object.fromEntries(byId),
+    specs,
     recordSourceTransitions,
     seedTenantInTransaction,
     notifyCommitted,
