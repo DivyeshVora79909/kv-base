@@ -2153,6 +2153,19 @@ are measured local observations, not a general capacity or heap guarantee.
   State-history events are append-only. A transaction that appends an event
   must also leave any materialized parent state equal to the chronological
   tail. The store audit checks that agreement from the source rows.
+
+  `await engine.check()` also replays the tenant's declared strict local
+  projections. It permits outstanding eventual work and preserves the original
+  report shape. For a privileged, offline verification of the shared graph use
+  `await engine.check({ projectionTenants: ['a', 'b'] })`. Supply every participating
+  tenant, including the engine's tenant, with the same installed catalog.
+  Pending work returns `PENDING_WORK`. After draining, the check recomputes
+  projected contributions in dependency order from source rows and checks the
+  physical roots, ordered nodes, summaries and validators. The report adds
+  `projections` with tenant, tree and occurrence counts. This operation reads the
+  full supplied inventory in one snapshot and inherits adapter transaction
+  limits. The caller supplies the tenant list. The checker cannot discover a
+  completely omitted tenant whose contribution is also missing from storage.
 - **RAM estimators, adaptive controllers and reactive triggers**:
   `createRamEstimator` maintains bounded `activeBuffer` and `processingBuffer` overlays with
   hydration epochs (`hydrate`), revision-aware rebasing (`reconciledKeys`), explicit

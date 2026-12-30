@@ -20,6 +20,18 @@ function select(record, selector, sources, models) {
   return { present: own(object, key), value: object[key] };
 }
 
+// Full, unindexed sort and left fold. Shared by source and projection audits.
+export function summarizeTree(prepared, tree) {
+  const declaration = prepared.compiled.contracts[prepared.compiled.views[tree.view].contract];
+  const contract = prepared.contracts[prepared.compiled.views[tree.view].contract];
+  tree.members.sort((a, b) => compareDomain(declaration.order, a.order, b.order) || textCompare(a.sourceId, b.sourceId) || textCompare(a.slot, b.slot));
+  tree.count = tree.members.length;
+  tree.aggregates = Object.create(null);
+  for (const [name, aggregate] of Object.entries(contract.aggregates)) {
+    tree.aggregates[name] = tree.members.reduce((summary, member) => aggregate.implementation.combine(summary, member.contributions[name]), aggregate.implementation.identity());
+  }
+}
+
 /** Flat, source-derived inventory. Enumeration/sorting is intentionally unindexed. */
 export function sourceOracle(prepared, records) {
   const sources = new Map(), groups = new Map(), references = [], claims = [], claimed = new Set();
@@ -61,16 +73,7 @@ export function sourceOracle(prepared, records) {
     }
   }
   const trees = [...groups.values()];
-  for (const tree of trees) {
-    const declaration = prepared.compiled.contracts[prepared.compiled.views[tree.view].contract];
-    const contract = prepared.contracts[prepared.compiled.views[tree.view].contract];
-    tree.members.sort((a, b) => compareDomain(declaration.order, a.order, b.order) || textCompare(a.sourceId, b.sourceId) || textCompare(a.slot, b.slot));
-    tree.count = tree.members.length;
-    tree.aggregates = Object.create(null);
-    for (const [name, aggregate] of Object.entries(contract.aggregates)) {
-      tree.aggregates[name] = tree.members.reduce((summary, member) => aggregate.implementation.combine(summary, member.contributions[name]), aggregate.implementation.identity());
-    }
-  }
+  for (const tree of trees) summarizeTree(prepared, tree);
   trees.sort((a, b) => textCompare(canonical([a.tenant, a.view, a.partition]), canonical([b.tenant, b.view, b.partition])));
   references.sort((a, b) => textCompare(a.tenant, b.tenant) || textCompare(a.sourceId, b.sourceId) || textCompare(a.slot, b.slot) || a.position - b.position);
   claims.sort((a, b) => textCompare(a.tenant, b.tenant) || textCompare(a.model, b.model) || textCompare(a.slot, b.slot) || textCompare(a.sourceId, b.sourceId));

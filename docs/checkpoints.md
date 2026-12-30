@@ -1,5 +1,18 @@
 # Checkpoints and acceptance gates
 
+## Independent projection replay, 2026-12-30 UTC
+
+The native suite at `e69305806f7cbcf5404c6528fd075f4c0d718e2e` passed
+965 tests with no skips on Node v24.22.1, including FoundationDB 7.3.81.
+The extended controls on that revision exposed acceptance of a corrupted
+strict total, no check for an undrained shared graph, and rejection of IDs
+containing `/pack/`. On the repair in this checkpoint
+`node --test --test-reporter=tap test/execution-contracts.test.mjs`
+passed all 107 local checks. These include moving and removing partitions
+across a partial drain, a three-level replay after reopen and a source model
+with the same structural signature as a derived projection. The independent
+oracle reuses declared pure functions and aggregate implementations.
+
 ## Recursive activation and recovery, 2026-12-29 UTC
 
 The native package verification at

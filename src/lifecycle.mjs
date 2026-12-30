@@ -62,6 +62,7 @@ export function createEngine(configuration){
   if(!(store?.capabilities?.serialized||store?.capabilities?.serializable)||typeof store.read!=='function'||typeof store.transact!=='function'||!catalog?.models)fail('INVALID_ENGINE','A serializable transactional store and prepared catalog are required');
   decodeDomain('id',tenant);const caps=limits(configured),tag=canonical(tenant);
   const {storageId}=catalog;
+  const projections = catalog.derivedDefinitions?.length ? derived : undefined;
   const activeKey=activeGenerationKey(catalog,tenant),generationBase=`generation/v1/${tag}/${storageId}/`;
   const ids=[storageId,fingerprint(['internal-potential-avl-v1',storageId]),fingerprint(['internal-route-interval-avl-v1',storageId])];
   const owned=[
@@ -376,7 +377,7 @@ export function createEngine(configuration){
       if (derived && catalog.derivedDescriptors?.length)
         await derived.seedTenantInTransaction(transaction(tx,generation),tenant,undefined,caps);
       await writeCatalog(tx,catalog,tenant,{generation,retired:[...current.retired,current.generation]});
-      const publicationCheck=await checkStore({read:callback=>callback(transaction(tx,generation))},catalog,tenant);
+      const publicationCheck=await checkStore({read:callback=>callback(transaction(tx,generation))},catalog,tenant,projections);
       return {generation,check:checked,publicationCheck,sourceDigest:fingerprint(original),sources:original.length,sourceBytes:witness.sourceBytes,candidateKeys:builtKeys.length,candidateBytes,build:built.metrics,activation:tx.inspect()};
     },{beforeCommit});
     let retirement;try{retirement=await retire();}catch(error){retirement={pending:true,error:{code:error.code??'ERROR',message:error.message}};}
@@ -420,7 +421,17 @@ export function createEngine(configuration){
     rebuild,
     retire,
     inspect,
-    check: () => checkStore(activeStore, catalog, tenant),
+    check(options = {}) {
+      fields(options, ['projectionTenants'], []);
+      const { projectionTenants } = options;
+      if (projectionTenants !== undefined) {
+        if (!projections || !Array.isArray(projectionTenants) || !projectionTenants.includes(tenant) ||
+            new Set(projectionTenants).size !== projectionTenants.length)
+          fail('INVALID_ENGINE', 'Expected distinct projection tenants including the current tenant');
+        for (const id of projectionTenants) decodeDomain('id', id);
+      }
+      return checkStore(activeStore, catalog, tenant, projections, projectionTenants?.slice());
+    },
     releaseCursor: id => (pendingCursors.has(id) ? false : cursors.delete(id)),
   });
 }

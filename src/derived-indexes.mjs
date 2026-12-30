@@ -1333,6 +1333,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
 
   const runtime = freezeDeep({
     derivedCatalog,
+    namespace,
     topoOrder,
     specs: Object.fromEntries(byId),
     recordSourceTransitions,

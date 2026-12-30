@@ -9,7 +9,7 @@ import {
   createAuthChannel, createEngine, createIdentity, createKeyring, createMemoryStore, mutate,
   openFoundationDbStore, openSqliteStore, openSurrealKvStore, prepareCatalog, readStateHistory, treeAggregate, treeReadWindow,
 } from '../src/index.mjs';
-import { sourceKey, sourcePrefix } from '../src/keys.mjs';
+import { rootKey, sourceKey, sourcePrefix } from '../src/keys.mjs';
 
 const tenant = 'shop';
 const openers = { memory: createMemoryStore, sqlite: openSqliteStore, surrealkv: openSurrealKvStore };
@@ -569,3 +569,91 @@ if (clusterFile) for (const takeover of ['graph activation', 'concurrent source 
     assert.equal(await total(current, upgrade ? 'tail' : 'child'), upgrade ? 5n : 9n);
   });
 }
+
+contract('audit / detect wrong strict summary despite intact original rows', async (t, store) => {
+  const e = engineFor(store, entries({ projections: ['strict'] }));
+  await e.mutate([entry('x', 1, 9)]);
+  await e.check();
+  const { derivedCatalog, specs } = e.derived;
+  const key = rootKey(derivedCatalog, { tenant, view: specs.strict.view, partition: [] });
+  await store.transact(async tx => {
+    const header = await tx.get(key);
+    header.aggregates.total = 99n;
+    await tx.set(key, header);
+  });
+  await assert.rejects(e.check(), { code: 'INTEGRITY' });
+});
+
+contract('audit / replay a drained shared chain and detect missing contribution', async (t, store, reopen) => {
+  const graph = threeLevels();
+  const a = engineFor(store, graph);
+  const b = createEngine({ store, catalog: graph, tenant: 'b' });
+  const other = entry('a', 1, -6);
+  other.record.tenant = 'b';
+  await a.mutate([entry('a', 1, 11)]);
+  await b.mutate([other]);
+  const options = { projectionTenants: [tenant, 'b'] };
+  await a.check(); // ordinary tenant checks allow pending work
+  await assert.rejects(a.check(options), { code: 'PENDING_WORK' });
+  await drain(a);
+  const current = engineFor(await reopen(), graph);
+  const report = await current.check(options);
+  assert.deepEqual(report.projections, { tenants: 2, trees: 3, occurrences: 4 });
+  assert.equal(await total(current, 'tail'), 5n);
+  await assert.rejects(current.check({ projectionTenants: [tenant] }), { code: 'INTEGRITY' });
+  await current.store.transact(async tx => {
+    const [row] = await tx.scan({ prefix: 'derived/v1/' + graph.storageId + '/contrib/child/' });
+    await tx.delete(row.key);
+  });
+  await assert.rejects(current.check(options), { code: 'INTEGRITY' });
+});
+
+contract('audit / embedded path words do not turn ordinary nodes into packed containers', async (t, store) => {
+  const e = engineFor(store, entries());
+  await e.mutate([entry('item/pack/key', 1, 9)]);
+  assert.equal((await e.check()).occurrences, 1);
+});
+
+contract('audit / global partitions move, disappear and reappear across partial drains', async (t, store, reopen) => {
+  const parent = projection('byAmount');
+  parent.partitionFields = ['bucket'];
+  parent.roles.bucket = 'integer';
+  parent.projection.partition = [{ aggregate: 'total' }];
+  const catalog = prepareCatalog(entries().definition, {
+    derivedIndexes: [projection('tail', 'middle'), projection('middle', 'byAmount'), parent],
+  });
+  const e = engineFor(store, catalog);
+  await e.mutate([entry('a', 1, 5), entry('b', 2, 5), entry('c', 3, 4)]);
+  await drain(e);
+  const audit = { projectionTenants: [tenant] };
+  assert.equal((await e.check(audit)).projections.trees, 4);
+  await e.mutate([entry('a', 1, -1), entry('b', 2, -1)]);
+  await e.derived.reconcileBatch('byAmount', { limit: 1 });
+  await e.mutate([entry('c', 3, 5)]);
+  const live = engineFor(await reopen(), catalog);
+  await drain(live);
+  assert.equal(await total(live, 'tail'), 3n);
+  assert.equal((await live.derived.readSummary('byAmount', [4n])).size, 0);
+  assert.equal((await live.derived.readSummary('byAmount', ['-1'])).size, 2);
+  assert.deepEqual((await live.check(audit)).projections, { tenants: 1, trees: 4, occurrences: 6 });
+});
+
+test('audit / source resource may have the same structural signature as a derived tree', async () => {
+  const def = structuredClone(entries().definition);
+  def.models.Derived_strict = {
+    schema: schema('value'),
+    indexes: [{
+      version: '1', partitionFields: [], orderFields: ['value'], roles: { value: 'integer' },
+      inputs: { x: 'integer' }, aggregates: { total: { monoid: 'sum', input: 'x' } },
+    }],
+    memberships: [{
+      slot: 'input', index: ['Derived_strict', [], ['value']], onMissing: 'reject',
+      partition: [], order: [{ field: 'value' }], inputs: { x: { field: 'value' } },
+    }],
+  };
+  const catalog = prepareCatalog(def, { derivedIndexes: [projection('strict')] });
+  const e = engineFor(createMemoryStore(), catalog);
+  await e.mutate([put('Derived_strict', 'other', { value: '17' }), entry('a', 1, 9)]);
+  assert.equal(await total(e, 'strict'), 9n);
+  await e.check();
+});

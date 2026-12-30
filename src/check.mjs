@@ -1,8 +1,9 @@
-import { readManifest } from './catalog-storage.mjs';
-import { sourceOracle } from './oracle.mjs';
+import { readBatches } from './kv-data.mjs';
+import { readManifest, checkSharedProjection } from './catalog-storage.mjs';
+import { sourceOracle, summarizeTree } from './oracle.mjs';
 import { checkReactive } from './check-reactive.mjs';
 import { canonical, decodeDomain, fail } from './values.mjs';
-import { definitionsKey, ownerKey, ownersPrefix, catalogKey, sourcePrefix, sourceKey, rootKey, nodeKey, packedRootKey, packedNodeKey, occurrenceToken, allRootsPrefix, allNodesPrefix, allIncomingPrefix, allClaimsPrefix, incomingKey, claimKey } from './keys.mjs';
+import { indexRootsPrefix, indexNodesPrefix, definitionsKey, ownerKey, ownersPrefix, catalogKey, sourcePrefix, sourceKey, rootKey, nodeKey, packedRootKey, packedNodeKey, occurrenceToken, allRootsPrefix, allNodesPrefix, allIncomingPrefix, allClaimsPrefix, incomingKey, claimKey } from './keys.mjs';
 
 const ensure = (condition, message) => { if (!condition) fail('INTEGRITY', message); };
 const same = (a, b) => canonical(a) === canonical(b);
@@ -48,7 +49,7 @@ function checkCharges(members, sources, {aggregate, max, duration, optional}) {
 }
 
 /** Complete source inventory, including independent sorting of each index. */
-export async function checkStore(store, catalog, tenant) {
+export async function checkStore(store, catalog, tenant, runtime, projectionTenants) {
   decodeDomain('id', tenant);
   return store.read(async tx => {
     const identity = await tx.get(catalogKey(tenant));
@@ -86,15 +87,107 @@ export async function checkStore(store, catalog, tenant) {
     inventory(claims, new Map(expected.claims.map(claim => [claimKey(catalog, tenant, claim.model, claim.slot, claim.values), claim])), 'Unique');
     checkTrees(catalog, sources, expected.trees, roots, nodes);
     await checkReactive(tx, catalog, tenant, sources.map(row => row.value));
-    return { sources: sources.length, trees: roots.size, occurrences: nodes.size, references: expected.references.length, claims: claims.size };
+    const report = { sources: sources.length, trees: roots.size, occurrences: nodes.size, references: expected.references.length, claims: claims.size };
+    if (runtime) {
+      const result = await checkProjections(tx, catalog, tenant, expected.trees, runtime, projectionTenants, load);
+      if (projectionTenants) report.projections = result;
+    }
+    return report;
   });
 }
 
+// Reconstruct inputs from original records, independently of stored source
+// headers, contribution records, dirty routing and the incremental writer.
+async function checkProjections(tx, catalog, tenant, trees, runtime, projectionTenants, load) {
+  const { derivedCatalog, specs, topoOrder, namespace } = runtime;
+  const complete = projectionTenants !== undefined;
+  const selected = topoOrder.map(id => specs[id])
+    .filter(spec => complete || (spec.consistency === 'transactional' && !spec.shared));
+  if (complete && (await tx.scan({ prefix: namespace + '/dirty/', limit: 1 })).length)
+    fail('PENDING_WORK', 'Drain the projection graph before a shared audit');
+  if (!selected.length) return;
+
+  const inputs = new Map(), byProjection = new Map(), outputs = new Map(), contributions = new Map();
+  function add(t) {
+    if (!inputs.has(t.view)) inputs.set(t.view, []);
+    inputs.get(t.view).push(t);
+  }
+  for (const t of trees) add(t);
+  for (const other of projectionTenants ?? []) {
+    if (other === tenant) continue;
+    if (await tx.get(catalogKey(other)) !== catalog.identity)
+      fail('CATALOG_MISMATCH', 'Shared audit requires the same catalog on every supplied tenant');
+    const rows = await tx.scan({ prefix: sourcePrefix(other) });
+    for (const { key, value } of rows)
+      ensure(value.tenant === other && key === sourceKey(other, value.id), 'Projection source identity');
+    for (const t of sourceOracle(catalog, rows.map(row => row.value)).trees) add(t);
+  }
+
+  let count = 0;
+  for (const spec of selected) {
+    const parent = spec.source.kind === 'derived' && specs[spec.source.derivedId];
+    const shared = spec.consistency === 'eventual' || spec.shared;
+    if (shared) await checkSharedProjection(tx, catalog, spec.id);
+    const groups = new Map();
+    const upstream = parent ? byProjection.get(parent.id) : inputs.get(spec.sourceView);
+    for (const t of upstream ?? []) {
+      const sourceId = parent ? parent.id + ':' + canonical([t.tenant, t.partition]) : rootKey(catalog, t);
+      const result = spec.project(structuredClone({
+        tenant: t.tenant, partition: t.partition, sourceKey: sourceId, size: t.count, aggregates: t.aggregates,
+      }));
+      if (!result) continue;
+      const owner = shared ? '__derived__' : t.tenant;
+      const partition = decodeDomain(spec.contract.partition, result.partition ?? []);
+      const order = decodeDomain(spec.contract.order, result.order);
+      const values = Object.create(null);
+      for (const [key, agg] of Object.entries(spec.contract.aggregates))
+        values[key] = agg.implementation.lift(decodeDomain(spec.contract.inputs[agg.input], result.inputs[agg.input]));
+      const member = { sourceId, slot: spec.id, order, contributions: values };
+      const scope = { tenant: owner, view: spec.view, partition };
+      const id = canonical([owner, partition]);
+      if (!groups.has(id)) groups.set(id, { ...scope, members: [] });
+      groups.get(id).members.push(member);
+      contributions.set(namespace + '/contrib/' + spec.id + '/' + sourceId, { ...scope, ...member });
+    }
+    byProjection.set(spec.id, [...groups.values()]);
+    for (const t of groups.values()) {
+      summarizeTree(derivedCatalog, t);
+      if (!outputs.has(t.tenant)) outputs.set(t.tenant, []);
+      outputs.get(t.tenant).push(t);
+      count++;
+    }
+  }
+  if (complete) {
+    inventory(await load(namespace + '/contrib/'), contributions, 'Projection contribution');
+    for (const owner of new Set([...projectionTenants, '__derived__'])) {
+      checkTrees(derivedCatalog, [], outputs.get(owner) ?? [], await load(allRootsPrefix(derivedCatalog, owner)),
+        await load(allNodesPrefix(derivedCatalog, owner)));
+    }
+  } else {
+    // A local audit must never enumerate the other tenants or shared trees.
+    const saved = await readBatches(tx, [...contributions.keys()]);
+    let i = 0;
+    for (const value of contributions.values()) {
+      const actual = saved[i++];
+      ensure(actual && same(actual, value), 'Projection contribution');
+    }
+    for (const { id, view } of selected) {
+      checkTrees(derivedCatalog, [], byProjection.get(id), await load(indexRootsPrefix(derivedCatalog, tenant, view)),
+        await load(indexNodesPrefix(derivedCatalog, tenant, view)));
+    }
+  }
+  return { tenants: projectionTenants?.length ?? 1, trees: count, occurrences: contributions.size };
+}
+
 export function checkTrees(catalog,sources,trees,roots,nodes){
+  // Tuple fields and record IDs can contain arbitrary path text.
+  const tenant = trees[0]?.tenant;
+  const rootPack = tenant && allRootsPrefix(catalog, tenant) + 'pack/';
+  const nodePack = tenant && allNodesPrefix(catalog, tenant) + 'pack/';
   const unpackedRoots = new Map(), unpackedNodes = new Map();
   let logicalRootsCount = 0, logicalNodesCount = 0;
   for (const [k, v] of roots) {
-    if (k.includes('/pack/')) {
+    if (rootPack && k.startsWith(rootPack)) {
       ensure(v && typeof v === 'object' && !Array.isArray(v), 'Packed root container');
       for (const [view, header] of Object.entries(v)) {
         ensure(catalog.indexes?.[view]?.packKey !== undefined, 'Unexpected packed root view');
@@ -107,7 +200,7 @@ export function checkTrees(catalog,sources,trees,roots,nodes){
     }
   }
   for (const [k, v] of nodes) {
-    if (k.includes('/pack/')) {
+    if (nodePack && k.startsWith(nodePack)) {
       ensure(v && typeof v === 'object' && !Array.isArray(v), 'Packed node container');
       for (const [view, node] of Object.entries(v)) {
         ensure(catalog.indexes?.[view]?.packKey !== undefined, 'Unexpected packed node view');
