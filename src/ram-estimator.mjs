@@ -47,10 +47,11 @@ export function createRamEstimator({
   let reconcileEpoch = 0;
   const activeBuffer = new Map(); // sourceKey -> { oldContrib, newContrib, firstAt, existedBefore, existsAfter, sourceDigest }
   let processingBuffer = new Map();
-  let overflowCount = 0;
+  let overflowCount = 0, processingOverflow = 0;
 
   function observe(sourceKey, { oldContrib = null, newContrib = null, at = Date.now(), sourceDigest = null, unbounded = false } = {}) {
     if (typeof sourceKey !== 'string' || !sourceKey.length) invalid('sourceKey must be a nonempty string');
+    reconcileEpoch++;
     if (unbounded) isUnboundedUnknown = true;
     const existing = activeBuffer.get(sourceKey);
     if (existing) {
@@ -90,6 +91,7 @@ export function createRamEstimator({
       invalid('externalDirtyCount must be a nonnegative integer');
     if (typeof unknownUnbounded !== 'boolean') invalid('unboundedUnknown must be a boolean');
     if (expectedEpoch !== undefined && expectedEpoch !== reconcileEpoch) return false;
+    reconcileEpoch++;
     persisted = structuredClone(persistedSummary);
     isHydrated = true;
     baselineExternalDirty = Math.max(baselineExternalDirty, externalDirtyCount);
@@ -100,6 +102,8 @@ export function createRamEstimator({
   /** Move selected keys from activeBuffer to processingBuffer for partial reconciliation. */
   function beginReconcile(keys) {
     if (processingBuffer.size > 0) invalid('A reconciliation batch is already in progress');
+    reconcileEpoch++;
+    processingOverflow = overflowCount;
     const selected = keys ?? [...activeBuffer.keys()];
     for (const key of selected) {
       const entry = activeBuffer.get(key);
@@ -163,12 +167,16 @@ export function createRamEstimator({
     }
 
     processingBuffer.clear();
-    overflowCount = Math.max(0, overflowCount - clearedOverflow);
+    // Only a drained scan can retire old overflow without knowing its keys.
+    // Keep overflow recorded while this repair was in flight.
+    overflowCount = Math.max(0, overflowCount - Math.max(clearedOverflow, clearUnbounded ? processingOverflow : 0));
+    processingOverflow = 0;
     baselineExternalDirty = Math.max(0, baselineExternalDirty - clearedExternalDirty);
   }
 
   /** Roll back a failed reconciliation batch without losing newer active changes. */
   function abortReconcile() {
+    reconcileEpoch++;
     for (const [key, entry] of processingBuffer) {
       if (activeBuffer.has(key)) {
         // Preserve the older baseline (oldContrib) and earliest timestamp
@@ -183,6 +191,7 @@ export function createRamEstimator({
       }
     }
     processingBuffer.clear();
+    processingOverflow = 0;
   }
 
   /** Disposable reset from durable persisted root summary after crash/restart. */
@@ -194,7 +203,7 @@ export function createRamEstimator({
     reconcileEpoch++;
     activeBuffer.clear();
     processingBuffer.clear();
-    overflowCount = 0;
+    overflowCount = processingOverflow = 0;
   }
 
   function hasKey(sourceKey) {
@@ -202,11 +211,23 @@ export function createRamEstimator({
   }
 
   function clearExternalDirty() {
+    reconcileEpoch++;
     baselineExternalDirty = 0;
     isUnboundedUnknown = false;
   }
 
-  function estimate({ externalDirtyCount = 0 } = {}) {
+  // Cache management needs counts only. Never fold user monoids just to
+  // choose a victim or to skip an untouched partition during repair.
+  function status() {
+    return {
+      clean: isHydrated && !isUnboundedUnknown && !baselineExternalDirty && !overflowCount &&
+        !processingBuffer.size && !activeBuffer.size,
+      buffered: activeBuffer.size + processingBuffer.size + overflowCount,
+      processing: processingBuffer.size,
+    };
+  }
+
+  function estimate({ externalDirtyCount = 0, unverified = false } = {}) {
     let sizeDelta = 0;
     let oldestPendingAt = null;
     const allPending = [...processingBuffer.values(), ...activeBuffer.values()];
@@ -219,8 +240,8 @@ export function createRamEstimator({
     const totalExternalDirty = Math.max(externalDirtyCount, baselineExternalDirty);
     const unknownDirty = overflowCount + Math.max(0, totalExternalDirty - allPending.length);
     const estimatedSize = Math.max(0, persisted.size + sizeDelta);
-    const unknownDirtyBounded = isHydrated && !isUnboundedUnknown;
-    const uncertain = !isHydrated || isUnboundedUnknown || unknownDirty > 0;
+    const unknownDirtyBounded = isHydrated && !isUnboundedUnknown && !unverified;
+    let uncertain = !unknownDirtyBounded || unknownDirty > 0;
     const sizeBounds = unknownDirtyBounded
       ? {
           lower: Math.max(0, estimatedSize - unknownDirty),
@@ -246,8 +267,13 @@ export function createRamEstimator({
             removed = m.combine(removed, entry.oldContrib[name]);
           }
         }
+        // Min/max can incorporate additions, but removing a current
+        // extremum loses information that only the ordered index retains.
+        if (typeof m.remove !== 'function' && allPending.some(entry => entry.existedBefore))
+          uncertain = true;
         estimatedAggregates[name] = m.estimate(base, added, removed);
       } else {
+        if (allPending.length) uncertain = true;
         estimatedAggregates[name] = base;
       }
       if (typeof m.bounds === 'function') {
@@ -276,6 +302,7 @@ export function createRamEstimator({
 
   return {
     observe,
+    status,
     hydrate,
     beginReconcile,
     commitReconcile,

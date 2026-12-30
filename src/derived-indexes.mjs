@@ -577,7 +577,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
   function getPartitionEstimator(derivedId, partition = [], create = true) {
     const byPart = autoEstimators.get(derivedId);
     if (!byPart) return undefined;
-    const pKey = canonical(partition);
+    const pKey = canonical(decodeDomain(byId.get(derivedId).contract.partition, partition));
     let est = byPart.get(pKey);
     if (est) {
       // Refresh LRU position
@@ -590,8 +590,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
       // Evict oldest clean partition first; otherwise evict oldest entry and record dirty eviction
       let evictedKey = null;
       for (const [k, candidate] of byPart) {
-        const snap = candidate.estimate();
-        if (snap.pendingCount === 0 && !snap.uncertain) {
+        if (candidate.status().clean) {
           evictedKey = k;
           break;
         }
@@ -599,8 +598,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
       const victimKey = evictedKey ?? byPart.keys().next().value;
       const victim = byPart.get(victimKey);
       if (victim) {
-        const victimSnap = victim.estimate();
-        const victimPending = victimSnap.bufferedCount + victimSnap.overflowCount;
+        const victimPending = victim.status().buffered;
         if (victimPending > 0) {
           dirtyEvictedByDerived.set(
             derivedId,
@@ -632,7 +630,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     };
   }
 
-  async function hydrateEstimatorsBatch(items, { checkDurableDirty = false } = {}) {
+  async function hydrateEstimatorsBatch(items) {
     if (!items.length) return;
     const keys = items.map(({ derivedId, partition }) => {
       const spec = byId.get(derivedId);
@@ -641,17 +639,17 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     const epochs = items.map(({ est }) => est.epoch());
     const headers = await store.read(tx => tx.getMany(keys));
 
-    // Check for pre-existing durable dirty markers only when explicitly requested
-    // (e.g. readEstimate) or once on cold start before any dirty eviction is known.
+    // On first local notification account for pre-existing durable work.
+    // Explicit refreshes below also check upstream work in the same snapshot.
     const unbufferedByDerived = new Map();
     for (const { derivedId } of items) {
       if (unbufferedByDerived.has(derivedId)) continue;
       const evictedDirty = dirtyEvictedByDerived.get(derivedId) ?? 0;
-      if (evictedDirty > 0 && !checkDurableDirty) {
+      if (evictedDirty > 0) {
         unbufferedByDerived.set(derivedId, { count: evictedDirty, unbounded: true });
         continue;
       }
-      if (!checkDurableDirty && coldStartChecked.has(derivedId)) {
+      if (coldStartChecked.has(derivedId)) {
         unbufferedByDerived.set(derivedId, { count: evictedDirty, unbounded: evictedDirty > 0 });
         continue;
       }
@@ -767,15 +765,40 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     return est.estimate();
   }
 
-  /** Async hydrated estimate: ensures the partition estimator is initialized
-   * from the durable persisted summary and accounts for any outstanding
-   * unbuffered dirty markers in storage.
-   */
+  // Explicit refresh is one consistent read even after a remote worker ran.
+  // A nonempty ancestor can create or remove multiple destination partitions,
+  // so a bound based on the local queue alone would be unsound.
   async function readEstimate(derivedId, partition = []) {
     const est = getPartitionEstimator(derivedId, partition, true);
     if (!est) return null;
-    if (!est.isHydrated()) {
-      await hydrateEstimatorsBatch([{ derivedId, partition, est }], { checkDurableDirty: true });
+    const spec = byId.get(derivedId);
+    const epoch = est.epoch();
+    const key = rootKey(derivedCatalog, derivedScope(spec, partition));
+    const limit = Math.min(64, maxPendingPerPartition) + 1;
+    const { header, count, upstream } = await store.read(async tx => {
+      const pending = (id, limit) => tx.scan({ prefix: namespace + '/dirty/pending/' + id + '/', limit });
+      const [header, markers] = await Promise.all([tx.get(key), pending(derivedId, limit)]);
+      let current = spec;
+      while (current.source.kind === 'derived') {
+        current = byId.get(current.source.derivedId);
+        if (current.consistency !== 'eventual') break;
+        if ((await pending(current.id, 1)).length)
+          return { header, count: markers.length, upstream: true };
+      }
+      return { header, count: markers.length, upstream: false };
+    });
+    const previous = est.estimate();
+    if (epoch !== est.epoch() || previous.processingCount)
+      return est.estimate({ unverified: true });
+    const summary = summaryFromHeader(spec, header);
+    if (count && previous.bufferedCount && canonical(previous.persisted) === canonical(summary)) {
+      // A local prediction is useful, but the same key could have been
+      // updated elsewhere. Never certify that overlay as an exact bound.
+      est.hydrate(summary, { externalDirtyCount: count, unboundedUnknown: true });
+    } else {
+      // An empty queue or changed baseline invalidates local arithmetic.
+      // In particular, never add buffered inputs to an already repaired root.
+      est.reset(summary, { externalDirtyCount: count, unboundedUnknown: upstream || count === limit });
     }
     return est.estimate();
   }
@@ -938,10 +961,14 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
    * bulk-updates the derived AVL, deletes processed markers, propagates downstream,
    * and synchronizes auto-compiled per-partition RAM estimators.
    */
-  async function reconcileBatch(derivedId, { limit = 64, candidates: preselected, _fromStep = false } = {}) {
+  async function reconcileBatch(derivedId, { limit = 64, candidates: preselected } = {}) {
     const spec = byId.get(derivedId);
     if (!spec) invalid(`Unknown derived index ${derivedId}`);
-    const candidates = preselected ?? (await discoverDirty(derivedId, { limit }));
+    if (spec.consistency !== 'eventual') invalid('Only eventual projections have repair work');
+    if (preselected !== undefined && !Array.isArray(preselected)) invalid('Expected a candidate list');
+    const candidates = preselected === undefined
+      ? await discoverDirty(derivedId, { limit })
+      : preselected.map(c => ({ srcKey: c?.srcKey, shard: c?.shard, pendingKey: c?.pendingKey }));
     if (preselected !== undefined) {
       const keys = new Set();
       for (const c of candidates) {
@@ -955,17 +982,23 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
 
     const pickedKeys = candidates.map(c => c.srcKey);
     const partMap = autoEstimators.get(derivedId);
-    if (!_fromStep && partMap && pickedKeys.length) {
-      for (const est of partMap.values()) est.beginReconcile(pickedKeys);
-    }
-
+    const started = [];
     let outcome;
     try {
+      for (const est of partMap.values()) {
+        if (!est.status().buffered) continue;
+        est.beginReconcile(pickedKeys);
+        started.push(est);
+      }
       outcome = await store.transact(async tx => {
         const markers = await tx.getMany(candidates.map(c => c.pendingKey));
         const active = [];
         for (let i = 0; i < candidates.length; i++) {
-          if (markers[i] !== undefined) active.push({ candidate: candidates[i], marker: markers[i] });
+          const marker = markers[i], candidate = candidates[i];
+          if (marker === undefined) continue;
+          if (marker.srcKey !== candidate.srcKey || marker.shard !== candidate.shard)
+            fail('CORRUPT_STATE', 'Dirty marker identity mismatch');
+          active.push({ candidate, marker });
         }
         if (!active.length) return { processed: 0, changes: [], persistedByPartition: new Map() };
 
@@ -989,53 +1022,44 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
         return { processed: active.length, changes, persistedByPartition };
       });
     } catch (error) {
-      if (!_fromStep && partMap) {
-        for (const est of partMap.values()) est.abortReconcile();
+      if (error?.code === 'COMMIT_UNKNOWN') {
+        partMap.clear();
+        coldStartChecked.delete(derivedId);
       }
+      else for (const est of started) est.abortReconcile();
       throw error;
     }
 
-    const more = await discoverDirty(derivedId, { limit: 1, advanceCursor: false });
-    const remaining = more.length > 0;
-    if (!remaining) {
-      dirtyEvictedByDerived.set(derivedId, 0);
-    }
-    if (!_fromStep) {
-      const identityAgg = () =>
-        Object.fromEntries(Object.entries(spec.contract.aggregates).map(([k, a]) => [k, a.implementation.identity()]));
+    // Both manual and scheduled repair use this path. Failure after the
+    // durable commit invalidates advisory state instead of restoring inputs
+    // that the transaction may already have consumed.
+    try {
+      const more = await discoverDirty(derivedId, { limit: 1, advanceCursor: false });
+      const remaining = more.length > 0;
+      if (!remaining) dirtyEvictedByDerived.set(derivedId, 0);
+      const touched = new Set();
+      const finish = (est, key, summary) => est.commitReconcile(summary, {
+        clearedExternalDirty: remaining ? outcome.processed : Number.MAX_SAFE_INTEGER,
+        clearUnbounded: !remaining,
+        reconciledKeys: outcome.persistedByPartition.get(key) ?? new Map(),
+      });
       for (const change of outcome.changes) {
-        const pKey = canonical(change.partition);
-        const est = getPartitionEstimator(derivedId, change.partition, false);
-        if (est) {
-          est.commitReconcile(
-            {
-              size: change.after?.size ?? 0,
-              aggregates: change.after?.aggregates ?? identityAgg(),
-            },
-            {
-              clearedExternalDirty: remaining ? outcome.processed : Number.MAX_SAFE_INTEGER,
-              clearUnbounded: !remaining,
-              reconciledKeys: outcome.persistedByPartition?.get(pKey) ?? new Map(),
-            },
-          );
-        }
+        const key = canonical(change.partition);
+        touched.add(key);
+        const est = getPartitionEstimator(derivedId, change.partition);
+        finish(est, key, summaryFromHeader(spec, change.after));
       }
-      if (partMap) {
-        const touchedKeys = new Set(outcome.changes.map(c => canonical(c.partition)));
-        for (const [pKey, est] of partMap) {
-          if (!touchedKeys.has(pKey) && (est.estimate().processingCount > 0 || !remaining)) {
-            est.commitReconcile(est.estimate().persisted, {
-              clearedExternalDirty: remaining ? outcome.processed : Number.MAX_SAFE_INTEGER,
-              clearUnbounded: !remaining,
-              reconciledKeys: outcome.persistedByPartition?.get(pKey) ?? new Map(),
-            });
-          }
-        }
+      for (const [key, est] of partMap) {
+        if (touched.has(key)) continue;
+        const state = est.status();
+        if (state.processing || (!remaining && !state.clean)) finish(est, key, est.estimate().persisted);
       }
-    } else if (!remaining && partMap) {
-      for (const est of partMap.values()) est.clearExternalDirty();
+      return { ...outcome, remaining };
+    } catch (error) {
+      partMap.clear();
+      coldStartChecked.delete(derivedId);
+      throw error;
     }
-    return { ...outcome, remaining };
   }
 
   /** Seed derived projections from already-populated source roots for a tenant
@@ -1094,7 +1118,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
         if (++rounds > maxRounds) fail('WORK_LIMIT', 'Reconciliation round budget exceeded');
         const res = await reconcileBatch(id, { limit: batchSize });
         totalProcessed += res.processed;
-        if (!res.remaining || res.processed === 0) break;
+        if (!res.remaining) break;
       }
     }
     return { processed: totalProcessed, rounds };
@@ -1195,55 +1219,14 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
       const batch = discoveredById.get(top.id).slice(0, top.batchSize);
       const pickedKeys = batch.map(c => c.srcKey);
       const extEst = estimators[top.id];
-      const partMap = autoEstimators.get(top.id);
       if (extEst && pickedKeys.length) extEst.beginReconcile(pickedKeys);
-      if (partMap && pickedKeys.length) {
-        for (const est of partMap.values()) est.beginReconcile(pickedKeys);
-      }
-
       const t0 = performance.now();
       try {
-        const res = await reconcileBatch(top.id, { candidates: batch, _fromStep: true });
+        const res = await reconcileBatch(top.id, { candidates: batch });
         const durationMs = performance.now() - t0;
         controller.recordBatch({ itemsProcessed: res.processed, durationMs });
         derivedBackoffUntil.delete(top.id);
         derivedErrors.delete(top.id);
-        const spec = byId.get(top.id);
-        const identityAgg = () =>
-          Object.fromEntries(Object.entries(spec.contract.aggregates).map(([k, a]) => [k, a.implementation.identity()]));
-        // Synchronize each touched partition's auto-compiled RAM estimator with
-        // revision-aware rebasing so concurrent updates already absorbed by
-        // reconciliation are never double-counted, and clear unbounded uncertainty
-        // once all dirty markers have been drained.
-        for (const change of res.changes) {
-          const pKey = canonical(change.partition);
-          const est = getPartitionEstimator(top.id, change.partition);
-          if (est) {
-            est.commitReconcile(
-              {
-                size: change.after?.size ?? 0,
-                aggregates: change.after?.aggregates ?? identityAgg(),
-              },
-              {
-                clearedExternalDirty: res.remaining ? res.processed : Number.MAX_SAFE_INTEGER,
-                clearUnbounded: !res.remaining,
-                reconciledKeys: res.persistedByPartition?.get(pKey) ?? new Map(),
-              },
-            );
-          }
-        }
-        // Clear processing buffer for untouched partitions that held any picked keys
-        if (partMap) {
-          const touchedKeys = new Set(res.changes.map(c => canonical(c.partition)));
-          for (const [pKey, est] of partMap) {
-            if (!touchedKeys.has(pKey) && est.estimate().processingCount > 0) {
-              est.commitReconcile(est.estimate().persisted, {
-                clearUnbounded: !res.remaining,
-                reconciledKeys: res.persistedByPartition?.get(pKey) ?? new Map(),
-              });
-            }
-          }
-        }
         if (extEst && pickedKeys.length) {
           const targetPart = res.changes.length === 1 ? res.changes[0].partition : [];
           const persisted = await readSummary(top.id, targetPart);
@@ -1256,9 +1239,6 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
         return { reconciled: true, derivedId: top.id, ...res, durationMs, controllerState: controller.state() };
       } catch (error) {
         if (extEst && pickedKeys.length) extEst.abortReconcile();
-        if (partMap) {
-          for (const est of partMap.values()) est.abortReconcile();
-        }
         if (!isolateOnError) throw error;
         const prev = derivedErrors.get(top.id);
         const failures = (prev?.failures ?? 0) + 1;

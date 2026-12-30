@@ -2130,7 +2130,17 @@ are measured local observations, not a general capacity or heap guarantee.
   using committed `sourceDigest` / contribution proofs on `commitReconcile` so updates already
   absorbed by reconciliation are never double-counted, and explicitly report `hydrated`,
   `uncertain`, and `unknownDirtyBounded` (`bounds.size.upper: null` whenever dirty-marker
-  sampling was truncated or unverified).
+  discovery was truncated or unverified). The synchronous `estimate` is a local
+  observation and can lag another server. `await readEstimate(id, partition)`
+  refreshes the persistent baseline and checks a bounded prefix of outstanding
+  work in one snapshot. It probes each eventual ancestor for outstanding work.
+  A dirty ancestor makes the size bound unbounded because a repair can move
+  contributions between partitions. A delayed observation cannot clear a newer
+  local update. When a baseline changes, the engine discards stale arithmetic
+  and reports any remaining uncertainty. A removed minimum or maximum can
+  leave an estimate uncertain until the ordered index is updated. These values
+  are scheduling hints. All execution and authorization decisions still require
+  transactionally checked facts.
   Catalog-declared projections require a runtime bound to that prepared catalog
   and store. Use the engine mutation APIs. Disabling the runtime or calling raw
   `mutate(store, ...)` outside the matching engine transaction is rejected.

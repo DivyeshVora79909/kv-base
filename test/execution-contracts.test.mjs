@@ -6,7 +6,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  createAuthChannel, createEngine, createIdentity, createKeyring, createMemoryStore, mutate,
+  createAuthChannel, createDerivedRuntime, createEngine, createIdentity, createKeyring, createMemoryStore, mutate,
   openFoundationDbStore, openSqliteStore, openSurrealKvStore, prepareCatalog, readStateHistory, treeAggregate, treeReadWindow,
 } from '../src/index.mjs';
 import { rootKey, sourceKey, sourcePrefix } from '../src/keys.mjs';
@@ -656,4 +656,135 @@ test('audit / source resource may have the same structural signature as a derive
   await e.mutate([put('Derived_strict', 'other', { value: '17' }), entry('a', 1, 9)]);
   assert.equal(await total(e, 'strict'), 9n);
   await e.check();
+});
+
+// An observer may outlive the writer, miss commit notifications and keep its
+// local cache after a different worker drains the durable markers.
+contract('estimates / uncertainty crosses unprocessed ancestors and clears after remote repair', async (t, store) => {
+  const catalog = threeLevels();
+  const writer = engineFor(store, catalog), observer = engineFor(store, catalog);
+  const read = () => observer.derived.readEstimate('tail');
+  await writer.install();
+  assert.equal((await read()).uncertain, false);
+  await writer.mutate([entry('x', 1, 11), entry('y', 2, -6)]);
+  for (const id of ['parent', 'child', 'tail']) {
+    const before = await read();
+    assert.equal(before.uncertain, true, 'outstanding work at ' + id);
+    if (id !== 'tail') assert.equal(before.bounds.size.upper, null);
+    await writer.derived.reconcileBatch(id);
+  }
+  const fresh = await read();
+  assert.equal(fresh.uncertain, false);
+  assert.equal(fresh.persisted.aggregates.total, 5n);
+  assert.equal(fresh.estimated.aggregates.total, 5n);
+  assert.equal(fresh.pendingCount, 0);
+});
+
+contract('estimates / refresh after a different worker absorbed local writes', async (t, store) => {
+  const catalog = parentCatalog();
+  const writer = engineFor(store, catalog), worker = engineFor(store, catalog);
+  await writer.mutate([entry('x', 1, 5)]);
+  await drain(worker);
+  await worker.mutate([entry('x', 1, 12)]);
+  await drain(worker);
+  const fresh = await writer.derived.readEstimate('parent');
+  assert.equal(fresh.persisted.aggregates.total, 12n);
+  assert.equal(fresh.estimated.aggregates.total, 12n);
+  assert.equal(fresh.pendingCount, 0);
+  assert.equal(fresh.uncertain, false);
+  assert.equal(writer.derived.estimate('parent').estimated.aggregates.total, 12n);
+});
+
+contract('estimates / canonical integer partition shares one observation', async (t, store) => {
+  const byGroup = projection('groups');
+  byGroup.partitionFields = ['group'];
+  byGroup.roles.group = 'integer';
+  byGroup.projection.partition = [{ partition: 0 }];
+  const catalog = prepareCatalog(entries().definition, { derivedIndexes: [byGroup] });
+  const e = engineFor(store, catalog);
+  await e.mutate([entry('x', 7, 5)]);
+  assert.equal(e.derived.estimate('groups', ['7']).estimated.aggregates.total, 5n);
+  assert.deepEqual(e.derived.estimate('groups', ['7']), e.derived.estimate('groups', [7n]));
+  await drain(e);
+  await e.derived.readEstimate('groups', ['7']);
+  assert.equal(e.derived.estimatorStats('groups').trackedPartitions, 1);
+});
+
+contract('estimates / delayed refresh cannot erase a new local observation', async (t, store) => {
+  const catalog = parentCatalog();
+  const staged = Promise.withResolvers(), resume = Promise.withResolvers();
+  let pause = false;
+  const e = engineFor({
+    ...store,
+    async read(fn) {
+      const result = await store.read(fn);
+      if (pause) {
+        pause = false;
+        staged.resolve();
+        await resume.promise;
+      }
+      return result;
+    },
+  }, catalog);
+  await e.install();
+  await e.derived.readEstimate('parent');
+  pause = true;
+  const refresh = e.derived.readEstimate('parent');
+  await staged.promise;
+  try { await e.mutate([entry('x', 1, 7)]); } finally { resume.resolve(); }
+  assert.equal((await refresh).uncertain, true);
+  assert.equal(e.derived.estimate('parent').estimated.aggregates.total, 7n);
+});
+
+contract('estimates / overflow clears after incremental drain', async (t, store) => {
+  const catalog = parentCatalog();
+  const derived = createDerivedRuntime({ store, catalog, maxPendingPerPartition: 1 });
+  const e = createEngine({ store, catalog, tenant, derived });
+  await e.mutate([entry('a', 1, 7), entry('b', 2, -3), entry('c', 3, 8)]);
+  assert.equal(derived.estimate('parent').overflowCount, 2);
+  await drain(e);
+  const after = derived.estimate('parent');
+  assert.equal(after.estimated.aggregates.total, 12n);
+  assert.equal(after.pendingCount, 0);
+  assert.equal(after.uncertain, false);
+});
+
+contract('estimates / postcommit probe failure never strands in-flight entries', async (t, store) => {
+  let interrupt = false;
+  const wrapped = {
+    ...store,
+    read(fn) {
+      if (interrupt) {
+        interrupt = false;
+        throw Object.assign(Error('injected after repair commit'), { code: 'PROBE' });
+      }
+      return store.read(fn);
+    },
+  };
+  const e = engineFor(wrapped, parentCatalog());
+  await e.mutate([entry('a', 1, 7)]);
+  const candidates = await e.derived.discoverDirty('parent');
+  interrupt = true;
+  await assert.rejects(e.derived.reconcileBatch('parent', { candidates }), { code: 'PROBE' });
+  assert.equal(await total(e, 'parent'), 7n);
+  assert.equal(await pending(e, 'parent'), 0);
+  assert.equal(e.derived.estimate('parent').processingCount, 0);
+  await e.mutate([entry('a', 1, 11)]);
+  await drain(e);
+  assert.equal(await total(e, 'parent'), 11n);
+});
+
+test('estimates / a removed minimum cannot be inferred from the previous minimum', async () => {
+  const min = projection('minimum');
+  min.aggregates = { least: { monoid: 'min', input: 'x' } };
+  const catalog = prepareCatalog(entries().definition, { derivedIndexes: [min] });
+  const e = engineFor(createMemoryStore(), catalog);
+  await e.mutate([entry('x', 1, 5), entry('y', 2, 9)]);
+  await drain(e);
+  await e.mutate([entry('x', 1, 15)]);
+  const snap = e.derived.estimate('minimum');
+  assert.ok(snap.uncertain || snap.estimated.aggregates.least === 9n);
+  await drain(e);
+  assert.equal(e.derived.estimate('minimum').estimated.aggregates.least, 9n);
+  assert.equal(e.derived.estimate('minimum').uncertain, false);
 });

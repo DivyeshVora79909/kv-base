@@ -1,5 +1,18 @@
 # Checkpoints and acceptance gates
 
+## Remote estimate refresh and interrupted repairs, 2026-12-30 UTC
+
+The native package verification at
+`4d0b10623c22f93d3a5a007ec0f74c350d4a2c78` passed 982 tests with no skips
+on Node v24.22.1. Additional tests reproduced missed remote changes, hidden
+upstream work, inconsistent numeric wire keys, stale overflow after drain,
+stranded processing after a failed postcommit probe, and an incorrectly
+certain minimum after removal. The fixes here passed 162 tests with
+`node --test --test-reporter=tap --test-concurrency=4 test/phase*.test.mjs test/execution-contracts.test.mjs`
+on Memory, SQLite and SurrealKV. A suspended snapshot race verifies a delayed
+read cannot discard a later write. This is deterministic local testing with
+separate runtime instances sharing a store.
+
 ## Independent projection replay, 2026-12-30 UTC
 
 The native suite at `e69305806f7cbcf5404c6528fd075f4c0d718e2e` passed
