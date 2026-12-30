@@ -1,5 +1,25 @@
 # Checkpoints and acceptance gates
 
+## Advisory placement for independent workers, 2026-12-30 UTC
+
+Parent `b3e90e9ab18cc5c219632834f410b922da5d5e50` passed all 1,217
+isolated native checks. Three placement controls failed on the parent.
+Seven tests now cover decentralized tie selection, fresh and uncertain
+predictions, blocked I/O, stale pages, invalid scores, local rechecks and
+automatic invocation. The local suite on Node v24.22.1 passed 896 tests
+and skipped 166 native checks using
+`node --test --test-concurrency=4 --test-reporter=tap test/*.test.mjs`.
+
+A separate barrier test on one machine gave two Node processes identical
+ready queues and one slot apiece. Each process reported its selection
+before either worker could claim. Across 12 trials with ordinary dispatch
+both selected the same queue in all 12. With shared placement the initial
+selections differed in all 12 trials. First-wave completions rose from
+12 to 24. The workers used FoundationDB 7.3.81 and Dragonfly 2.2.1 with
+equal local capacity. This deliberately aligned two-host case measures
+selection collisions. It cannot establish fleet availability, absence of
+collisions on real traffic or protection against external delivery errors.
+
 ## Bounded scheduling across discovery passes, 2026-12-30 UTC
 
 Parent `d68913a372ff667d276dbb072d05195f8db8a95d` passed 1,210/1,210

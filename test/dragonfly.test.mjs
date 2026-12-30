@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { createDragonflyAdvisories, prepareCatalog, createMemoryStore, createEngine } from '../src/index.mjs';
+import { createDragonflyAdvisories, prepareCatalog, createMemoryStore, createEngine, createRootScheduler } from '../src/index.mjs';
 
 // One contribution per nonempty owner queue. Multiple owners can belong
 // to a single tenant, and the same resource can exist in two tenants.
@@ -75,7 +75,7 @@ async function fixture(t) {
   let now = Date.now();
   const settings = { client: connection, deployment: randomUUID(), clock: () => now, ttlMs: 5000, timeoutMs: 500 };
   const host = options => createDragonflyAdvisories({ ...settings, ...options });
-  return { connection, host, commands, engine, advance: ms => { now += ms; } };
+  return { connection, host, commands, engine, clock: settings.clock, advance: ms => { now += ms; } };
 }
 const load = (host, engine, refresh = false) =>
   host.readPrediction(engine, 'ownerLoad', ['A', 'mail'], { refresh });
@@ -368,4 +368,180 @@ test('queued cache reads drain in order with bounded concurrency, even after an 
   }
   await Promise.all(requests);
   assert.deepEqual(finished, [0,1,2,3]);
+});
+
+async function queues(t) {
+  const {reportCatalog, reportQueues} = await import('../examples/reports.mjs');
+  const index = ['Report',['format','state'],['dueAt']];
+  const catalog = prepareCatalog(reportCatalog.definition, { derivedIndexes:[{
+    id:'waiting',source:{kind:'index',index},partitionFields:['tenant'],orderFields:['count'],
+    roles:{tenant:'id',count:'integer'},inputs:{jobs:'integer'},aggregates:{jobs:{monoid:'sum',input:'jobs'}},
+    projection:{partition:[{tenant:true}],order:[{summary:'size'}],inputs:{jobs:{summary:'size'}}},
+  }] });
+  const f=await fixture(t), store=createMemoryStore();
+  const engines=['a','b'].map(tenant=>createEngine({catalog,tenant,store}));
+  const add=(engine,id)=>engine.mutate([{type:'put',record:{
+    id,tenant:engine.tenant,owner:'operator',model:'Report',createdAt:'1',
+    data:{state:'queued',format:'summary',dueAt:'0',values:[5]},
+  }}]);
+  for(const engine of engines)await add(engine,'first');
+  await engines[0].derived.reconcileAll();
+  const subscriptions=engines.flatMap(engine=>reportQueues({engine,clock:f.clock}));
+  const sampleSystem=()=>({cpuAvailable:0.8,memoryAvailable:0.6});
+  function scheduler(placement,options={}) {
+    const s=createRootScheduler({subscriptions,concurrency:1,clock:f.clock,sampleSystem,
+      placement:{timeoutMs:1000,...placement}, ...options});
+    t.after(s.stop);
+    return s;
+  }
+  return {...f,engines,add,scheduler,subscriptions,sampleSystem};
+}
+
+test('placement / independent hosts spread the same ready page using live reports',async t=>{
+  const f=await queues(t);
+  const a=f.host({sampleSystem:f.sampleSystem}), b=f.host({sampleSystem:f.sampleSystem});
+  for (const host of [a,b]) assert.equal(await host.publishPresence(),true);
+  const hosts=[a,b].map(advisories=>f.scheduler({advisories,peers:()=>[a.serverId,b.serverId]}));
+  await Promise.all(hosts.map(s=>s.reconcile()));
+  const decisions=await Promise.all(hosts.map(s=>s.dispatch({maxJobs:1})));
+  assert.deepEqual(decisions.flat().map(r=>r.tenant).sort(),['a','b']);
+  for (const [r] of decisions) assert.equal(r.result.outcomes.length,1);
+  for(const engine of f.engines) await engine.check();
+});
+
+test('placement / fresh peer predictions can break ties, a stale zero cannot suppress a claim',async t=>{
+  const f=await queues(t);
+  const publisher=f.host(), reader=f.host();
+  const prediction=({tenant})=>({id:'waiting',partition:[tenant]});
+  const waiting=engine=>publisher.readPrediction(engine,'waiting',[engine.tenant],{refresh:true});
+  await f.add(f.engines[1],'more');
+  await f.engines[0].derived.reconcileAll();
+  await Promise.all(f.engines.map(waiting));
+  const seen=[];
+  const s=f.scheduler({advisories:reader,prediction,score:({group,host,prediction})=>{
+    seen.push([group.tenant,host.serverId,prediction?.aggregates.jobs,prediction?.source]);
+    return Number(prediction?.aggregates.jobs ?? 0);
+  }});
+  const next=async()=> (await s.dispatch({maxJobs:1}))[0];
+  assert.equal((await next()).tenant,'b');
+  assert.deepEqual(seen,[['a',reader.serverId,'1','dragonfly'],['b',reader.serverId,'2','dragonfly']]);
+  assert.equal((await next()).tenant,'a');
+  await f.engines[0].derived.reconcileAll();
+  assert.equal((await waiting(f.engines[0])).aggregates.jobs,'0');
+  await f.add(f.engines[0],'late');
+  await s.flush();
+  for (const result of [await next(),await next()])assert.equal(result.result.outcomes.length,1);
+  assert.equal((await s.summary()).groups,0);
+});
+
+test('placement / a stalled lookup releases the scheduler and repeated dispatch does not stack requests',async t=>{
+  const f=await queues(t);
+  let calls=0;
+  const gate=Promise.withResolvers(),waiting=Promise.withResolvers();
+  const advisories={serverId:'here',async readPresence(){
+    calls++;
+    waiting.resolve();
+    await gate.promise;
+    return null;
+  }};
+  const s=f.scheduler({advisories,peers:['elsewhere'],timeoutMs:60});
+  const first=s.dispatch({maxJobs:1});
+  const started=await Promise.race([waiting.promise.then(()=>true),first.then(()=>false)]);
+  assert.ok(started);
+  const reclaimed=await s.summary();
+  assert.equal(reclaimed.groups,2);
+  assert.equal((await first).length,1);
+  await f.add(f.engines[0],'extra');
+  assert.equal((await s.dispatch({maxJobs:1})).length,1);
+  assert.equal(calls,1);
+  gate.resolve();
+});
+
+test('placement / local capacity is checked after durable counts and priority is never overridden',async t=>{
+  const f=await queues(t);
+  let cpuAvailable=1, checks=0;
+  const requests=[];
+  const subscriptions=f.subscriptions.map((entry,i)=>({...entry,priority:i}));
+  const s=f.scheduler({advisories:f.host(),peers:()=>{requests.push('read');return [];},
+    score:({group})=>group.tenant==='b'?99:0},
+  {subscriptions,admitWhen:{cpuAvailable:{gte:0.5}},sampleSystem:()=>{
+    if(++checks===2)cpuAvailable=0;
+    return {cpuAvailable,memoryAvailable:1};
+  }});
+  assert.deepEqual(await s.dispatch(),[]);
+  assert.equal((await s.summary()).groups,2);
+  cpuAvailable=1;
+  assert.equal((await s.dispatch())[0].tenant,'a');
+  assert.deepEqual(requests,[]);
+});
+
+test('placement / ignore a changed row and an expired peer while cache I/O is outstanding',async t=>{
+  const f=await queues(t);
+  const gate=Promise.withResolvers(),waiting=Promise.withResolvers();
+  const observedAt=f.clock();
+  let scored=0;
+  const advisories={serverId:'here',async readPresence(id){
+    waiting.resolve();
+    await gate.promise;
+    return {serverId:id,observedAt,expiresAt:observedAt+1,...f.sampleSystem()};
+  }};
+  const s=f.scheduler({advisories,peers:['peer'],score:({host})=>{
+    assert.equal(host.serverId,'here');
+    scored++;
+    return 1;
+  }});
+  const task=s.dispatch({maxJobs:1});
+  await waiting.promise;
+  f.advance(2);
+  await f.add(f.engines[1],'second');
+  await s.flush();
+  gate.resolve();
+  assert.equal((await task)[0].tenant,'a');
+  assert.equal(scored,0);
+  await f.add(f.engines[0],'again');
+  assert.equal((await s.dispatch({maxJobs:1})).length,1);
+  assert.equal(scored,2);
+});
+
+test('placement / invalid scores and rejected cache reads fall back to durable execution',async t=>{
+  const f=await queues(t);
+  const errors=[];
+  let count=0;
+  const peer={serverId:'local',readPresence(){count++;if(count===1)throw Error('offline');return null;}};
+  const s=f.scheduler({advisories:peer,peers:['other'],score:()=>NaN},{onError:err=>errors.push(err.code)});
+  for(const trial of [0,1]){
+    const [result]=await s.dispatch({maxJobs:1});
+    assert.equal(result.result.outcomes.length,1);
+    await f.add(f.engines[0],'extra'+trial);
+  }
+  assert.deepEqual(errors,['SCHEDULER_ERROR','INVALID_SCHEDULE']);
+  for(const config of [{peers:['']},{lookahead:10000},{timeoutMs:0},{score:123},{prediction:()=>({})}])
+    assert.throws(()=>f.scheduler({advisories:peer,...config}),{code:'INVALID_SCHEDULE'});
+});
+
+test('placement / automatic dispatch consults a bounded leading tie and ignores uncertain estimates',async t=>{
+  const f=await queues(t);
+  const seen=[],done=Promise.withResolvers();
+  const subscriptions=f.subscriptions.map(q=>({...q,run:async options=>{
+    const result=await q.run(options);
+    done.resolve(q.engine.tenant);
+    return result;
+  }}));
+  const advisories={
+    serverId:'x',readPresence:assert.fail,readPrediction:async()=>{
+      const observedAt=f.clock();
+      return { observedAt,expiresAt:observedAt+10,uncertain:true,size:22,aggregates:{jobs:'1000'} };
+    },
+  };
+  const s=f.scheduler({advisories,lookahead:2,prediction:()=>({id:'waiting'}),score:({group,prediction})=>{
+    seen.push(prediction);
+    return group.tenant==='b'?1:0;
+  }},{subscriptions});
+  await s.reconcile();
+  s.start({maxJobs:1,reconcileMs:60000});
+  const timeout=setTimeout(()=>done.reject(Error('automatic work stalled')),5000);
+  try {
+    assert.equal(await done.promise,'b');
+    assert.deepEqual(seen,[undefined,undefined]);
+  } finally {clearTimeout(timeout);}
 });

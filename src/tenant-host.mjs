@@ -277,7 +277,7 @@ export function createTenantHost({
     });
   }
   function watch(runtime) {
-    const engine = { tenant: runtime.tenant, catalog, incarnation: runtime.incarnation, read: readQueue };
+    const engine = { tenant: runtime.tenant, catalog, derived: derivedRuntime, incarnation: runtime.incarnation, read: readQueue };
     const byRoot = new Map(),
       watched = new Set(),
       unsubscribe = [];

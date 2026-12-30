@@ -5,6 +5,7 @@ import { resolveIndex } from './index-declaration.mjs';
 import { rootKey, physicalRootKey, readPhysicalHeader } from './keys.mjs';
 import { countThrough } from './tree.mjs';
 import { checkHostBudget, matchesCondition } from './feedback-controller.mjs';
+import { advisoryPlacement } from './placement.mjs';
 import { rootWindow } from './root-window.mjs';
 import { rootIndexes } from './root-indexes.mjs';
 import { canonical, decodeDomain, fail } from './values.mjs';
@@ -118,6 +119,7 @@ export function createRootScheduler({
   discover,
   projection,
   dispatchOrder,
+  placement,
   clock = Date.now,
   concurrency = 4,
   maxWorkersPerGroup = 1,
@@ -151,6 +153,7 @@ export function createRootScheduler({
     (jobsPerWorker !== undefined && !positive(jobsPerWorker)) ||
     (executionController !== undefined && typeof executionController?.targetWorkers !== 'function') ||
     (reactiveTriggers !== undefined && typeof reactiveTriggers?.evaluate !== 'function') ||
+    (placement !== undefined && !sampleSystem) ||
     (sampleSystem !== undefined && typeof sampleSystem !== 'function')
   )
     invalid();
@@ -188,6 +191,7 @@ export function createRootScheduler({
       Promise.resolve(onError({ code: error?.code ?? 'SCHEDULER_ERROR' })).catch(() => {});
     } catch {}
   };
+  const advisor = placement !== undefined && advisoryPlacement(placement, report);
   function serialize(fn) {
     if (closed) return Promise.reject(Object.assign(Error('Scheduler stopped'), { code: 'SERVICE_CLOSED' }));
     const task = chain.then(fn);
@@ -658,7 +662,17 @@ export function createRootScheduler({
       return { count: 0, ordered: true };
     }
   }
-  async function admit({ maxJobs = 100, resource = '' } = {}, automatic = false) {
+  async function consult({ maxJobs = 100, resource = '' } = {}) {
+    if (!advisor || advisor.busy() || active.size >= concurrency || !positive(maxJobs)) return;
+    const page = await serialize(async () => {
+      await refresh();
+      if (closed || hostBudget?.workerLimits().total === 0) return [];
+      return indexes.eligible(resource, now(), advisor.lookahead);
+    });
+    if (!closed) return advisor.observe(page);
+  }
+
+  async function admit({ maxJobs = 100, resource = '' } = {}, automatic = false, advice) {
     if (!positive(maxJobs)) invalid();
     await refresh();
     const room = hostBudget?.workerLimits();
@@ -666,7 +680,7 @@ export function createRootScheduler({
     const current = now(),
       info = await summary(resource);
     if (info.wake === null || info.wake > current || active.size >= concurrency) return { tasks: [] };
-    const system = sampleSystem && (executionController || reactiveTriggers || hostConditions || gated)
+    const system = sampleSystem && (advisor || executionController || reactiveTriggers || hostConditions || gated)
       ? { ...sampleSystem() } : {};
     if (!permits(hostConditions, system, current)) return { tasks: [] };
     const slots = Math.min(maxJobs, concurrency - active.size, room?.total ?? Infinity);
@@ -675,7 +689,8 @@ export function createRootScheduler({
     const limited = room && ((supportsJobs && room.execution < slots) || (supportsHooks && room.webhook < slots));
     const lookahead = gated || limited ? Math.min(reconcileBatchSize, 64) : 0;
     const page = await indexes.eligible(resource, current,
-      Math.min(info.groups, activePerGroup.size + slots + lookahead));
+      Math.min(info.groups, Math.max(activePerGroup.size + slots + lookahead, advice ? advisor.lookahead : 0)));
+    if (advice) advisor.order(page, advice, system, current, permits);
     const groupCap = group => group.maxWorkers ?? maxWorkersPerGroup;
     // Rank windows are hints within this host. While a parallel wave is
     // running, start additional workers after its last reserved rank.
@@ -759,7 +774,11 @@ export function createRootScheduler({
     const remainingSlots = hostBudget?.workerLimits();
     if (remainingSlots) limit = Math.min(limit, remainingSlots.total);
     if (closed || !limit) return { tasks: [] };
+    const latest = advisor && (hostConditions || gated) ? { ...sampleSystem() } : undefined;
+    const start = latest ? now() : current;
+    if (latest && !permits(hostConditions, latest, start)) return { tasks: [] };
     const ready = selected.filter(g => remainingSlots?.[g.lane] !== 0 &&
+      (!latest || permits(g.admitWhen, latest, start)) &&
       !dirty.has(g) && !notices.has(g.id) && counts.get(g) > 0);
     // Distribute up to `limit` worker slots across ready groups; respect per-group
     // `maxWorkers` (so handlers that cannot run concurrently stay at 1 even when
@@ -842,7 +861,8 @@ export function createRootScheduler({
   }
   async function dispatch(options) {
     if (!progress().pass && !started) await reconcile();
-    const { tasks, observation } = await serialize(() => admit(options));
+    const advice = advisor ? await consult(options) : undefined;
+    const { tasks, observation } = await serialize(() => admit(options, false, advice));
     const [results] = await Promise.all([Promise.all(tasks), observeAdmission(observation)]);
     if (!closed && tasks.length) await serialize(() => refresh());
     return results;
@@ -861,8 +881,10 @@ export function createRootScheduler({
     wakePending = false;
     let delay = retryMs, observation;
     try {
+      const advice = advisor ? await consult({ maxJobs }) : undefined;
+      if (closed) return;
       await serialize(async () => {
-        const work = await admit({ maxJobs }, true);
+        const work = await admit({ maxJobs }, true, advice);
         observation = work.observation;
         for (const task of work.tasks) task.catch(report);
         delay = maxTimer;

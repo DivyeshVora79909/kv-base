@@ -2119,6 +2119,53 @@ claim or lease depends on this connection. The caller chooses which
 partitions to share. Keep durable discovery and the local dispatch checks
 running independently of the reports.
 
+### Optional decentralized placement
+
+Pass `placement` and a synchronous `sampleSystem()` to the root scheduler
+or the tenant host's `scheduling` options. Each process starts its own
+advisory heartbeat with `await hints.start()` and calls `hints.stop()` on
+shutdown. Exchange process IDs through the trusted host environment.
+
+```js
+const scheduler = createRootScheduler({
+  subscriptions, sampleSystem,
+  placement: {
+    advisories: hints,
+    peers: () => currentServerIds,
+    lookahead: 8,
+    timeoutMs: 25,
+  },
+});
+```
+
+The default policy uses the smaller of available CPU and memory fractions
+to weight a deterministic affinity for each host and queue. Each worker
+prefers a queue where its score exceeds other hosts' scores by the most.
+`peers` is an array of at most 64 server IDs or a synchronous callback
+returning one. The local ID is ignored. Missing or expired reports carry
+no weight. Provide a live roster if process IDs change. The scheduler
+never enumerates all cache keys.
+
+For an application-specific policy, supply a pure synchronous
+`score({ group, host, prediction, now })` returning a finite number.
+Higher scores favor that host. Read-only group fields include `tenant`,
+`index`, `partition`, `resource`, `lane`, `priority`, `count`, `wake` and
+`nextDue`. The metric fields and `now` use bigint. The host supplies
+`serverId`, `cpuAvailable` and `memoryAvailable`. Optionally supply
+`prediction(group)` returning `{ id, partition }` for a declared eventual
+projection or `undefined`. This option requires a scorer because each
+aggregate has application-specific meaning. Absent, expired or uncertain
+estimates arrive as `undefined`. Even a fresh zero can be stale.
+
+Only a leading equal-rank page is eligible for reordering. `lookahead`
+defaults to 8, with range 2–64. A displaced head keeps its next turn
+while the row remains unchanged. Errors, a changed page or the placement
+timeout (default 25 ms) leave the ordinary ordering in place. Only one
+lookup batch can be outstanding per scheduler. A timed-out operation
+occupies this slot until it settles. Both manual and automatic dispatch
+recheck local conditions and budgets. Every handler must still verify and
+claim work transactionally. Hosts can choose the same queue.
+
 ## Linux runtime, recovery and release (D5)
 
 The [deployment guide](deployment.md) owns operator recipes. `readDeployment(path)`

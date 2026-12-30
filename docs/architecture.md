@@ -504,6 +504,18 @@ A heap expands the best minimum first and uses in-order position to break
 ties. This lets a newly due high-priority group win while preserving time
 range counts and the earliest future wake in the same tree.
 
+For optional decentralized placement, snapshot a bounded leading tie,
+release admission serialization and read host reports and selected
+predictions. Verify the original queue and row identities against the
+current ordered page before applying advice. The default affinity for
+each queue and host uses weighted rendezvous hashing. Divide available
+capacity by the negative logarithm of a stable hash fraction in (0,1).
+A host ranks each queue by its local score minus the best observed peer
+score. With two hosts seeing the same inputs, these margins have opposite
+signs. Different snapshots, equal scores, larger fleets and failures can
+still produce collisions. No placement decision reserves work on a peer.
+Live local admission and the transactional handler remain authoritative.
+
 Only selected groups need durable due counts. When the declared minimum
 matches the first order key across every binding, inclusive prefix counts
 follow one AVL path per group. For an unordered minimum the scheduler
