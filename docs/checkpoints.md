@@ -1,5 +1,22 @@
 # Checkpoints and acceptance gates
 
+## Aligned multi-source projections, 2026-12-30 UTC
+
+The parent `25b35c397b05c5d4b9b62925dcefecaf905691fb` passed all 1,197
+verified tests on this host and rejected the new join fixtures at catalog
+preparation. The new projection tests use Node v24.22.1 and
+`node --test --test-name-pattern='joined inputs' test/execution-contracts.test.mjs`.
+All 10 local cases passed with Memory, SQLite and SurrealKV 1.4.0. The
+local suite ran 882 tests successfully and skipped 166 native checks
+before the final generation-key refactor. Run the isolated native gate
+against the commit for FoundationDB, Dragonfly and installed-package evidence.
+
+Witnesses cover field-only invalidation, two packed orders, one final
+contribution, offsetting changes, rejection without side effects, multiple
+tenants, additive installation, rebuild, stale selection and an independently
+dirty second parent. The join is an exact aligned tuple operation. The tests
+do not establish arbitrary joins or atomic visibility across eventual steps.
+
 ## Bounded prediction bursts, 2026-12-30 UTC
 
 At `d9b85896c2bb5771d1c12a4bcc6cf1c6ae1e8dab`, four local clients

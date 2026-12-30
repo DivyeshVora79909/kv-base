@@ -5,6 +5,7 @@ import { backfillGeneration, metadataOnly, writeCatalog } from './catalog-storag
 import { projectRecord } from './catalog.mjs';
 import { checkTrees, checkValidators } from './check.mjs';
 import { catalogKey, indexNodesPrefix, indexRootsPrefix, packedRootsPrefix, packedNodesPrefix, packedRootKey, rootKey, sourceKey, sourcePrefix } from './keys.mjs';
+import { projectionSources } from './catalog-storage.mjs';
 import { readBatches } from './kv-data.mjs';
 import { oracleMembers, sourceOracle } from './oracle.mjs';
 import { readWindow } from './read-window.mjs';
@@ -46,7 +47,8 @@ export function indexPlan(previous, catalog) {
   // Existing projections also consume new membership slots on old indexes.
   // Re-evaluate only projections whose input ordering was rebuilt.
   for (const d of catalog.derivedDescriptors ?? []) {
-    if (d.source.kind === 'index' && views.has(indexId(d.source.index)) && !newDerivedIds.includes(d.id))
+    if (projectionSources(d.source).some(s => s.kind === 'index' && views.has(indexId(s.index))) &&
+        !newDerivedIds.includes(d.id))
       newDerivedIds.push(d.id);
   }
   const replaces = [...views].some(view => previous.indexes[view]);

@@ -178,6 +178,11 @@ export function compileDerivedGraph(prepareCatalog, catalog, definitions, monoid
   // Resolve sources, field bitsets, subscription masks, and verify acyclicity
   const sourceSubscribers = new Map(); // sourceKey -> [derivedSpec]
   const derivedSubscribers = new Map(); // parentDerivedId -> [childDerivedSpec]
+  const recordSubscribers = new Map();
+  function register(map, key, spec) {
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(spec);
+  }
   const sourceFieldBits = new Map(); // sourceView -> fieldBits
 
   for (const [id, def] of rawDefs) {
@@ -185,6 +190,23 @@ export function compileDerivedGraph(prepareCatalog, catalog, definitions, monoid
     const index = resolveIndex(derivedCatalog, signature);
     const fieldBits = buildFieldBits(Object.keys(index.contract.aggregates));
 
+    if (def.source.kind === 'join') {
+      const join = compileJoin(def, catalog, derivedCatalog, rawDefs, sourceFieldBits);
+      if (definitions !== catalog.derivedDefinitions) invalid('Joins must be installed in the prepared catalog');
+      if (!def.project) invalid('A joined projection requires a project function');
+      const spec = freezeDeep({
+        id, consistency: def.consistency, shared: def.shared === true, shards: def.shards,
+        source: def.source, signature, view: index.view, contract: index.contract, fieldBits,
+        join, project: def.project,
+      });
+      byId.set(id, spec);
+      for (const input of join.inputs) {
+        if (input.kind === 'record') register(recordSubscribers, input.model, { spec, input });
+        else if (input.kind === 'index') register(sourceSubscribers, input.view, spec);
+        else register(derivedSubscribers, input.derivedId, spec);
+      }
+      continue;
+    }
     let upstreamBits, sourceView, upstreamContract;
     if (def.source.kind === 'index') {
       let srcIdx;
@@ -262,13 +284,8 @@ export function compileDerivedGraph(prepareCatalog, catalog, definitions, monoid
       project: projectFn,
     });
     byId.set(id, spec);
-    if (def.source.kind === 'index') {
-      if (!sourceSubscribers.has(sourceView)) sourceSubscribers.set(sourceView, []);
-      sourceSubscribers.get(sourceView).push(spec);
-    } else {
-      if (!derivedSubscribers.has(def.source.derivedId)) derivedSubscribers.set(def.source.derivedId, []);
-      derivedSubscribers.get(def.source.derivedId).push(spec);
-    }
+    if (def.source.kind === 'index') register(sourceSubscribers, sourceView, spec);
+    else register(derivedSubscribers, def.source.derivedId, spec);
   }
 
   // Enforce acyclic derived dependency graph (Kahn's topological sort)
@@ -292,8 +309,69 @@ export function compileDerivedGraph(prepareCatalog, catalog, definitions, monoid
 
   return freezeDeep({
     derivedCatalog, topoOrder, specs: dictionary(byId),
+    hasRecordInputs: recordSubscribers.size > 0, recordSubscribers: dictionary(recordSubscribers),
     sourceSubscribers: dictionary(sourceSubscribers),
     derivedSubscribers: dictionary(derivedSubscribers),
     sourceFieldBits: dictionary(sourceFieldBits),
   });
+}
+
+// A joined input is addressed directly by tenant and the entire typed
+// partition. No cross-product, secondary lookup, or inferred missing policy.
+function compileJoin(def, catalog, derivedCatalog, rawDefs, sourceBits) {
+  const inputs = [], masks = Object.create(null);
+  let partition, shared;
+  function checkFields(list, allowed) {
+    if (!Array.isArray(list) || list.some(s => typeof s !== 'string' || !allowed.includes(s)) ||
+        new Set(list).size !== list.length) invalid('Invalid join field selection');
+  }
+  for (const name of Object.keys(def.source.inputs).sort()) {
+    const src = def.source.inputs[name];
+    if (!name) invalid('A joined input requires a name');
+    if (src.missing === 'reject' && def.consistency !== 'transactional')
+      invalid('A rejecting missing-input policy requires transactional consistency');
+    const options = src.kind === 'record' ? ['model','fields','headers'] :
+      [src.kind === 'index' ? 'index' : 'derivedId', 'subscribeFields'];
+    checkFields(Object.keys(src), ['kind','missing',...options]);
+    let shape, global = false;
+    if (src.kind === 'record') {
+      if (typeof src.model !== 'string' || !own(catalog.models, src.model) || inputs.some(i => i.kind === 'record'))
+        invalid('A join supports one declared record model keyed by ID');
+      if (src.fields !== undefined) checkFields(src.fields, Object.keys(catalog.models[src.model].schema.properties ?? {}));
+      if (src.headers !== undefined) checkFields(src.headers, ['owner','createdAt']);
+      inputs.push({ fields: [], headers: [], ...src, name });
+      shape = ['id'];
+    } else {
+      let idx;
+      if (src.kind === 'index') {
+        try { idx = resolveIndex(catalog, src.index); }
+        catch { invalid('Unknown index in joined projection ' + def.id); }
+      } else {
+        const parent = rawDefs.get(src.derivedId);
+        if (!parent) invalid('Unknown derived input in ' + def.id);
+        if (def.consistency === 'transactional' && parent.consistency !== 'transactional')
+          invalid('A transactional join cannot read an eventual input');
+        global = parent.consistency === 'eventual' || parent.shared === true;
+        idx = resolveIndex(derivedCatalog, [parent.modelName, parent.partitionFields, parent.orderFields]);
+      }
+      const { view, contract } = idx;
+      const key = src.kind + ':' + view;
+      if (own(masks,key)) invalid('Duplicate join input');
+      const names = Object.keys(contract.aggregates);
+      const bits = buildFieldBits(names);
+      if (src.kind === 'index') sourceBits.set(view, bits);
+      if (src.subscribeFields !== undefined) checkFields(src.subscribeFields, ['size', ...names]);
+      const fields = src.subscribeFields ?? ['size', ...names];
+      masks[key] = explicitMask(def.id, fields, bits);
+      inputs.push({ ...src, name, view, contract, fields });
+      shape = contract.partition;
+    }
+    if (partition && (partition.length !== shape.length || partition.some((d,i) => d !== shape[i]) || shared !== global))
+      invalid('Joined roots must have identical partition domains and source scope');
+    partition = shape;
+    shared = global;
+  }
+  if (shared && def.consistency === 'transactional' && !def.shared)
+    invalid('A private join cannot read a shared projection');
+  return { inputs, masks, partition, shared };
 }

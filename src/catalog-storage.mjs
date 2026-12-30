@@ -2,6 +2,9 @@ import { readBatches } from './kv-data.mjs';
 import { assertJson, fail, fingerprint } from './values.mjs';
 import { activeGenerationKey, catalogKey, definitionsKey, initialGeneration } from './keys.mjs';
 
+export const projectionSources = source =>
+  source.kind === 'join' ? Object.values(source.inputs) : [source];
+
 export const representationVersion = 7;
 const mismatch = () => fail('CATALOG_MISMATCH', 'Installed definitions require validation or rebuilding');
 
@@ -20,8 +23,19 @@ export function derivedManifestDescriptor(def) {
   if (!['eventual', 'transactional'].includes(consistency)) bad(`Unsupported consistency mode ${consistency}`);
   const shards = def.shards ?? 4;
   if (!Number.isSafeInteger(shards) || shards < 1 || shards > 4096) bad('Invalid shard count');
-  if (!def.source || !['index', 'derived'].includes(def.source.kind))
-    bad(`Derived index ${def.id} requires source.kind "index" or "derived"`);
+  if (!def.source || !['index', 'derived', 'join'].includes(def.source.kind))
+    bad(`Derived index ${def.id} requires an index, derived or join source`);
+  if (def.source.kind === 'join') {
+    const { inputs } = def.source;
+    if (Object.keys(def.source).length !== 2 || !inputs || typeof inputs !== 'object' ||
+        Array.isArray(inputs) || Object.keys(inputs).length < 2 || def.subscribeFields !== undefined)
+      bad('Join requires at least two named inputs with per-input subscriptions');
+    for (const input of Object.values(inputs)) {
+      if (!input || !['index','derived','record'].includes(input.kind) ||
+          !['empty','skip','reject'].includes(input.missing))
+        bad('Every join input requires a source and explicit missing policy');
+    }
+  }
   const hasFn = typeof def.project === 'function';
   const hasDecl = def.projection !== undefined;
   if (hasFn === hasDecl)
@@ -197,7 +211,8 @@ export function sharedProjections(descriptors, monoids, validators) {
     contracts[d.id] = { identity: fingerprint([d, versions, rules]), children: [] };
   }
   for (const d of descriptors)
-    if (d.source.kind === 'derived') contracts[d.source.derivedId]?.children.push(d.id);
+    for (const source of projectionSources(d.source))
+      if (source.kind === 'derived') contracts[source.derivedId]?.children.push(d.id);
   for (const contract of Object.values(contracts)) contract.children.sort();
   return contracts;
 }

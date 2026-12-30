@@ -1,10 +1,11 @@
+import { joinedKey, addJoin, addRecordJoins, readJoined, projectJoined } from './projection-join.mjs';
 import { createHash } from 'node:crypto';
 import { forBatches, readBatches } from './kv-data.mjs';
 import { prepareCatalog } from './catalog.mjs';
-import { checkProjectionSource, checkSharedProjection, derivedManifestDescriptor, validGeneration } from './catalog-storage.mjs';
+import { projectionSources, checkProjectionSource, checkSharedProjection, derivedManifestDescriptor, validGeneration } from './catalog-storage.mjs';
 import { resolveIndex } from './index-declaration.mjs';
 import { standardMonoids } from './monoids.mjs';
-import { rootKey, physicalRootKey, readPhysicalHeader, activeGenerationKey, catalogKey, indexRootsPrefix, packedRootsPrefix } from './keys.mjs';
+import { generationKey, sourcePrefix, rootKey, physicalRootKey, readPhysicalHeader, activeGenerationKey, catalogKey, indexRootsPrefix, packedRootsPrefix } from './keys.mjs';
 import { partitionEdits, readTreeSummary, treeAggregate, treeSelect } from './tree.mjs';
 import { treeReadWindow } from './read-window.mjs';
 import { compileDerivedGraph } from './derived-graph.mjs';
@@ -86,17 +87,18 @@ async function sourceGeneration(tx, catalog, tenant, projectionId) {
   return gen.generation;
 }
 
-async function sourceHeaders(tx, catalog, scopes, projectionId) {
+async function sourceGenerations(tx, catalog, scopes, projectionId) {
   const generations = new Map();
   await forBatches(new Set(scopes.map(s => s.tenant)), 8, async tenant => {
     generations.set(tenant, await sourceGeneration(tx, catalog, tenant, projectionId));
   });
-  const keys = scopes.map(scope => {
-    const rawKey = physicalRootKey(catalog, scope), generation = generations.get(scope.tenant);
-    return generation > 0
-      ? `generation/v1/${canonical(scope.tenant)}/${catalog.storageId}/${generation}/${rawKey}`
-      : rawKey;
-  });
+  return generations;
+}
+
+async function sourceHeaders(tx, catalog, scopes, projectionId) {
+  const generations = await sourceGenerations(tx, catalog, scopes, projectionId);
+  const keys = scopes.map(scope => generationKey(catalog, scope.tenant, generations.get(scope.tenant),
+    physicalRootKey(catalog, scope)));
   const rows = await readBatches(tx, keys);
   return rows.map((raw, i) => readPhysicalHeader(catalog, scopes[i].view, raw));
 }
@@ -139,7 +141,7 @@ export function createDerivedRuntime({
   if (!Number.isSafeInteger(maxPendingPerPartition) || maxPendingPerPartition < 1)
     invalid('maxPendingPerPartition must be a positive integer');
 
-  const { derivedCatalog, specs, topoOrder, sourceSubscribers, derivedSubscribers, sourceFieldBits } =
+  const { derivedCatalog, specs, topoOrder, sourceSubscribers, derivedSubscribers, sourceFieldBits, recordSubscribers } =
     catalog.derivedGraph ?? compileDerivedGraph(prepareCatalog, catalog, definitions, monoids, validators);
 
   // Key helpers for durable coalesced dirty markers & stored contributions
@@ -154,7 +156,7 @@ function headerDigest(header) {
   return header ? fingerprint({ size: header.size, aggregates: header.aggregates }) : null;
 }
 
-function projectToOccurrence(spec, srcKey, sourceScope, header) {
+  function projectSingle(spec, srcKey, sourceScope, header) {
     if (!header) return null;
     // When explicit subscribeFields are declared on a JS `project` function,
     // expose ONLY those declared summary fields so undeclared field reads fail
@@ -198,7 +200,12 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
           aggregates: header.aggregates,
           sourceKey: srcKey,
         };
-    const projected = spec.project(input);
+    return spec.project(input);
+  }
+
+  function projectToOccurrence(spec, srcKey, sourceScope, header) {
+    const projected = spec.join ? projectJoined(spec, sourceScope, srcKey, header)
+      : projectSingle(spec, srcKey, sourceScope, header);
     if (!projected) return null;
     const partition = decodeDomain(spec.contract.partition, projected.partition ?? []);
     const order = decodeDomain(spec.contract.order, projected.order);
@@ -229,10 +236,19 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
   function checkMarker(spec, marker, srcKey, shard) {
     const scope = marker?.sourceScope;
     const parent = spec.source.kind === 'derived' && specs[spec.source.derivedId];
-    if (!scope || scope.view !== (parent ? parent.view : spec.sourceView) ||
+    if (spec.join && scope) {
+      try {
+        decodeDomain('id', scope.tenant);
+        decodeDomain(spec.join.partition, scope.partition);
+      } catch {
+        fail('CORRUPT_STATE', 'Invalid joined source scope');
+      }
+    }
+    if (!scope || (spec.join?.shared && scope.tenant !== '__derived__') ||
+        scope.view !== (spec.join ? spec.view : parent ? parent.view : spec.sourceView) ||
         !Number.isSafeInteger(marker.firstDirtyAt) || marker.firstDirtyAt < 0 ||
         marker.srcKey !== srcKey || marker.shard !== shard ||
-        (parent ? parent.id + ':' + canonical([scope.tenant, scope.partition]) : rootKey(catalog, scope)) !== srcKey)
+        (spec.join ? joinedKey(scope) : parent ? parent.id + ':' + canonical([scope.tenant, scope.partition]) : rootKey(catalog, scope)) !== srcKey)
       fail('CORRUPT_STATE', 'Dirty marker identity mismatch');
   }
 
@@ -262,7 +278,33 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     });
   }
 
-  async function applyDerivedBatchInTx(tx, spec, items, seeding = false) {
+  // A single-parent chain can run immediately. A join waits until every
+  // upstream branch has finished, including other joins in the same batch.
+  async function settleJoin(tx, spec, joins, seeding, marked) {
+    const rows = joins.get(spec.id);
+    if (!rows) return;
+    joins.delete(spec.id);
+    const items = [...rows.values()];
+    if (spec.consistency === 'eventual') {
+      await markDirtyBatch(tx, items);
+      marked?.push({ derivedId: spec.id, joined: true });
+      return;
+    }
+    const headers = await readJoined(tx, catalog, derivedCatalog, spec, items.map(i => i.sourceScope));
+    for (const [i, row] of items.entries()) row.header = headers[i];
+    await applyDerivedBatchInTx(tx, spec, items, joins, seeding);
+  }
+
+  async function settleJoins(tx, joins, marked) {
+    if (!joins.size) return;
+    for (const id of topoOrder) {
+      if (joins.has(id)) await settleJoin(tx, specs[id], joins, false, marked);
+      if (!joins.size) return;
+    }
+    invalid('Unresolved joined projection');
+  }
+
+  async function applyDerivedBatchInTx(tx, spec, items, joins, seeding = false) {
     if (spec.consistency === 'eventual' || spec.shared)
       await checkSharedProjection(tx, catalog, spec.id, seeding);
     // items: [{ srcKey, sourceScope, header }]
@@ -286,7 +328,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     for (const [i, { srcKey, sourceScope, header }] of items.entries()) {
       const cKey = keys[i], oldOcc = previous[i];
       const newOcc = projectToOccurrence(spec, srcKey, sourceScope, header);
-      const digest = headerDigest(header);
+      const digest = spec.join ? null : headerDigest(header);
       if (oldOcc && (!newOcc || canonical([oldOcc.tenant, oldOcc.partition]) !== canonical([newOcc.tenant, newOcc.partition]))) {
         recordPersisted(canonical(oldOcc.partition), srcKey, null, digest);
       }
@@ -335,6 +377,10 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
       const mask = computeChangedMask(before, after, spec.fieldBits);
       if (mask === 0n) continue;
       for (const child of downstream) {
+        if (child.join) {
+          if (mask & child.join.masks['derived:' + scope.view]) addJoin(joins, child, scope);
+          continue;
+        }
         if ((mask & child.subscribedMask) === 0n) continue;
         if (child.consistency === 'transactional') {
           let bucket = downstreamByChild.get(child.id);
@@ -350,7 +396,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     }
     await markDirtyBatch(tx, dirty);
     for (const { child, items } of downstreamByChild.values()) {
-      await applyDerivedBatchInTx(tx, child, items, seeding);
+      await applyDerivedBatchInTx(tx, child, items, joins, seeding);
     }
     return { changes: changedResults, persistedByPartition };
   }
@@ -506,6 +552,13 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     for (const item of observed) {
       const spec = specs[item.derivedId];
       if (!spec || spec.consistency !== 'eventual') continue;
+      if (item.joined) {
+        // The output partition may depend on another branch. Avoid a
+        // speculative join in the foreground and refresh on demand.
+        autoEstimators.get(spec.id).clear();
+        coldStartChecked.delete(spec.id);
+        continue;
+      }
       const oldOcc = projectToOccurrence(spec, item.srcKey, item.sourceScope, item.beforeHeader);
       const newOcc = projectToOccurrence(spec, item.srcKey, item.sourceScope, item.afterHeader);
       const oldPartKey = oldOcc ? canonical(oldOcc.partition) : null;
@@ -584,12 +637,16 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     const { header, count, upstream } = await store.read(async tx => {
       const pending = (id, limit) => tx.scan({ prefix: namespace + '/dirty/pending/' + id + '/', limit });
       const [header, markers] = await Promise.all([tx.get(key), pending(derivedId, limit)]);
-      let current = spec;
-      while (current.source.kind === 'derived') {
-        current = specs[current.source.derivedId];
-        if (current.consistency !== 'eventual') break;
-        if ((await pending(current.id, 1)).length)
-          return { header, count: markers.length, upstream: true };
+      const parents = new Set([spec]);
+      for (const current of parents) {
+        for (const input of projectionSources(current.source)) {
+          if (input.kind !== 'derived') continue;
+          const parent = specs[input.derivedId];
+          if (parent.consistency !== 'eventual' || parents.has(parent)) continue;
+          if ((await pending(parent.id, 1)).length)
+            return { header, count: markers.length, upstream: true };
+          parents.add(parent);
+        }
       }
       return { header, count: markers.length, upstream: false };
     });
@@ -612,7 +669,9 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
   /** Record committed source-root transitions inside the same foreground transaction.
    * `transitions`: [{ tenant, view, partition, beforeHeader, afterHeader }]
    */
-  async function recordSourceTransitions(tx, transitions) {
+  async function recordSourceTransitions(tx, transitions, records = []) {
+    const joins = new Map();
+    if (catalog.derivedGraph?.hasRecordInputs) addRecordJoins(joins, recordSubscribers, records);
     const marked = [], dirty = [];
     const txBySpec = new Map(); // derivedId -> { spec, items: [] }
     for (const { tenant, view, partition, beforeHeader, afterHeader } of transitions) {
@@ -624,6 +683,10 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
       const scope = { tenant, view, partition };
       const srcKey = rootKey(catalog, scope);
       for (const spec of subs) {
+        if (spec.join) {
+          if (mask & spec.join.masks['index:' + view]) addJoin(joins, spec, scope);
+          continue;
+        }
         if ((mask & spec.subscribedMask) === 0n) continue;
         if (spec.consistency === 'transactional') {
           let bucket = txBySpec.get(spec.id);
@@ -641,8 +704,9 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     }
     await markDirtyBatch(tx, dirty);
     for (const { spec, items } of txBySpec.values()) {
-      await applyDerivedBatchInTx(tx, spec, items);
+      await applyDerivedBatchInTx(tx, spec, items, joins);
     }
+    await settleJoins(tx, joins, marked);
     return marked;
   }
 
@@ -651,6 +715,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
    * transactional derived indexes atomically.
    */
   async function transactWithDerived(scopesToWatch, mutationFn) {
+    if (topoOrder.some(id => specs[id].join)) invalid('Joins require the engine mutation pipeline');
     let observed = [];
     const result = await store.transact(async tx => {
       const distinct = new Map();
@@ -794,13 +859,21 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
         if (!active.length) return { processed: 0, changes: [], persistedByPartition: new Map() };
 
         const scopes = active.map(({ marker }) => marker.sourceScope);
-        const headers = spec.source.kind === 'index'
-          ? await sourceHeaders(tx, catalog, scopes, spec.id)
-          : await readBatches(tx, scopes.map(scope => rootKey(derivedCatalog, scope)));
+        let headers;
+        if (spec.join) {
+          const generations = spec.join.shared ? undefined : await sourceGenerations(tx, catalog, scopes, spec.id);
+          headers = await readJoined(tx, catalog, derivedCatalog, spec, scopes, generations);
+        } else {
+          headers = spec.source.kind === 'index'
+            ? await sourceHeaders(tx, catalog, scopes, spec.id)
+            : await readBatches(tx, scopes.map(scope => rootKey(derivedCatalog, scope)));
+        }
         const items = active.map(({ marker }, i) => ({
           srcKey: marker.srcKey, sourceScope: scopes[i], header: headers[i],
         }));
-        const { changes, persistedByPartition } = await applyDerivedBatchInTx(tx, spec, items);
+        const joins = new Map();
+        const { changes, persistedByPartition } = await applyDerivedBatchInTx(tx, spec, items, joins);
+        await settleJoins(tx, joins);
         await forBatches(active, 8, async ({ candidate, marker }) => {
           await tx.delete(candidate.pendingKey);
           await tx.delete(readyKey(derivedId, candidate.shard, marker.firstDirtyAt, marker.srcKey));
@@ -856,39 +929,54 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     const targetIds = derivedIds ? new Set(derivedIds) : null;
     let remaining = caps.maxCandidateKeys ?? Infinity;
     let bytes = caps.maxCandidateBytes ?? Infinity;
+    const joins = new Map();
     for (const id of topoOrder) {
-      if (targetIds && !targetIds.has(id)) continue;
-      const spec = specs[id];
-      // A newly installed subscriber can depend on a parent which has
-      // already drained all of its work and may never change again.
-      const parent = spec.source.kind === 'derived' && specs[spec.source.derivedId];
-      const source = parent ? derivedCatalog : catalog;
-      const owner = parent && (parent.consistency === 'eventual' || parent.shared) ? '__derived__' : tenant;
-      const view = parent ? parent.view : spec.sourceView;
-      const srcIdx = source.indexes[view];
-      const prefix =
-        srcIdx.packKey !== undefined
-          ? packedRootsPrefix(source, owner, srcIdx.packKey)
+      const seed = !targetIds || targetIds.has(id);
+      if (!seed && !joins.has(id)) continue;
+      const spec = specs[id], items = [];
+      // A newly installed subscriber can consume already settled roots. Collect
+      // the union of source keys, scanning each physical pack only once.
+      const scans = new Map();
+      if (seed) for (const input of spec.join?.inputs ?? [spec.source]) {
+        const record = input.kind === 'record';
+        const parent = input.kind === 'derived' && specs[input.derivedId];
+        const source = parent ? derivedCatalog : catalog;
+        const owner = parent && (parent.consistency === 'eventual' || parent.shared) ? '__derived__' : tenant;
+        const view = parent ? parent.view : input.view ?? spec.sourceView;
+        const idx = source.indexes[view];
+        const prefix = record ? sourcePrefix(tenant) : idx.packKey !== undefined
+          ? packedRootsPrefix(source, owner, idx.packKey)
           : indexRootsPrefix(source, owner, view);
-      const rows = await tx.scan({ prefix, limit: remaining + 1 });
-      remaining -= rows.length;
-      if (remaining < 0) fail('WORK_LIMIT', 'Projection seed root budget exceeded');
-      const items = [];
-      for (const { key, value: raw } of rows) {
-        bytes -= Buffer.byteLength(key) + Buffer.byteLength(canonical(raw));
-        if (bytes < 0) fail('WORK_LIMIT', 'Projection seed byte budget exceeded');
-        const header = readPhysicalHeader(source, view, raw);
-        if (!header) continue;
-        const scope = { tenant: owner, view, partition: header.partition };
-        const srcKey = parent ? `${parent.id}:${canonical([owner, scope.partition])}` : rootKey(source, scope);
-        if (spec.consistency === 'transactional') {
-          items.push({ srcKey, sourceScope: scope, header });
-        } else {
-          items.push({ spec, srcKey, sourceScope: scope, mask: spec.subscribedMask });
+        if (!scans.has(prefix)) scans.set(prefix, []);
+        scans.get(prefix).push({ record, model: input.model, parent, source, owner, view });
+      }
+      for (const [prefix, slots] of scans) {
+        const rows = await tx.scan({ prefix, limit: remaining + 1 });
+        remaining -= rows.length;
+        if (remaining < 0) fail('WORK_LIMIT', 'Projection seed root budget exceeded');
+        for (const { key, value: raw } of rows) {
+          bytes -= Buffer.byteLength(key) + Buffer.byteLength(canonical(raw));
+          if (bytes < 0) fail('WORK_LIMIT', 'Projection seed byte budget exceeded');
+          for (const { record, model, parent, source, owner, view } of slots) {
+            if (record) {
+              if (raw.model === model) addJoin(joins, spec, { tenant, partition: [raw.id] });
+              continue;
+            }
+            const header = readPhysicalHeader(source, view, raw);
+            if (!header) continue;
+            const scope = { tenant: owner, view, partition: header.partition };
+            if (spec.join) {
+              addJoin(joins, spec, scope);
+              continue;
+            }
+            const srcKey = parent ? parent.id + ':' + canonical([owner, scope.partition]) : rootKey(source, scope);
+            items.push({ spec, srcKey, sourceScope: scope, header, mask: spec.subscribedMask });
+          }
         }
       }
-      if (items.length) {
-        if (spec.consistency === 'transactional') await applyDerivedBatchInTx(tx, spec, items, true);
+      if (spec.join) await settleJoin(tx, spec, joins, true);
+      else if (items.length) {
+        if (spec.consistency === 'transactional') await applyDerivedBatchInTx(tx, spec, items, joins, true);
         else await markDirtyBatch(tx, items);
       }
     }

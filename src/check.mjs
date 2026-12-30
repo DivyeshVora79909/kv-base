@@ -1,3 +1,4 @@
+import { joinedKey, projectJoined } from './projection-join.mjs';
 import { readBatches } from './kv-data.mjs';
 import { readManifest, checkSharedProjection } from './catalog-storage.mjs';
 import { sourceOracle, summarizeTree } from './oracle.mjs';
@@ -89,7 +90,7 @@ export async function checkStore(store, catalog, tenant, runtime, projectionTena
     await checkReactive(tx, catalog, tenant, sources.map(row => row.value));
     const report = { sources: sources.length, trees: roots.size, occurrences: nodes.size, references: expected.references.length, claims: claims.size };
     if (runtime) {
-      const result = await checkProjections(tx, catalog, tenant, expected.trees, runtime, projectionTenants, load);
+      const result = await checkProjections(tx, catalog, tenant, sources, expected.trees, runtime, projectionTenants, load);
       if (projectionTenants) report.projections = result;
     }
     return report;
@@ -98,7 +99,7 @@ export async function checkStore(store, catalog, tenant, runtime, projectionTena
 
 // Reconstruct inputs from original records, independently of stored source
 // headers, contribution records, dirty routing and the incremental writer.
-async function checkProjections(tx, catalog, tenant, trees, runtime, projectionTenants, load) {
+async function checkProjections(tx, catalog, tenant, sources, trees, runtime, projectionTenants, load) {
   const { derivedCatalog, specs, topoOrder, namespace } = runtime;
   const complete = projectionTenants !== undefined;
   const selected = topoOrder.map(id => specs[id])
@@ -112,6 +113,15 @@ async function checkProjections(tx, catalog, tenant, trees, runtime, projectionT
     if (!inputs.has(t.view)) inputs.set(t.view, []);
     inputs.get(t.view).push(t);
   }
+  const records = new Map();
+  function collect(rows) {
+    if (!runtime.topoOrder.some(id => runtime.specs[id].join)) return;
+    for (const {value} of rows) {
+      if (!records.has(value.model)) records.set(value.model, []);
+      records.get(value.model).push(value);
+    }
+  }
+  collect(sources);
   for (const t of trees) add(t);
   for (const other of projectionTenants ?? []) {
     if (other === tenant) continue;
@@ -120,7 +130,24 @@ async function checkProjections(tx, catalog, tenant, trees, runtime, projectionT
     const rows = await tx.scan({ prefix: sourcePrefix(other) });
     for (const { key, value } of rows)
       ensure(value.tenant === other && key === sourceKey(other, value.id), 'Projection source identity');
+    collect(rows);
     for (const t of sourceOracle(catalog, rows.map(row => row.value)).trees) add(t);
+  }
+
+  function joinedRows({join}) {
+    const result = new Map();
+    for (const [i, input] of join.inputs.entries()) {
+      const record = input.kind === 'record';
+      const rows = record ? records.get(input.model) : input.kind === 'index'
+        ? inputs.get(input.view) : byProjection.get(input.derivedId);
+      for (const t of rows ?? []) {
+        const partition = record ? [t.id] : t.partition, tenant = t.tenant;
+        const key = canonical([tenant, partition]);
+        if (!result.has(key)) result.set(key, { tenant, partition, values: Array(join.inputs.length).fill(undefined) });
+        result.get(key).values[i] = record ? t : { size: t.count, aggregates: t.aggregates };
+      }
+    }
+    return result.values();
   }
 
   let count = 0;
@@ -129,10 +156,10 @@ async function checkProjections(tx, catalog, tenant, trees, runtime, projectionT
     const shared = spec.consistency === 'eventual' || spec.shared;
     if (shared) await checkSharedProjection(tx, catalog, spec.id);
     const groups = new Map();
-    const upstream = parent ? byProjection.get(parent.id) : inputs.get(spec.sourceView);
+    const upstream = spec.join ? joinedRows(spec) : parent ? byProjection.get(parent.id) : inputs.get(spec.sourceView);
     for (const t of upstream ?? []) {
-      const sourceId = parent ? parent.id + ':' + canonical([t.tenant, t.partition]) : rootKey(catalog, t);
-      const result = spec.project(structuredClone({
+      const sourceId = spec.join ? joinedKey(t) : parent ? parent.id + ':' + canonical([t.tenant, t.partition]) : rootKey(catalog, t);
+      const result = spec.join ? projectJoined(spec, t, sourceId, t.values) : spec.project(structuredClone({
         tenant: t.tenant, partition: t.partition, sourceKey: sourceId, size: t.count, aggregates: t.aggregates,
       }));
       if (!result) continue;

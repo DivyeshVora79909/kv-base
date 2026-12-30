@@ -2278,6 +2278,49 @@ are measured local observations, not a general capacity or heap guarantee.
   catalog. Estimators, retry state and reconciliation cursors belong to the
   runtime. Explicitly supplying the same runtime shares that runtime state.
   Trusted functions are checked on real inputs at execution.
+
+  A catalog projection with `source.kind: 'join'` combines named inputs into
+  **one contribution per source tenant and complete typed partition**. For
+  example, when the job ID is the sole partition dimension of both histories,
+  these fields can replace the ordinary source and callback on a projection.
+
+  ```js
+  source: {
+    kind: 'join',
+    inputs: {
+      job: { kind: 'record', model: 'Job', headers: ['owner'], fields: ['priority'], missing: 'reject' },
+      attempts: { kind: 'index', index: byJob, subscribeFields: ['size'], missing: 'empty' },
+      cost: { kind: 'derived', derivedId: 'costByJob', subscribeFields: ['total'], missing: 'empty' }
+    }
+  },
+  project({ sources: { job, attempts, cost } }) {
+    return {
+      partition: [job.headers.owner],
+      order: [job.fields.priority],
+      inputs: { x: BigInt(attempts.size) + cost.aggregates.total }
+    };
+  }
+  ```
+
+  Declare at least two distinct inputs. For a record input, join on `[id]`
+  and explicitly select top-level data fields and headers (`owner`, `createdAt`).
+  A join can have one record model. A summary input defaults to the size
+  and all aggregates. Use per-input `subscribeFields` to restrict access.
+  All inputs expose `exists`. Each must declare a missing policy. `empty` gives
+  absent record fields or a zero count and aggregate identities. `skip`
+  withdraws the contribution. `reject` aborts a strict transaction, takes
+  precedence over `skip` and is forbidden on eventual joins. Absence of
+  every input always withdraws the contribution.
+
+  Inputs must have identical partition domains and all be tenant-local or
+  all shared. A transactional child requires transactional parents. A
+  transactional child of shared roots must declare `shared: true`. Declare
+  the join on the prepared catalog and use the ordinary engine mutation
+  path. Joins use a pure synchronous `project({tenant, partition, sourceKey,
+  sources})` callback. Each projection decides its own business formula.
+  A join reads aligned values by key. It does not search arbitrary records
+  or combine all pairs of rows.
+
   Dependency subscriptions are strictly
   deterministic: declarative `projection` specifications (`compileDeclarativeProjection`)
   infer dependencies from the selectors. The compiled `subscribedMask`

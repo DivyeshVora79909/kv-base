@@ -333,10 +333,10 @@ export async function createMutation(tx, catalog, tenant, beforeTrees) {
       // Counts describe committed old-to-final differences, not transient staging work.
       const changedSources = touched.filter(entry => entry.changed).length;
       if (tx[stagedRoots] && tx[mappedTenant] === tenant) for (const [key, scope] of scopes) tx[stagedRoots].set(key, scope);
-      if (hook && scopes.size) {
+      if (hook && (scopes.size || catalog.derivedGraph?.hasRecordInputs)) {
         const transitions = [];
         for (const key of scopes.keys()) if (headers.has(key)) transitions.push(headers.get(key));
-        const marked = await hook.recordSourceTransitions(tx, transitions);
+        const marked = await hook.recordSourceTransitions(tx, transitions, touched);
         if (marked?.length) hook.observed.push(...marked);
       }
       state = 'finished';

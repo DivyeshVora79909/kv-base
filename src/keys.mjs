@@ -22,6 +22,8 @@ export const definitionsKey = tenant => `definitions/${canonical(tenant)}`;
 export const catalogKey = tenant => `catalog/${canonical(tenant)}`;
 export const activeGenerationKey = (catalog, tenant) =>
   `engine/v1/${canonical(tenant)}/${catalog.storageId}/active`;
+export const generationKey = (catalog, tenant, generation, key) =>
+  generation ? `generation/v1/${canonical(tenant)}/${catalog.storageId}/${generation}/${key}` : key;
 export const initialGeneration = catalog => ({ catalog: catalog.identity, generation: 0, retired: [] });
 export const sourcePrefix = tenant => `source/${part(tenant)}/`;
 export const sourceKey = (tenant, id) => `${sourcePrefix(tenant)}${part(id)}`;

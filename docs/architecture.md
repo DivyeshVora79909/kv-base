@@ -121,6 +121,22 @@ point reads of at most 128 keys each. The worker checks the source identity,
 reads the active generation, applies the changes and clears both marker keys
 in the same transaction. Selection scans stay in a separate read transaction.
 
+For multi-source projections, each subscribed branch schedules its complete
+tenant and partition tuple. A record contributes its ID as the tuple.
+Deduplicate tuples per projection and process the affected joins in
+topological order after upstream edits. Point reads then see final staged
+values, including record-only edits, both sides of a move and packed siblings.
+Each strict join applies one batch and validates the final roots. Each
+eventual join uses one durable pending marker per tuple, irrespective of
+which branch changed. Repair reads all inputs again and acknowledges the
+marker atomically. Parents repaired separately may expose intermediate
+results. Estimate refresh checks pending work through every eventual parent.
+
+Installation seeds from the union of current input keys within the existing
+maintenance budgets. The checker groups the original source inventory and
+independently summarized trees by tuple before applying the declared formula.
+Neither path needs historical dirty markers.
+
 Repeated references/participation require stable occurrence IDs and defined duplicate
 semantics. Structural occurrence count and distinct-source count are different.
 

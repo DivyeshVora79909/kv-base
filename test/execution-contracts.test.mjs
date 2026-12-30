@@ -1460,3 +1460,209 @@ for (const mode of ['single','per-state']) {
     await peer.check();
   });
 }
+
+// One job, two chronological roots and one strict rollup share the job ID.
+// The independent expectations below use authored amounts directly.
+const jobRow = (id, priority, owner = 'x', note = '') => ({
+  type: 'put', record: { ...put('Job', id, { priority: String(priority), note }).record, owner },
+});
+const removeRow = id => ({ type: 'delete', id });
+const byJob = ['Entry',['group'],['at']];
+const membership = (kind, fields, missing = 'empty') => ({ kind, ...fields, missing });
+function joinedDefinition() {
+  return {
+    name: 'joined', version: '1',
+    models: {
+      Job: { schema: schema('priority','note') },
+      Entry: {
+        schema: schema('group','at','amount'),
+        indexes: [{
+          partitionFields: ['group'], roles: { group: 'id' }, packed: true,
+          orderings: ['at','amount'].map(field => ({
+            version: '1', orderFields: [field], roles: { [field]: 'integer' },
+            inputs: { x: 'integer' }, aggregates: { total: { monoid: 'sum', input: 'x' } },
+          })),
+        }],
+        memberships: ['at','amount'].map(field => ({
+          slot: field, index: ['Entry',['group'],[field]], onMissing: 'reject',
+          partition: [{ field: 'group' }], order: [{ field }], inputs: { x: { field: 'amount' } },
+        })),
+      },
+    },
+  };
+}
+function joinedSpecs(calls = []) {
+  const net = {
+    ...projection('strict'), id: 'net', source: { kind: 'index', index: byJob },
+    partitionFields: ['job'], roles: { job: 'id', value: 'integer' },
+    projection: { partition: [{ partition: 0 }], order: [{ aggregate: 'total' }], inputs: { x: { aggregate: 'total' } } },
+  };
+  const source = { kind: 'join', inputs: {
+    job: membership('record', { model: 'Job', fields: ['priority'], headers: ['owner'] }, 'reject'),
+    events: membership('index', { index: byJob, subscribeFields: ['size'] }),
+    byAmount: membership('index', { index: ['Entry',['group'],['amount']], subscribeFields: ['total'] }),
+    net: membership('derived', { derivedId: 'net' }),
+  } };
+  const roll = {
+    id: 'combined', consistency: 'transactional', source,
+    partitionFields: ['owner'], orderFields: ['priority'], roles: { owner: 'id', priority: 'integer' },
+    inputs: { x: 'integer' }, aggregates: { total: { monoid: 'sum', input: 'x' } },
+    validators: [{ scope: 'root', use: 'floor' }],
+    project({ partition, sources: { job, events, byAmount, net } }) {
+      calls.push(partition[0]);
+      assert.equal(byAmount.aggregates.total, net.aggregates.total);
+      assert.equal(events.exists, net.exists);
+      return { partition: [job.headers.owner], order: [job.fields.priority],
+        inputs: { x: BigInt(job.fields.priority) + BigInt(events.size) + net.aggregates.total } };
+    },
+  };
+  const asyncView = { ...roll, id: 'later', consistency: 'eventual', validators: [], source: structuredClone(source) };
+  asyncView.source.inputs.job.missing = 'skip';
+  return [asyncView, roll, net];
+}
+const prepareJoined = (defs = joinedSpecs(), previous) => prepareCatalog(joinedDefinition(), {
+  previous, derivedIndexes: defs, validators: { floor: { version: '1', validate: ({ total }) => total >= 0n } },
+});
+const joinedValue = async (e, owner, id = 'combined') => (await e.derived.readSummary(id,[owner])).aggregates.total;
+
+contract('joined inputs / one final row for all changed branches, isolated moves, rollback and restart', async (t, store, reopen) => {
+  const calls = [], catalog = prepareJoined(joinedSpecs(calls));
+  const e = engineFor(store, catalog);
+  await e.mutate([entry('a','j',-5),jobRow('j',4)]);
+  assert.deepEqual(calls, ['j']);
+  assert.equal(await joinedValue(e,'x'), 0n);
+  await e.mutate([jobRow('j',4,'x','cosmetic')]);
+  assert.deepEqual(calls, ['j']);
+  await e.mutate([jobRow('j',5)]);
+  assert.deepEqual(calls, ['j','j']);
+  assert.equal(await joinedValue(e,'x'), 1n);
+  await e.mutate([jobRow('j',2,'y'), entry('a','j',-3)]);
+  assert.deepEqual(calls, ['j','j','j']);
+  assert.equal((await e.derived.readSummary('combined',['x'])).size, 0);
+  assert.equal(await joinedValue(e,'y'), 0n);
+  assert.equal(await pending(e,'later'), 1);
+  const before = await snapshot(store);
+  await assert.rejects(e.mutate([jobRow('j',1,'y')]), { code: 'VALIDATION_FAILED' });
+  await assert.rejects(e.mutate([removeRow('j')]), { code: 'MISSING_PROJECTION_INPUT' });
+  assert.deepEqual(await snapshot(store), before);
+  const peer = engineFor(await reopen(),catalog);
+  await drain(peer);
+  assert.equal((await peer.derived.readSummary('later',['y'])).size, 1);
+  await peer.mutate([removeRow('a')]);
+  assert.equal(await joinedValue(peer,'y'), 2n);
+  await drain(peer);
+  assert.equal(await joinedValue(peer,'y','later'), 2n);
+  await peer.check({ projectionTenants: [tenant] });
+  await peer.mutate([removeRow('j')]);
+  await drain(peer);
+  for (const name of ['combined','later'])
+    assert.equal((await peer.derived.readSummary(name,['y'])).size, 0);
+  await peer.check({ projectionTenants: [tenant] });
+});
+
+contract('joined inputs / activation from existing records and packed roots, offsetting changes and distinct tenants', async (t,store) => {
+  const base = prepareJoined([]);
+  const e = engineFor(store, base);
+  await e.mutate([jobRow('j',2),jobRow('k',6),entry('a','j',-9)]);
+  const upgraded = prepareJoined(joinedSpecs(),base);
+  const current = engineFor(store,upgraded);
+  await current.install();
+  assert.equal(await joinedValue(current,'x'),0n);
+  const other = createEngine({store,tenant:'second',catalog: upgraded});
+  const row = jobRow('j',5);
+  row.record.tenant = 'second';
+  await other.mutate([row]);
+  await current.mutate([jobRow('k',1),entry('a','j',-4)]);
+  await current.rebuild();
+  await current.mutate([jobRow('j',3)]);
+  await drain(current);
+  assert.equal(await joinedValue(current,'x'),1n);
+  assert.equal(await joinedValue(other,'x'),5n);
+  assert.equal(await joinedValue(other,'x','later'),6n);
+  await current.check({ projectionTenants: [tenant,'second'] });
+});
+
+function sharedJoinDefs() {
+  const [later] = joinedSpecs();
+  const left = { ...later, id:'left', source: {kind:'index',index:byJob}, project: ({partition,aggregates}) =>
+    ({ partition, order:[aggregates.total], inputs:{x:aggregates.total} }) };
+  const right = { ...left, id:'right', subscribeFields:['size'], project: ({partition,size}) =>
+    ({ partition, order:[BigInt(size)], inputs:{x:BigInt(size)} }) };
+  const both = { ...left, id:'both', source:{kind:'join',inputs:{
+    amount:membership('derived',{derivedId:'left'}),
+    rows:membership('derived',{derivedId:'right'},'skip'),
+  }}, project:({partition,sources:{amount,rows}}) => ({
+    partition, order:[rows.aggregates.total], inputs:{x:amount.aggregates.total * rows.aggregates.total},
+  }) };
+  return [both, right, left];
+}
+
+contract('joined inputs / late subscription over drained shared parents, independent repair, stale selection', async (t,store,reopen) => {
+  const defs = sharedJoinDefs();
+  const base = prepareJoined(defs.slice(1));
+  const first = engineFor(store,base);
+  await first.mutate([entry('a','j',7)]);
+  await drain(first);
+  const current = prepareJoined(defs,base);
+  const e = engineFor(store,current);
+  await e.install();
+  await drain(e);
+  assert.equal(await joinedValue(e,'j','both'),7n);
+  await e.mutate([entry('b','j',3)]);
+  await e.derived.reconcileBatch('left');
+  const candidates = await e.derived.discoverDirty('both');
+  assert.equal(candidates.length,1);
+  await e.derived.reconcileBatch('both',{ candidates });
+  assert.equal(await joinedValue(e,'j','both'),10n);
+  const estimate = await e.derived.readEstimate('both',['j']);
+  assert.equal(estimate.uncertain,true);
+  assert.equal(estimate.bounds.size.upper,null);
+  const worker = engineFor(await reopen(),current);
+  await worker.derived.reconcileBatch('right');
+  await worker.mutate([entry('a','j',8)]);
+  await worker.derived.reconcileBatch('left');
+  assert.equal(await pending(worker,'both'),1);
+  assert.equal((await worker.derived.reconcileBatch('both',{candidates})).processed,1);
+  assert.equal((await worker.derived.reconcileBatch('both',{candidates})).processed,0);
+  assert.equal(await joinedValue(worker,'j','both'),22n);
+  assert.equal((await worker.derived.readEstimate('both',['j'])).uncertain,false);
+  await worker.check({ projectionTenants:[tenant] });
+  await worker.mutate([removeRow('b'),removeRow('a')]);
+  await worker.derived.reconcileBatch('right');
+  await worker.derived.reconcileBatch('both');
+  assert.equal((await worker.derived.readSummary('both',['j'])).size,0);
+  await drain(worker);
+  await worker.check({ projectionTenants:[tenant] });
+});
+
+test('joined inputs / reject ambiguous participation, undeclared fields, mixed scopes and cycles before use', async () => {
+  for (const change of [
+    inputs => { delete inputs.job.missing; },
+    inputs => { inputs.job.fields = null; },
+    inputs => { inputs.job.headers = ['credential']; },
+    inputs => { inputs.job.fields = ['nonexistent']; },
+    inputs => { inputs.net = { ...inputs.events }; },
+    inputs => { inputs.net.derivedId = 'combined'; },
+    inputs => { inputs.events.subscribeFields = ['noAmount']; },
+    inputs => { inputs.net.derivedId = 'later'; },
+  ]) {
+    const defs = joinedSpecs();
+    change(defs[1].source.inputs);
+    assert.throws(() => prepareJoined(defs), { code:'INVALID_DERIVED' }, String(change));
+  }
+  const shared = sharedJoinDefs();
+  shared[0].source.inputs.rows = membership('index',{ index:byJob });
+  assert.throws(() => prepareJoined(shared), { code:'INVALID_DERIVED' });
+  const joined = joinedSpecs();
+  joined[2].roles.job = 'string';
+  assert.throws(() => prepareJoined(joined), { code:'INVALID_DERIVED' });
+  for (const read of [
+    s => s.job.fields.note, s => s.job.headers.createdAt, s => s.events.aggregates.total, s => s.byAmount.size,
+  ]) {
+    const defs = joinedSpecs();
+    defs[1].project = ({sources}) => read(sources);
+    const store = createMemoryStore(), e = engineFor(store,prepareJoined(defs));
+    await assert.rejects(e.mutate([jobRow('x',2)]), {code:'INVALID_DERIVED'});
+    assert.deepEqual(await snapshot(store),[]);
+  }
+});
