@@ -3,6 +3,9 @@ import { fail } from './values.mjs';
 const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 const urgency = (value, min, max) => value >= max ? 1 : value <= min ? 0 : (value - min) / (max - min);
 const invalid = msg => fail('INVALID_CONTROLLER', msg);
+const nonnegative = v => Number.isFinite(v) && v >= 0;
+const positive = v => Number.isFinite(v) && v > 0;
+const fraction = v => nonnegative(v) && v <= 1;
 
 /** AIMD + urgency-priority mathematical feedback controller for background
  * reconciliation of eventually consistent derived indexes.
@@ -20,9 +23,13 @@ export function createReconciliationController({
   emaAlpha = 0.2,
   ageWeight = 0.6,
   sizeWeight = 0.4,
-  minReservedBudgetMs = 5,
+  minReservedBudgetMs = minBudgetMs,
 } = {}) {
-  if (initialBudgetMs < minBudgetMs || maxBudgetMs < initialBudgetMs || decreaseFactor <= 0 || decreaseFactor >= 1)
+  const floor = Math.max(minBudgetMs, minReservedBudgetMs);
+  if (![initialBudgetMs, minBudgetMs, maxBudgetMs, additiveStepMs].every(positive) ||
+      ![minReservedBudgetMs, targetForegroundLatencyMs, ageWeight, sizeWeight].every(nonnegative) ||
+      ![decreaseFactor, maxConflictRate, minCpuAvailable, minMemoryAvailable, emaAlpha].every(fraction) ||
+      initialBudgetMs < floor || maxBudgetMs < initialBudgetMs || !decreaseFactor || decreaseFactor === 1 || !emaAlpha)
     invalid('Invalid reconciliation controller parameters');
 
   let budgetMs = initialBudgetMs;
@@ -50,7 +57,7 @@ export function createReconciliationController({
       memoryAvailable < minMemoryAvailable;
 
     if (overloaded) {
-      budgetMs = Math.max(minReservedBudgetMs, Math.floor(budgetMs * decreaseFactor));
+      budgetMs = Math.max(floor, Math.floor(budgetMs * decreaseFactor));
     } else {
       budgetMs = Math.min(maxBudgetMs, budgetMs + additiveStepMs);
     }
@@ -58,7 +65,7 @@ export function createReconciliationController({
   }
 
   function recordBatch({ itemsProcessed, durationMs }) {
-    if (itemsProcessed > 0 && durationMs >= 0) {
+    if (positive(itemsProcessed) && nonnegative(durationMs)) {
       const cost = Math.max(0.01, durationMs / itemsProcessed);
       averageCostPerItemMs = (1 - emaAlpha) * averageCostPerItemMs + emaAlpha * cost;
     }
@@ -120,9 +127,9 @@ export function createExecutionController({
     !Number.isSafeInteger(maxWorkers) ||
     minWorkers < 0 ||
     maxWorkers < minWorkers ||
-    clearanceHorizonSec <= 0 ||
-    targetUtilization <= 0 ||
-    targetUtilization > 1
+    !positive(clearanceHorizonSec) || !positive(initialDurationSec) ||
+    ![targetUtilization, emaAlpha, minCpuAvailable, minMemoryAvailable].every(fraction) ||
+    !targetUtilization || !emaAlpha
   )
     invalid('Invalid execution controller parameters');
 
@@ -131,7 +138,7 @@ export function createExecutionController({
   let failureRateEma = 0;
 
   function recordOutcome({ durationMs, failed = false }) {
-    if (typeof durationMs === 'number' && durationMs >= 0) {
+    if (nonnegative(durationMs)) {
       const sec = Math.max(0.001, durationMs / 1000);
       avgDurationSec = (1 - emaAlpha) * avgDurationSec + emaAlpha * sec;
     }
@@ -140,7 +147,7 @@ export function createExecutionController({
   }
 
   function observeArrivalRate(ratePerSec) {
-    if (typeof ratePerSec === 'number' && ratePerSec >= 0) {
+    if (nonnegative(ratePerSec)) {
       arrivalRatePerSec =
         arrivalRatePerSec === 0 ? ratePerSec : (1 - emaAlpha) * arrivalRatePerSec + emaAlpha * ratePerSec;
     }

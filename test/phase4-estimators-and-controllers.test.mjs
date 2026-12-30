@@ -215,3 +215,15 @@ test('trigger comparisons and cooldowns preserve the last millisecond of large t
   now++;
   assert.equal((await triggers.evaluate({ nextDue: now + 1n })).length, 0);
 });
+
+test('feedback respects its minimum and maximum through repeated overload and recovery', () => {
+  const c = createReconciliationController({ minBudgetMs: 20, initialBudgetMs: 30, maxBudgetMs: 40 });
+  for (let i = 0; i < 10; i++) assert.equal(c.observeSystem({ cpuAvailable: 0 }).budgetMs, 20);
+  for (let i = 0; i < 10; i++) c.observeSystem({ cpuAvailable: 1 });
+  assert.equal(c.state().budgetMs, 40);
+  for (const options of [{ additiveStepMs: -5 }, { minReservedBudgetMs: 251 }, { maxBudgetMs: NaN },
+    { emaAlpha: 1.1 }, { minCpuAvailable: -1 }, { sizeWeight: Infinity }])
+    assert.throws(() => createReconciliationController(options), { code: 'INVALID_CONTROLLER' });
+  for (const options of [{ initialDurationSec: -1 }, { targetUtilization: NaN }, { minMemoryAvailable: 1.1 }, { emaAlpha: 0 }])
+    assert.throws(() => createExecutionController(options), { code: 'INVALID_CONTROLLER' });
+});

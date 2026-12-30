@@ -1,5 +1,24 @@
 # Checkpoints and acceptance gates
 
+## Reconciliation liveness and feedback limits, 2026-12-30 UTC
+
+The native suite at `986930b5640a4d96c14f9fb051ec521154b2b29f` passed
+1153 tests, zero skips. In three alternating local FoundationDB 7.3.81
+runs per revision, each with 3 warmups and 11 timed updates, the median
+over 33 updates to 48 partitions changed from 68.2 ms at `0bafa02` to
+38.9 ms at `986930b`. The corresponding median repair changed from
+42.2 to 22.8 ms. The two transactions retained 339 and 244 native key
+reads respectively, with zero scans inside the writes. Each iteration
+checked the strict and eventual sums. Each run ended with a source audit.
+The workload is local. It does not measure distributed throughput.
+
+The revised checkout passed 838 tests with 166 FoundationDB skips on
+Node v24.22.1 via `node --test --test-concurrency=4 --test-reporter=tap test/*.test.mjs`.
+Injected discovery failure, controlled timer and in-flight notification
+cases check backoff isolation and continued child repair. Repeated pressure
+respects the configured minimum target. Capacity and deadlines remain
+dependent on workload, available resources and healthy storage.
+
 ## Bulk projection reads and packed cursors, 2026-12-30 UTC
 
 The native suite at `0bafa02d1640429931cc75655038ea375bb4c6df` passed

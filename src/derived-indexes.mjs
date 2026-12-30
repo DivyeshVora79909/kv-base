@@ -948,10 +948,15 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
   let reconcilerTimer,
     reconcilerRunning = false,
     reconcilerActive = false,
+    wakeRequested = false,
     reconcilerInFlight = null,
     reconcilerConfig = null;
   const derivedBackoffUntil = new Map(); // derivedId -> timestamp ms until retry
   const derivedErrors = new Map(); // derivedId -> { code, message, at, failures }
+
+  function reportFailure(onError, event) {
+    try { Promise.resolve(onError?.(event)).catch(() => {}); } catch {}
+  }
 
   /** Execute one adaptive reconciliation step using the feedback controller:
    * discovers candidate dirty keys ONCE per derived index (with fair shard traversal),
@@ -976,6 +981,14 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     const candidates = [];
     const discoveredById = new Map();
     const nowMs = Number(clock());
+    function isolate(id, error) {
+      if (!isolateOnError) throw error;
+      const failures = (derivedErrors.get(id)?.failures ?? 0) + 1;
+      const code = error?.code ?? 'DERIVED_ERROR';
+      derivedErrors.set(id, { code, message: error?.message ?? String(error), at: nowMs, failures });
+      derivedBackoffUntil.set(id, nowMs + Math.min(60000, errorBackoffMs * failures));
+      reportFailure(onError, { derivedId: id, code, error });
+    }
     for (const id of topoOrder) {
       const spec = specs[id];
       if (spec.consistency !== 'eventual') continue;
@@ -984,8 +997,18 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
       const maxBatch = policy.maxBatch ?? 64;
       if (!Number.isSafeInteger(maxBatch) || maxBatch < 1 || !Number.isSafeInteger(maxBatch + 1))
         invalid('maxBatch must be a positive integer with room for lookahead');
-      const sample = await discoverDirty(id, { limit: maxBatch + 1 });
-      if (sample.length > 0) {
+      let sample;
+      try {
+        sample = await discoverDirty(id, { limit: maxBatch + 1 });
+      } catch (error) {
+        isolate(id, error);
+        continue;
+      }
+      if (!sample.length) {
+        // Another host may have drained a previously failing queue.
+        derivedBackoffUntil.delete(id);
+        derivedErrors.delete(id);
+      } else {
         // The extra row signals backlog. Keep it outside the transaction,
         // even when the caller supplies a custom ranking controller.
         discoveredById.set(id, sample.slice(0, maxBatch));
@@ -1025,22 +1048,14 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
             reconciledKeys: res.persistedByPartition?.get(canonical(targetPart)) ?? new Map(),
           });
         }
-        return { reconciled: true, derivedId: top.id, ...res, durationMs, controllerState: controller.state() };
+        // "remaining" describes this projection only. Repair can enqueue
+        // children which were empty when this step first inspected them.
+        const followUp = res.remaining || ranked.length > 1 ||
+          Boolean(res.changes.length && derivedSubscribers[top.id]?.length);
+        return { reconciled: true, derivedId: top.id, ...res, followUp, durationMs, controllerState: controller.state() };
       } catch (error) {
         if (extEst && pickedKeys.length) extEst.abortReconcile();
-        if (!isolateOnError) throw error;
-        const prev = derivedErrors.get(top.id);
-        const failures = (prev?.failures ?? 0) + 1;
-        derivedErrors.set(top.id, {
-          code: error?.code ?? 'DERIVED_ERROR',
-          message: error?.message ?? String(error),
-          at: nowMs,
-          failures,
-        });
-        derivedBackoffUntil.set(top.id, nowMs + Math.min(60000, errorBackoffMs * failures));
-        try {
-          onError?.({ derivedId: top.id, code: error?.code ?? 'DERIVED_ERROR', error });
-        } catch {}
+        isolate(top.id, error);
         // Continue to next healthy derived index so one broken projection never blocks others.
       }
     }
@@ -1053,18 +1068,16 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     reconcilerTimer = setTimeout(() => {
       if (!reconcilerActive || reconcilerRunning) return;
       reconcilerRunning = true;
-      reconcilerInFlight = reconcileStep({ isolateOnError: true, ...reconcilerConfig })
+      wakeRequested = false;
+      const config = reconcilerConfig;
+      reconcilerInFlight = reconcileStep({ isolateOnError: true, ...config })
+        .catch(error => reportFailure(config.onError, error))
         .then(res => {
-          const nextDelay = res.reconciled && res.remaining ? 10 : reconcilerConfig.intervalMs;
           reconcilerRunning = false;
+          let nextDelay = config.intervalMs;
+          if (res?.followUp) nextDelay = Math.min(nextDelay, 10);
+          if (wakeRequested) nextDelay = 1;
           scheduleReconciler(nextDelay);
-        })
-        .catch(error => {
-          reconcilerRunning = false;
-          try {
-            reconcilerConfig.onError?.(error);
-          } catch {}
-          scheduleReconciler(reconcilerConfig.intervalMs);
         });
     }, Math.max(1, delayMs));
     reconcilerTimer.unref();
@@ -1079,6 +1092,8 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
     onError = () => {},
   } = {}) {
     if (reconcilerActive) return stopReconciler;
+    if (!Number.isSafeInteger(intervalMs) || intervalMs < 1 || intervalMs > 2147483647)
+      invalid('Reconciliation interval must be a positive timer delay');
     reconcilerConfig = { controller, estimators, policies, intervalMs, sampleSystem, onError };
     reconcilerActive = true;
     scheduleReconciler(intervalMs);
@@ -1087,6 +1102,7 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
 
   async function stopReconciler() {
     reconcilerActive = false;
+    wakeRequested = false;
     clearTimeout(reconcilerTimer);
     if (reconcilerInFlight) {
       await reconcilerInFlight.catch(() => {});
@@ -1095,9 +1111,14 @@ function projectToOccurrence(spec, srcKey, sourceScope, header) {
   }
 
   async function notifyCommitted(observed) {
+    // Coalesce wakeups. New commits cannot keep moving an already armed
+    // timer into the future or get lost while discovery is in flight.
+    if (reconcilerActive && observed?.length && !wakeRequested) {
+      wakeRequested = true;
+      if (!reconcilerRunning) scheduleReconciler(1);
+    }
     if (observed?.length) await observeForAutoEstimators(observed);
     if (onChange && observed?.length) await onChange(observed);
-    if (reconcilerActive && observed?.length && !reconcilerRunning) scheduleReconciler(1);
   }
 
   const runtime = freezeDeep({

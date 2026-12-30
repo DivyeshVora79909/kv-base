@@ -2282,6 +2282,12 @@ are measured local observations, not a general capacity or heap guarantee.
   discovery row reports backlog. The default controller puts missed deadlines
   first, in order of lateness. `maxAgeMs` is a scheduling target. A minimum
   batch or age threshold cannot raise its corresponding maximum.
+  The automatic loop backs off a failed discovery or repair independently.
+  Manual `reconcileStep` reports the error unless `isolateOnError: true` is set.
+  On success `remaining` describes the chosen projection and `followUp` hints
+  that another pass may find work, including a newly queued child. Automatic
+  passes coalesce commits and retry promptly after an in-flight wakeup.
+  The idle poll interval must fit a positive Node timer delay in milliseconds.
   Per-partition RAM estimators (`derived.estimate` /
   async `derived.readEstimate`) are LRU-bounded (`maxEstimatorPartitions`), hydrate from
   durable persisted summaries in batched point reads, rebase concurrent `activeBuffer` updates
@@ -2351,6 +2357,10 @@ are measured local observations, not a general capacity or heap guarantee.
   whenever unknown changes cannot be bounded. `createReconciliationController` (AIMD budget,
   urgency priority, cost EMA) and `createExecutionController` (adaptive worker sizing bounded
   by CPU/memory/failure rate) provide deterministic mathematical feedback loops.
+  The reconciliation target stays between the larger of `minBudgetMs` and
+  `minReservedBudgetMs` and the configured maximum. Actual duration still
+  depends on batch cost. Supply thresholds as fractions from zero to one
+  and smoothing coefficients in (0, 1].
   `createReactiveTriggers` evaluates declarative `when` conditions against RAM summaries and
   system metrics.
 - **Authoritative server-controlled state resources (`defineStateMachine`)**:

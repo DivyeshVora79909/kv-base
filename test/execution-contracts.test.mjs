@@ -1331,3 +1331,82 @@ contract('bulk projection / never consume a marker with a substituted partition'
   await assert.rejects(e.derived.reconcileBatch('parent'), { code: 'CORRUPT_STATE' });
   assert.deepEqual(await snapshot(store), before);
 });
+
+contract('adaptive repair / discovery faults back off only the failing projection', async (t, store) => {
+  const catalog = entries({ projections: ['slow', 'healthy'] });
+  const e = engineFor(store, catalog);
+  await e.mutate([entry('a', 1, 5)]);
+  let now = 100, unavailable = true, probes = 0;
+  const worker = createDerivedRuntime({ catalog, clock: () => now, store: {
+    ...store, read: fn => store.read(tx => fn({ ...tx, scan(query) {
+      if (query.gte?.includes('/dirty/ready/slow/')) {
+        probes++;
+        if (unavailable) throw Object.assign(Error('offline'), { code: 'PROBE_FAILED' });
+      }
+      return tx.scan(query);
+    } })),
+  } });
+  const failures = [];
+  const options = { isolateOnError: true, errorBackoffMs: 50, onError: ({ derivedId, code }) => failures.push([derivedId, code]) };
+  await assert.rejects(worker.reconcileStep(), { code: 'PROBE_FAILED' });
+  assert.equal((await worker.reconcileStep(options)).derivedId, 'healthy');
+  assert.equal(await total(e, 'healthy'), 5n);
+  assert.equal(await pending(e, 'slow'), 1);
+  assert.deepEqual(failures, [['slow', 'PROBE_FAILED']]);
+  assert.equal(worker.reconcilerErrors().slow.failures, 1);
+  const failedProbes = probes;
+  unavailable = false;
+  now += 49;
+  assert.equal((await worker.reconcileStep(options)).processed, 0);
+  assert.equal(probes, failedProbes);
+  now += 1;
+  assert.equal((await worker.reconcileStep(options)).derivedId, 'slow');
+  assert.equal(await total(e, 'slow'), 5n);
+  assert.deepEqual(worker.reconcilerErrors(), {});
+});
+
+test('automatic repair / wake a newly dirtied descendant before the idle polling interval', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const e = engineFor(createMemoryStore(), graphCatalog());
+  const stop = e.derived.startReconciler({ intervalMs: 60000 });
+  t.after(stop);
+  const advance = async ms => {
+    t.mock.timers.tick(ms);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await e.mutate([entry('a', 1, 5)]);
+  await advance(1);
+  assert.equal(await total(e, 'parent'), 5n);
+  assert.equal(await pending(e, 'child'), 1);
+  await advance(10);
+  assert.equal(await total(e, 'child'), 5n);
+  assert.equal(await pending(e, 'child'), 0);
+});
+
+test('automatic repair / a commit racing an empty discovery requests another turn', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const store = createMemoryStore();
+  let pause = true;
+  const scanned = Promise.withResolvers(), resume = Promise.withResolvers();
+  const e = engineFor({ ...store, async read(fn, opts) {
+    const result = await store.read(fn, opts);
+    if (pause) {
+      pause = false;
+      scanned.resolve();
+      await resume.promise;
+    }
+    return result;
+  } }, parentCatalog());
+  const stop = e.derived.startReconciler({ intervalMs: 60000 });
+  t.after(async () => { resume.resolve(); await stop(); });
+  t.mock.timers.tick(60000);
+  await scanned.promise;
+  await e.mutate([entry('a', 1, 8)]);
+  resume.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(await pending(e, 'parent'), 1);
+  t.mock.timers.tick(1);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(await total(e, 'parent'), 8n);
+  assert.equal(await pending(e, 'parent'), 0);
+});
