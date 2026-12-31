@@ -1788,6 +1788,15 @@ and capacity queries describe **only the resident set plus fixed groups**.
 and cumulative `displaced` and `deferredHints` counters. Completion describes
 directory coverage, even when most entries did not fit.
 
+Discovered queues keep local retry deadlines and backoff steps across
+eviction. The scheduler retains up to `max(256, maxDiscoveredGroups,
+concurrency)` small retry entries. `retrySlots` includes expired entries
+waiting for reuse. `retryOverflows` counts displacements of live deadlines.
+During overflow a newly discovered queue without a slot can wait until
+the last displaced deadline. Its next failure can start at the base
+delay. Stopping the scheduler discards this history. Durable job leases,
+retry policies and provider limits remain authoritative across processes.
+
 The window keeps ready queues ahead of sleepers, then the nearest future
 wake times. At each pass equal-priority peers rotate by queue identity.
 A retrying group triggers a rotation across ranks for the next ready

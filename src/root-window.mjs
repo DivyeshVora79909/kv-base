@@ -71,3 +71,45 @@ export function rootWindow(limit) {
   }
   return { begin, select, reset, forget: group => kept.delete(group), size: () => kept.size };
 }
+
+// Retain deadlines by queue identity, independently of AVL residency. No
+// engines, rows or callbacks here. If even the scalar slots fill up, keep
+// the latest displaced deadline as a conservative floor for unknown IDs.
+export function retryWindow(limit) {
+  const saved = new Map();
+  const compare = (a,b) => a.at < b.at ? -1 : a.at > b.at ? 1 : 0;
+  let heap = minHeap(compare), floor = 0n, overflows = 0;
+
+  function restore(group, time) {
+    const slot = saved.get(group.id);
+    group.retryAt = slot?.at ?? (floor > time ? floor : 0n);
+    group.failures = slot?.failures ?? 0;
+  }
+
+  function remember({id, retryAt:at, failures}, time) {
+    if (at > time) {
+      const slot = {id, at, failures};
+      saved.set(id, slot);
+      heap.push(slot);
+    } else saved.delete(id);
+    while (saved.size > limit) {
+      const oldest = heap.pop();
+      if (saved.get(oldest.id) !== oldest) continue;
+      saved.delete(oldest.id);
+      if (oldest.at > time) {
+        if (oldest.at > floor) floor = oldest.at;
+        overflows++;
+      }
+    }
+    if (heap.length > 2 * limit) {
+      heap = minHeap(compare);
+      for (const slot of saved.values()) heap.push(slot);
+    }
+  }
+
+  return {
+    restore, remember,
+    stats: () => ({ retrySlots: saved.size, retryOverflows: overflows }),
+    clear() { saved.clear(); heap = minHeap(compare); floor = 0n; },
+  };
+}

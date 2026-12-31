@@ -1666,3 +1666,62 @@ test('joined inputs / reject ambiguous participation, undeclared fields, mixed s
     assert.deepEqual(await snapshot(store),[]);
   }
 });
+
+contract('retry window survives displacement, rediscovery and an in-flight eviction', async (t, store) => {
+  const { createRootScheduler } = await import('../src/index.mjs');
+  const { scannedRoot } = await import('../src/root-scheduler.mjs');
+  const { reportCatalog } = await import('../examples/reports.mjs');
+  const engine = engineFor(store, reportCatalog);
+  await engine.mutate([put('Report','job',{format:'summary',state:'queued',dueAt:'0',values:[3]})]);
+  const index = ['Report',['format','state'],['dueAt']], partition = ['summary','queued'];
+  const header = nextDue => ({head:'row', partition, size:1, aggregates:{nextDue}});
+  const queued = { engine, index, partition, resource:'report', [scannedRoot]:header(0n) };
+  const sleepers = Array.from({length:256}, (_, i) => ({
+    ...queued, engine:{tenant:'later'+i,catalog:reportCatalog,read:assert.fail},
+    run:assert.fail, [scannedRoot]:header(100n),
+  }));
+  for (const cap of [undefined, 1, 256]) {
+    let now = 10, calls = 0;
+    const job = {...queued, run(){ calls++; return {outcomes:[]}; }};
+    const entries = [job,...sleepers.slice(0, cap ?? 1)];
+    const s = createRootScheduler({clock:()=>now, retryMs:1000, maxDiscoveredGroups:cap, discover:()=>entries});
+    t.after(s.stop);
+    for (let i=0; i<5; i++) {
+      await s.reconcile();
+      await s.dispatch({maxJobs:1});
+    }
+    assert.equal(calls, 1, 'empty handler with cap ' + cap);
+    await s.stop();
+  }
+
+  let now = 10, calls = 0;
+  const entered = Promise.withResolvers(), finish = Promise.withResolvers();
+  const failing = {...queued, async run(){
+    calls++;
+    entered.resolve();
+    await finish.promise;
+    throw Error('failed');
+  }};
+  let entries = [failing];
+  const s = createRootScheduler({clock:()=>now, retryMs:1000, maxDiscoveredGroups:1, discover:()=>entries});
+  t.after(()=>{ finish.resolve(); return s.stop(); });
+  await s.reconcile();
+  const task = s.dispatch({maxJobs:1});
+  await entered.promise;
+  // Sweep and recreate the subscription before its old handler settles.
+  entries = [];
+  await s.reconcile();
+  entries = [failing];
+  await s.reconcile();
+  finish.resolve();
+  await task;
+  for (const [time, expected] of [[1009,1],[1010,2],[3009,2],[3010,3]]) {
+    entries = [];
+    await s.reconcile();
+    entries = [failing];
+    now = time;
+    await s.reconcile();
+    await s.dispatch({maxJobs:1});
+    assert.equal(calls,expected,'failure at ' + time);
+  }
+});

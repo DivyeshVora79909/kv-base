@@ -6,7 +6,7 @@ import { rootKey, physicalRootKey, readPhysicalHeader } from './keys.mjs';
 import { countThrough } from './tree.mjs';
 import { checkHostBudget, matchesCondition } from './feedback-controller.mjs';
 import { advisoryPlacement } from './placement.mjs';
-import { rootWindow } from './root-window.mjs';
+import { rootWindow, retryWindow } from './root-window.mjs';
 import { rootIndexes } from './root-indexes.mjs';
 import { canonical, decodeDomain, fail } from './values.mjs';
 
@@ -167,6 +167,7 @@ export function createRootScheduler({
   const indexes = rootIndexes(projection, dispatchOrder),
     { summary, first } = indexes;
   const window = maxDiscoveredGroups && rootWindow(maxDiscoveredGroups);
+  const retries = window && retryWindow(Math.max(256, maxDiscoveredGroups, concurrency));
   if (window) window.begin(now());
   let displaced = 0, deferredHints = 0;
   const fixed = new Set(),
@@ -249,6 +250,7 @@ export function createRootScheduler({
   }
   function attach(entries, discovered = false) {
     const added = [];
+    const time = discovered && retries ? now() : 0n;
     try {
       for (const group of entries) {
         if (!supports(group.lane)) continue;
@@ -257,6 +259,7 @@ export function createRootScheduler({
         group.source = String(++sequence);
         group.discovered = discovered;
         if (!discovered) fixed.add(group);
+        else retries?.restore(group, time);
         if (group.admitWhen) gated++;
         groups.set(group.id, group);
         added.push(group);
@@ -567,7 +570,7 @@ export function createRootScheduler({
   const { reconcile } = maintenance;
   const progress = () => window ? {
     ...maintenance.progress(), maxDiscoveredGroups, residentGroups: window.size(),
-    queuedHints: notices.size, displaced, deferredHints,
+    queuedHints: notices.size, displaced, deferredHints, ...retries.stats(),
   } : maintenance.progress();
   function register(entries) {
     return serialize(async () => {
@@ -594,11 +597,21 @@ export function createRootScheduler({
               .then(() => {}));
     });
   }
-  // A broken prefix read can monopolize the ready queue just like a failed worker.
-  function backoff(group) {
+  // A worker can finish after discovery has evicted or replaced its queue.
+  // A parallel success must not cancel a sibling's still-live failure delay.
+  function cooldown(group, reason, time = now()) {
+    const current = groups.get(group.id);
+    if (group.discovered && retries && current !== group) {
+      if (current?.discovered) group = current;
+      else retries.restore(group, time);
+    }
     const step = group.failures ?? 0;
-    group.failures = Math.min(step + 1, 6);
-    group.retryAt = now() + (BigInt(retryMs) << BigInt(step));
+    const until = reason === 'success' ? 0n :
+      time + (BigInt(retryMs) << BigInt(reason === 'failure' ? step : 0));
+    if (group.retryAt > time && group.retryAt >= until) return;
+    group.retryAt = until;
+    if (reason !== 'gate') group.failures = reason === 'failure' ? Math.min(step + 1, 6) : 0;
+    if (group.discovered) retries?.remember(group, time);
   }
   function launch(group, jobs, workerIndex = 0, offset = 0) {
     const release = hostBudget?.tryAcquire(group.lane);
@@ -616,13 +629,12 @@ export function createRootScheduler({
       )
       .then(
         result => {
-          group.failures = 0;
-          group.retryAt = result?.outcomes?.length ? 0n : now() + BigInt(retryMs);
+          cooldown(group, result?.outcomes?.length ? 'success' : 'empty');
           executionController?.recordOutcome?.({ durationMs: performance.now() - startedAt, failed: false });
           return { ...outcome, result };
         },
         error => {
-          backoff(group);
+          cooldown(group, 'failure');
           const code = error?.code ?? 'WORKER_ERROR';
           executionController?.recordOutcome?.({ durationMs: performance.now() - startedAt, failed: true });
           report({ code });
@@ -636,9 +648,11 @@ export function createRootScheduler({
         const remaining = (activePerGroup.get(group.id) ?? 1) - 1;
         if (remaining > 0) activePerGroup.set(group.id, remaining);
         else activePerGroup.delete(group.id);
-        group.ran = true;
         const current = groups.get(group.id);
-        if (current) mark(current);
+        if (current) {
+          current.ran = true;
+          mark(current);
+        }
         else wake();
       });
     slot.task = task;
@@ -656,7 +670,7 @@ export function createRootScheduler({
       if (!count) mark(group);
       return { count, ordered: true };
     } catch (error) {
-      backoff(group);
+      cooldown(group, 'failure');
       mark(group);
       report(error);
       return { count: 0, ordered: true };
@@ -702,10 +716,10 @@ export function createRootScheduler({
       const batch = [];
       while (cursor < page.length && batch.length < slots - counts.size) {
         const group = page[cursor++];
-        if ((activePerGroup.get(group.id) ?? 0) >= groupCap(group) || dirty.has(group) || notices.has(group.id)) continue;
+        if (group.retryAt > current || (activePerGroup.get(group.id) ?? 0) >= groupCap(group) || dirty.has(group) || notices.has(group.id)) continue;
         if (startRank.has(group.id) && BigInt(startRank.get(group.id)) >= group.row.contributions.count) continue;
         if (room?.[group.lane] === 0 || !permits(group.admitWhen, system, current)) {
-          group.retryAt = current + BigInt(retryMs);
+          cooldown(group, 'gate', current);
           mark(group);
           continue;
         }
@@ -777,7 +791,7 @@ export function createRootScheduler({
     const latest = advisor && (hostConditions || gated) ? { ...sampleSystem() } : undefined;
     const start = latest ? now() : current;
     if (latest && !permits(hostConditions, latest, start)) return { tasks: [] };
-    const ready = selected.filter(g => remainingSlots?.[g.lane] !== 0 &&
+    const ready = selected.filter(g => g.retryAt <= start && remainingSlots?.[g.lane] !== 0 &&
       (!latest || permits(g.admitWhen, latest, start)) &&
       !dirty.has(g) && !notices.has(g.id) && counts.get(g) > 0);
     // Distribute up to `limit` worker slots across ready groups; respect per-group
@@ -923,6 +937,7 @@ export function createRootScheduler({
       await Promise.allSettled([...active].map(worker => worker.task));
       notices.clear();
       window?.reset([]);
+      retries?.clear();
       indexes.close();
     }));
   }

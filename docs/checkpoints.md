@@ -1,5 +1,17 @@
 # Checkpoints and acceptance gates
 
+## Retry deadlines under capped discovery, 2026-12-31 UTC
+
+Parent ce54ec4, Node 24.22.1. The frozen-clock witness failed with three
+calls instead of one on Memory, SQLite and SurrealKV before the fix.
+`node --test --test-name-pattern='retry window' test/{execution-contracts,root-scheduler}.test.mjs`
+passed all four local cases, including a worker completing after a sweep,
+the exact first and doubled deadlines, and 257 failing queue reads.
+`node --test --test-concurrency=4 --test-reporter=tap test/*.test.mjs`
+passed 900, skipped 166 with FoundationDB and external services disabled.
+The bounded retry history is process-local. Saturating its slots can
+delay discovery of unrelated work until the displaced deadlines pass.
+
 ## Advisory placement for independent workers, 2026-12-30 UTC
 
 Parent `b3e90e9ab18cc5c219632834f410b922da5d5e50` passed all 1,217

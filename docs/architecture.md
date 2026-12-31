@@ -481,6 +481,15 @@ remain visible. Startup statistics are partial. Remote commits that race a
 page can require another pass. Between batches the walker yields to I/O.
 Later automatic passes spread earlier observed work over a target interval.
 
+For capped discovery, store a delayed queue's identity, deadline and
+failure step separately from its subscription. Record the delay when a
+read fails, a gate defers work or a handler finishes. A late result can
+belong to a previous subscription for the same root. Restore its current
+deadline before ranking it and check again before launching. A parallel
+success cannot clear another worker's live cooldown. Reclaim the earliest
+slots first using a bounded heap. The maximum discarded live deadline
+protects unknown IDs even if many more queues fail than fit in memory.
+
 With an explicit resident limit K, keep the worst retained candidate at
 the head of a heap. Compare each observed change against that heap before
 editing the volatile AVLs. Eviction drops the route and releases any watch.

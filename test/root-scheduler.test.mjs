@@ -983,3 +983,42 @@ test('bounded discovery lets another ready queue through after an unavailable wo
   assert.deepEqual((await s.dispatch()).map(r=>r.tenant),['b']);
   assert.deepEqual(a.sent,[]);
 });
+
+test('retry window bounds failure history without allowing early reads under overload', async t => {
+  const {scannedRoot} = await import('../src/root-scheduler.mjs');
+  const {reportCatalog:catalog} = await import('../examples/reports.mjs');
+  let now = 1, reads = 0, entry;
+  const partition = ['summary','queued'];
+  function queue(tenant) {
+    return {
+      engine:{tenant,catalog,read(){ reads++; throw Error('unavailable'); }},
+      partition, index:['Report',['format','state'],['dueAt']], resource:'report', run:assert.fail,
+      [scannedRoot]:{head:'row',partition,size:1,aggregates:{nextDue:0n}},
+    };
+  }
+  const s = createRootScheduler({maxDiscoveredGroups:1, retryMs:1000, clock:()=>now, discover:()=>[entry]});
+  t.after(s.stop);
+  async function attempt(tenant) {
+    entry = queue(tenant);
+    await s.reconcile();
+    await s.dispatch({maxJobs:1});
+  }
+  for (let i=0; i<257; i++, now++) await attempt('failed'+i);
+  assert.equal(reads,257);
+  assert.equal(s.progress().retrySlots,256);
+  assert.equal(s.progress().retryOverflows,1);
+  now = 1000;
+  await attempt('failed0');
+  assert.equal(reads,257);
+  now = 1001;
+  await attempt('failed0');
+  assert.equal(reads,258);
+  // The last retained deadline remains 1257, independently of the floor.
+  now = 1256;
+  await attempt('failed256');
+  assert.equal(reads,258);
+  now = 1257;
+  await attempt('failed256');
+  assert.equal(reads,259);
+  assert.equal(s.progress().retrySlots,256);
+});
