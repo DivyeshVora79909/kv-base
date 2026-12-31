@@ -780,3 +780,34 @@ test('placement / a capped route keeps its takeover deadline through rediscovery
   f.advance(100);
   assert.equal((await s.dispatch()).length,1);
 });
+
+test('placement / exact ties take turns across full multi-slot waves',async t=>{
+  const f=await queues(t);
+  const {reportQueues}=await import('../examples/reports.mjs');
+  const subscriptions=[...f.subscriptions];
+  for (const tenant of ['c','d','e','f']) {
+    const engine=createEngine({tenant,catalog:f.engines[0].catalog,store:createMemoryStore()});
+    await f.add(engine,'job');
+    subscriptions.push(...reportQueues({engine,clock:f.clock}));
+  }
+  // Keep all six heads continuously ready. Each host only observes its
+  // own handlers finishing, with a different local insertion order.
+  const names=['left','right'];
+  for (const score of [undefined,()=>1]) {
+    const hosts=names.map((serverId,i)=>f.scheduler({
+      advisories:{serverId,readPresence:id=>({serverId:id,observedAt:f.clock(),expiresAt:f.clock()+1000,...f.sampleSystem()})},
+      peers:names,score,
+    },{concurrency:2,subscriptions:(i?[...subscriptions].reverse():subscriptions)
+      .map(s=>({...s,run:()=>({outcomes:[true]})}))}));
+    const counts=new Map();
+    for(let wave=0;wave<6;wave++){
+      const plan=await Promise.all(hosts.map(h=>h.dispatch({maxJobs:2})));
+      const tenants=plan.flat().map(r=>r.tenant);
+      assert.equal(tenants.length,4);
+      assert.equal(new Set(tenants).size,4);
+      for(const tenant of tenants) counts.set(tenant,(counts.get(tenant)??0)+1);
+      f.advance(10);
+    }
+    assert.deepEqual([...counts.values()],[4,4,4,4,4,4]);
+  }
+});

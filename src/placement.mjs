@@ -77,6 +77,10 @@ export function advisoryPlacement(options, report) {
   }
   const fixed = Array.isArray(peers) && roster(peers);
   const yielded = new WeakSet(), deferred = new Map();
+  // Both replicas can observe a planned turn. Only one of them will
+  // see the handler finish. Weak keys cannot retain an evicted route.
+  const turns = new WeakMap();
+  let turn = 0n;
   const distributed = !fixed || fixed.length > 0;
   let pending = false;
 
@@ -195,11 +199,16 @@ export function advisoryPlacement(options, report) {
       }
       // Absolute scores retain signals shared by every host, e.g. backlog.
       // Stable identities settle ties independently of local insertion order.
+      const lastTurn = item => live.length > 1 ? turns.get(item.group) ?? 0n : item.row.order.at(-1);
       work.sort((a,b) => compare(b.value,a.value) ||
         compare(a.row.contributions.best,b.row.contributions.best) ||
-        compare(a.row.contributions.wake,b.row.contributions.wake) || compare(a.group.id,b.group.id));
+        compare(a.row.contributions.wake,b.row.contributions.wake) ||
+        compare(lastTurn(a),lastTurn(b)) || compare(a.group.id,b.group.id));
       if (!work.length) return page;
-      if (live.length > 1) match(work, limits);
+      if (live.length > 1) {
+        match(work, limits);
+        for (const {group,owner} of work) if (owner) turns.set(group,++turn);
+      }
       const seen = new Set(), preferred = [], takeover = [];
       for (const {group,owner} of work) {
         seen.add(group);
@@ -224,7 +233,8 @@ export function advisoryPlacement(options, report) {
         yielded.delete(group.row);
       }
       const ranked = takeover.concat(preferred);
-      if (ranked[0] !== page[0] && preferred.includes(page[0])) yielded.add(page[0].row);
+      if (score && ranked[0] !== page[0] && preferred.includes(page[0]) &&
+          work[0].value > work.find(item => item.group === page[0]).value) yielded.add(page[0].row);
       return ranked.concat(page.filter(group => !seen.has(group)));
     } catch (error) { report(error); return page; }
   }

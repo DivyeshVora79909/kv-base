@@ -535,7 +535,9 @@ Apply eligibility conditions before scoring each queue and host pair.
 An application score ranks a queue by its best feasible host score.
 This preserves shared signals such as backlog. By default the queue
 keeps its rank and the host preference uses weighted rendezvous hashing.
-Break remaining ties by stable identity. Use the last successful
+For exact ties compare the last planned turn, then stable identity.
+Track both local and remote assignments because a replica observes
+only its own completions. Weak keys release the turn on eviction. Use the last successful
 local heartbeat for comparison with a peer while it remains fresh.
 Placement rechecks live gates after durable counts. Ordinary dispatch
 keeps one shared host snapshot for its gates, controller and triggers.

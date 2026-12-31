@@ -2217,6 +2217,12 @@ The scheduler considers the first `lookahead` ready queues by rank
 up to that many earliest wake times within the same priority bound.
 The best combined score can lie outside these bounded views. The
 scheduler assigns distinct queues across the reported worker slots.
+When score, rank and wake time tie, prefer the least recently assigned
+queue, including peer assignments. This rotates a stable set of ready
+queues when hosts agree on the placement history. A turn is advisory.
+Eviction, different bounded pages, differing budgets or a missed wave
+can put hosts out of step.
+
 While a peer report is fresh it scores its own host using its last
 successful heartbeat when available. Live local conditions and actual
 slot limits still control admission. A small queue can give its unused

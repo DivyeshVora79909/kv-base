@@ -1,5 +1,24 @@
 # Checkpoints and acceptance gates
 
+## Rotation under sustained demand, 2026-12-31 UTC
+
+Parent 0ff6491 passed 1,253 checks without skips using the installed package
+and real local FoundationDB and Dragonfly. Five fresh FoundationDB clients
+terminated with SIGKILL after dispatch respected both retry boundaries
+(10, 1010, 3010 ms). Killing the preferred process before a claim left
+the survivor able to complete both jobs with the stale heartbeat present.
+
+A placement-only control kept six equal-ranked queue heads continuously
+ready. Two two-slot schedulers running 32 synchronized rounds selected
+four queues 32 times each and two queues zero times. After counting peer
+turns as well as local ones, all six received 21 or 22 assignments, with
+zero competing choices. With 24 heads and the default eight-entry shortlist,
+the hosts' pages diverged. All queues received turns but 11 of 128 choices
+overlapped. This control measures decisions using Memory, with no external
+delivery or elapsed deadline. On Node 24.22.1
+`node --test test/{dragonfly,dispatch-admission,root-scheduler}.test.mjs`
+passed 81 checks, including reversed subscription order and constant scores.
+
 ## Cross-process retry deadlines, 2026-12-31 UTC
 
 Parent 928ae10 passed 1,243 checks without skips in the installed-package
