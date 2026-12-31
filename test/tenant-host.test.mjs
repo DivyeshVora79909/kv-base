@@ -566,3 +566,11 @@ test('bounded discovery coalesces hints, defers overflow and recovers every entr
   assert.deepEqual(done.sort(),tenants);
   assert.equal(reader.scheduler.progress().residentGroups,0);
 });
+
+test('host scheduling rejects overrides, accessors and misspelled placement fields',async t=>{
+  const f=await fixture(t);
+  let reads=0;
+  for(const scheduling of [{clock:Date.now},{onError:assert.fail},{placment:{}},{get placement(){reads++;}}])
+    assert.throws(()=>f.host(undefined,undefined,{scheduling}),{code:'INVALID_TENANT'});
+  assert.equal(reads,0);
+});

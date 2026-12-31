@@ -11,7 +11,7 @@ import { createWebhookInbox } from './webhooks.mjs';
 import { httpListener, serviceHandler } from './service.mjs';
 import { checkStore } from './check.mjs';
 import { discoveryPage } from './reconciliation.mjs';
-import { createRootScheduler, scannedRoot, knownRoot, validateSubscriptions } from './root-scheduler.mjs';
+import { createRootScheduler, hostScheduling, scannedRoot, knownRoot, validateSubscriptions } from './root-scheduler.mjs';
 import { mutateInTransaction } from './mutate.mjs';
 import { namespace } from './namespace.mjs';
 import { rootKey, sourceKey, sourcePrefix, timedRootsPrefix, packedRootsPrefix } from './keys.mjs';
@@ -66,11 +66,10 @@ export function createTenantHost({
     typeof clock !== 'function' ||
     typeof onError !== 'function' ||
     !Number.isSafeInteger(maxIdleTenants) ||
-    maxIdleTenants < 0 ||
-    scheduling.discover ||
-    scheduling.subscriptions
+    maxIdleTenants < 0
   )
     invalid();
+  scheduling = hostScheduling(scheduling, true);
   const derivedRuntime = derivedConfig
     ? typeof derivedConfig.recordSourceTransitions === 'function'
       ? derivedConfig

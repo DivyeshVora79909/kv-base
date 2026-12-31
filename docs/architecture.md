@@ -524,17 +524,24 @@ Apply eligibility conditions before scoring each queue and host pair.
 An application score ranks a queue by its best feasible host score.
 This preserves shared signals such as backlog. By default the queue
 keeps its rank and the host preference uses weighted rendezvous hashing.
-Break remaining ties deterministically. In each round try free hosts
-first, then find an augmenting path to move a flexible assignment if
-another queue has fewer eligible hosts. For identical feasibility
-graphs this maximizes the number of distinct first assignments on the
-shortlist. It gives no global score optimum. Real hosts can disagree
-on readiness, capacity or measurements.
+Break remaining ties by stable identity. Use the last successful
+local heartbeat for comparison with a peer while it remains fresh.
+Placement rechecks live gates after durable counts. Ordinary dispatch
+keeps one shared host snapshot for its gates, controller and triggers.
+Both paths check remaining host budget before launching workers.
 
-Only reorder local candidates. A peer preference never reserves a
-queue. The local host rechecks admission and the transactional worker
-still owns the claim. This also lets a survivor take work while another
-host's last heartbeat is still visible.
+Keep a set of assigned queues per host. Prefer a free slot on a host
+with fewer assignments, then use an augmenting path if a constrained
+queue needs that host. This stores at most one assignment per shortlisted
+queue even for enormous advertised budgets. Matching distributes roots.
+Worker offsets within each root remain local. The feasible graph can omit live
+lane restrictions or differ across hosts.
+
+A peer preference gives that host a short head start. Keep this clock
+by queue identity across eviction and allow takeover even if a stalled
+peer keeps renewing its heartbeat. Under hint pressure allow an earlier
+attempt. No shared planner or cache lock owns a claim. Only the durable
+transaction determines whether the worker can proceed.
 
 Only selected groups need durable due counts. When the declared minimum
 matches the first order key across every binding, inclusive prefix counts

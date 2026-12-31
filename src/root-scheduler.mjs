@@ -100,6 +100,26 @@ function subscription({
   };
 }
 
+// Hosts own the clock, error sink and routes. Copy options before an
+// asynchronous bootstrap so later edits cannot replace those bindings.
+const policies = new Set([
+  'concurrency', 'maxWorkersPerGroup', 'hostBudget', 'admitWhen', 'executionController',
+  'reactiveTriggers', 'sampleSystem', 'jobsPerWorker', 'capacity', 'placement',
+  'retryMs', 'reconcileBatchSize', 'dispatchOrder', 'projection',
+]);
+export function hostScheduling(options, discovery) {
+  const reject = () => fail(discovery ? 'INVALID_TENANT' : 'INVALID_DEPLOYMENT', 'Invalid host scheduling options');
+  if (!options || typeof options !== 'object' || ![Object.prototype,null].includes(Object.getPrototypeOf(options))) reject();
+  const copy = {};
+  for (const key of Reflect.ownKeys(options)) {
+    if (!policies.has(key) && !(discovery && key === 'maxDiscoveredGroups')) reject();
+    const d = Object.getOwnPropertyDescriptor(options,key);
+    if (!d.enumerable || !Object.hasOwn(d,'value')) reject();
+    copy[key] = d.value;
+  }
+  return Object.freeze(copy);
+}
+
 // Validate operator-supplied subscriptions before enrollment. One malformed
 // tenant must not poison discovery of every other tenant on restart.
 export function validateSubscriptions(engine, entries) {
@@ -712,7 +732,7 @@ export function createRootScheduler({
     if (advice) {
       const fresh = await advisor.shortlist(page, current, n => first(resource, n));
       page = advisor.order(page, fresh, advice, system, current, permits,
-        group => availableHere(group) && room?.[group.lane] !== 0);
+        group => availableHere(group) && room?.[group.lane] !== 0, slots, retryMs);
     }
     // Rank windows are hints within this host. While a parallel wave is
     // running, start additional workers after its last reserved rank.
@@ -796,7 +816,9 @@ export function createRootScheduler({
     const remainingSlots = hostBudget?.workerLimits();
     if (remainingSlots) limit = Math.min(limit, remainingSlots.total);
     if (closed || !limit) return { tasks: [] };
-    const latest = advisor && (hostConditions || gated) ? { ...sampleSystem() } : undefined;
+    // Ordinary dispatch owns one consistent sample shared with the
+    // controller and triggers. Peer scoring adds a separate live veto.
+    const latest = advisor && (hostConditions || gated) ? { ...sampleSystem?.() } : undefined;
     const start = latest ? now() : current;
     if (latest && !permits(hostConditions, latest, start)) return { tasks: [] };
     const ready = selected.filter(g => g.retryAt <= start && remainingSlots?.[g.lane] !== 0 &&
@@ -816,10 +838,21 @@ export function createRootScheduler({
         if (picked.length === limit) break;
       }
       const shares = automatic ? Math.min(concurrency - active.size, available) : picked.length;
+      let spare = 0;
       picked.forEach((group, i) => {
         const share = Math.floor(available / shares) + (i < available % shares ? 1 : 0);
-        assignments.push({ group, jobs: Math.min(share, counts?.get(group) ?? share) });
+        const jobs = Math.min(share, counts.get(group));
+        spare += share - jobs;
+        assignments.push({ group, jobs });
       });
+      // Reuse only the share of a picked queue. Keep the automatic
+      // dispatcher's unallocated shares for later arrivals.
+      for (const task of assignments) {
+        if (!spare) break;
+        const extra = Math.min(spare, counts.get(task.group) - task.jobs);
+        task.jobs += extra;
+        spare -= extra;
+      }
     } else {
       const assignedPerGroup = new Map();
       const jobsLeft = new Map(ready.map(g => [g.id, counts.get(g) - (startRank.get(g.id) ?? 0)]));

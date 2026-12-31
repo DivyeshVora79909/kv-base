@@ -1,5 +1,27 @@
 # Checkpoints and acceptance gates
 
+## Multi-slot placement and runtime integration, 2026-12-31 UTC
+
+Parent ae8adcc. Two Node processes using local FoundationDB and
+Dragonfly each had two slots and saw two single-job queues. Twelve
+synchronized trials launched 48 handlers, had 24 conflicts and
+completed 24 jobs. With four ready queues all 48 completed without
+conflicts. A 3+1 slot split and four queues completed 36 of 48.
+The revised first-wave checks completed 24, 48 and 48 jobs respectively
+without repeated launches in these trials. Very different local and
+reported CPU readings exposed a mutual deferral in an intermediate build.
+Replaying the same reports for scoring fixed the witness.
+
+On Node 24.22.1, `node --test test/{dragonfly,root-scheduler,self-hosted,tenant-host}.test.mjs`
+passed the initial 98 checks against local Dragonfly and FoundationDB, including
+the self-hosted policy rejection reproduced before the change, automatic
+delivery, host gate changes, capped rediscovery and grace expiry. This
+does not establish coordination across arbitrary inconsistent views.
+The full gate then exposed three violations of ordinary dispatch's
+single-snapshot contract. After restoring it, all 80 local cases in
+`test/{dispatch-admission,dragonfly,root-scheduler}.test.mjs` passed.
+The live veto remains specific to placement.
+
 ## Bounded priority sharing and queue selection, 2026-12-31 UTC
 
 The isolated suite at parent 3a03ddf passed all 1,229 tests on Node

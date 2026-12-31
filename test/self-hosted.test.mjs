@@ -139,3 +139,28 @@ test('two FDB hosts share worker slots but retain private logins, deliveries and
   await b.runtime.close();
   assert.deepEqual(await scheduler.reconcile(),{roots:0,failed:0});
 });
+
+test('self-hosted placement / scheduler policy can use the built-in effect subscriptions',{skip},async t=>{
+  const f=await runtimeFixture(t);
+  await f.runtime.bootstrap(f.bootstrap);
+  await f.runtime.close();
+  let observations=0;
+  const schedulerOptions={placement:{advisories:{serverId:'local',readPresence(){observations++;return null;}},peers:['peer']},
+    sampleSystem:()=>({cpuAvailable:1,memoryAvailable:1}),retryMs:30,concurrency:2};
+  for (const invalid of [{clock:Date.now},{onError:assert.fail},{subscriptions:[]},{discover:()=>[]},{maxDiscoveredGroups:4}])
+    await assert.rejects(f.open({scheduling:invalid}),{code:'INVALID_DEPLOYMENT'});
+  await assert.rejects(f.open({schedulerOptions,scheduling:{}}),{code:'INVALID_DEPLOYMENT'});
+  await f.open({schedulerOptions});
+  await assert.rejects(f.start({scheduler:{register:assert.fail}}),{code:'INVALID_DEPLOYMENT'});
+  schedulerOptions.subscriptions=[];
+  await f.start({workerIntervalMs:50,maxJobs:2});
+  assert.equal((await f.runtime.health()).status,'ready');
+  const response=await f.call('/v1/proof/begin',{username:'reader',channel:'email',operationId:'scheduled'});
+  assert.equal(response.status,200);
+  await until(async()=> (await f.email.ledger()).length===1);
+  assert.ok(observations>0);
+  await f.runtime.close();
+  delete schedulerOptions.subscriptions;
+  await f.open({scheduling:schedulerOptions});
+  await f.start({workerIntervalMs:50});
+});

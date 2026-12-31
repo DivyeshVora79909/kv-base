@@ -11,7 +11,9 @@ redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
 return 1`;
 const natural = n => Number.isSafeInteger(n) && n >= 0;
 const fraction = n => Number.isFinite(n) && n >= 0 && n <= 1;
-const metrics = x => fraction(x?.cpuAvailable) && fraction(x?.memoryAvailable);
+const metrics = x => fraction(x?.cpuAvailable) && fraction(x?.memoryAvailable) &&
+  (x.workerSlots === undefined || natural(x.workerSlots));
+const slots = x => x.workerSlots === undefined ? {} : {workerSlots:x.workerSlots};
 const invalid = () => fail('INVALID_ADVISORY', 'Invalid cache configuration or advisory scope');
 
 function cpuCounters() {
@@ -115,19 +117,23 @@ export function createDragonflyAdvisories({
     return (await command(['EVAL', replace, '1', data.key, raw, value, String(remaining)])) === 1;
   }
 
+  let lastPresence;
   async function publishPresence() {
     const key = presenceKey(serverId);
     const { raw } = await fetch(key);
     const observedAt = now(), system = sample();
     if (!metrics(system)) return false;
     const { cpuAvailable, memoryAvailable } = system;
-    return publish(raw, { key, serverId, observedAt, expiresAt: observedAt + ttlMs, cpuAvailable, memoryAvailable });
+    const report = { serverId, observedAt, expiresAt: observedAt + ttlMs, cpuAvailable, memoryAvailable, ...slots(system) };
+    const sent = await publish(raw, { key, ...report });
+    if (sent && (!lastPresence || observedAt >= lastPresence.observedAt)) lastPresence = Object.freeze(report);
+    return sent;
   }
   async function readPresence(id) {
     const { data } = await fetch(presenceKey(id));
     if (data?.serverId !== id || !metrics(data)) return null;
     const { observedAt, expiresAt, cpuAvailable, memoryAvailable } = data;
-    return { serverId: id, observedAt, expiresAt, cpuAvailable, memoryAvailable };
+    return { serverId: id, observedAt, expiresAt, cpuAvailable, memoryAvailable, ...slots(data) };
   }
   function start() {
     if (timer) return;
@@ -193,5 +199,5 @@ export function createDragonflyAdvisories({
     if (now() >= prediction.expiresAt) prediction.uncertain = true;
     return { ...prediction, source: 'kv' };
   }
-  return Object.freeze({ serverId, publishPresence, readPresence, readPrediction, start, stop });
+  return Object.freeze({ serverId, publishPresence, lastPresence: () => lastPresence, readPresence, readPrediction, start, stop });
 }

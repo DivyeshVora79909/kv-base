@@ -680,3 +680,103 @@ test('placement / evidence reads have bounded fan-out, no queued reads launch af
   assert.equal(started,16);
   assert.equal(running,0);
 });
+
+test('placement / spare slots do not immediately duplicate peer claims, and a silent peer cannot strand work',async t=>{
+  const f=await queues(t);
+  const peers=[f.host({sampleSystem:f.sampleSystem}),f.host({sampleSystem:f.sampleSystem})];
+  for (const peer of peers) await peer.publishPresence();
+  const hosts=peers.map(advisories=>f.scheduler({advisories,peers:peers.map(p=>p.serverId),maxPriorityGap:1},
+    {concurrency:2,retryMs:100,subscriptions:f.subscriptions.map((s,i)=>({...s,priority:i,
+      run:()=>({outcomes:[true]})}))}));
+  const plans=await Promise.all(hosts.map(s=>s.dispatch({maxJobs:2})));
+  assert.deepEqual(plans.flat().map(r=>r.tenant).sort(),['a','b']);
+  assert.deepEqual(plans.map(p=>p.length),[1,1]);
+  await hosts[0].stop();
+  const survivor=hosts[1];
+  f.advance(99);
+  assert.equal((await survivor.dispatch({maxJobs:2})).length,1);
+  f.advance(1);
+  assert.deepEqual((await survivor.dispatch({maxJobs:2})).map(r=>r.tenant).sort(),['a','b']);
+});
+
+test('placement / heterogeneous slot budgets fill the entire wave without repeating a queue',async t=>{
+  const f=await queues(t);
+  const {reportQueues}=await import('../examples/reports.mjs');
+  const subscriptions=[...f.subscriptions];
+  for (const tenant of ['c','d']) {
+    const engine=createEngine({tenant,catalog:f.engines[0].catalog,store:createMemoryStore()});
+    await f.add(engine,'extra');
+    subscriptions.push(...reportQueues({engine,clock:f.clock}));
+  }
+  const slots=[3,1];
+  const members=slots.map(workerSlots=>f.host({sampleSystem:()=>({...f.sampleSystem(),workerSlots})}));
+  for(const p of members)await p.publishPresence();
+  const hosts=members.map((advisories,i)=>f.scheduler({advisories,peers:members.map(p=>p.serverId),
+    score:({host})=>host.serverId===members[1].serverId?1:0},
+    {concurrency:slots[i],subscriptions:subscriptions.map(s=>({...s,run:()=>({outcomes:[true]})}))}));
+  const plans=await Promise.all(hosts.map(s=>s.dispatch({maxJobs:4})));
+  assert.deepEqual(plans.map(p=>p.length),slots);
+  assert.deepEqual(plans.flat().map(r=>r.tenant).sort(),['a','b','c','d']);
+  assert.equal((await members[0].readPresence(members[1].serverId)).workerSlots,1);
+});
+
+test('dispatch / a small queue yields unused job budget to a larger ready peer',async t=>{
+  const f=await queues(t);
+  for(let i=0;i<2;i++)await f.add(f.engines[1],'extra'+i);
+  const s=createRootScheduler({subscriptions:f.subscriptions,concurrency:2,clock:f.clock});
+  t.after(s.stop);
+  assert.deepEqual((await s.dispatch({maxJobs:4})).map(r=>r.result.outcomes.length),[1,3]);
+});
+
+test('placement / use the same fresh reports for scoring even when local CPU has changed',async t=>{
+  const f=await queues(t);
+  const peers=[f.host({sampleSystem:f.sampleSystem}),f.host({sampleSystem:f.sampleSystem})];
+  for(const p of peers)await p.publishPresence();
+  const samples=[];
+  const hosts=peers.map(advisories=>f.scheduler({advisories,peers:peers.map(p=>p.serverId),
+    score:({host})=>{samples.push(host.cpuAvailable);return host.cpuAvailable;}},
+    {concurrency:2,sampleSystem:()=>({cpuAvailable:0.1,memoryAvailable:0.6}),
+      subscriptions:f.subscriptions.map(s=>({...s,run:()=>({outcomes:[true]})}))}));
+  const planned=await Promise.all(hosts.map(s=>s.dispatch({maxJobs:2})));
+  assert.deepEqual(planned.flat().map(r=>r.tenant).sort(),['a','b']);
+  assert.deepEqual([...new Set(samples)],[0.8]);
+  f.advance(5001);
+  samples.length=0;
+  await hosts[0].dispatch({maxJobs:2});
+  assert.deepEqual([...new Set(samples)],[0.1]);
+});
+
+test('placement / a stale heartbeat cannot waive current CPU or strand a singleton',async t=>{
+  const f=await queues(t);
+  const a=f.host({sampleSystem:f.sampleSystem}), b=f.host({sampleSystem:f.sampleSystem});
+  for(const p of [a,b])await p.publishPresence();
+  const s=f.scheduler({advisories:a,peers:[b.serverId],score:({host})=>Number(host.serverId===b.serverId)},
+    {subscriptions:f.subscriptions.slice(0,1),concurrency:2,retryMs:100});
+  assert.deepEqual(await s.dispatch(),[]);
+  f.advance(99);
+  await b.publishPresence();
+  assert.deepEqual(await s.dispatch(),[]);
+  f.advance(1);
+  assert.equal((await s.dispatch())[0].result.outcomes.length,1);
+  const gated=f.scheduler({advisories:a,peers:[b.serverId],score:({host})=>Number(host.serverId===a.serverId)},
+    {subscriptions:[{...f.subscriptions[1],admitWhen:{cpuAvailable:{gte:0.5}}}],
+     sampleSystem:()=>({cpuAvailable:0.1,memoryAvailable:0.6})});
+  assert.deepEqual(await gated.dispatch(),[]);
+});
+
+test('placement / a capped route keeps its takeover deadline through rediscovery',async t=>{
+  const f=await queues(t);
+  let entries=[f.subscriptions[0]];
+  const serverId='stalled';
+  const s=f.scheduler({
+    advisories:{serverId:'here',readPresence:()=>({serverId,...f.sampleSystem(),observedAt:f.clock(),expiresAt:f.clock()+2000})},
+    peers:[serverId], score:({host})=>Number(host.serverId===serverId),
+  },{subscriptions:[],maxDiscoveredGroups:1,discover:()=>entries,retryMs:100});
+  assert.deepEqual(await s.dispatch(),[]);
+  entries=[];
+  await s.reconcile();
+  entries=[f.subscriptions[0]];
+  await s.reconcile();
+  f.advance(100);
+  assert.equal((await s.dispatch()).length,1);
+});

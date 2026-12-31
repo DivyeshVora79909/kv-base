@@ -15,7 +15,7 @@ import { createIdentityProofs } from './identity-proofs.mjs';
 import { createAuthChannel } from './auth-channel.mjs';
 import { createDerivedRuntime } from './derived-indexes.mjs';
 import { createWebhookInbox } from './webhooks.mjs';
-import { createRootScheduler } from './root-scheduler.mjs';
+import { createRootScheduler, hostScheduling } from './root-scheduler.mjs';
 import { indexId } from './index-declaration.mjs';
 import { createCredentialCustody, createEffectWorker, EFFECT_QUEUE, effectSubscriptions } from './effects.mjs';
 import { openObjectStore } from './objects.mjs';
@@ -59,13 +59,14 @@ export async function writeDeployment({ deploymentFile, descriptor } = {}) {
  * routes use this one prepared catalog and operator-enrolled username mapping. */
 export async function openSelfHosted({ descriptor, deploymentFile, definition, catalog: prepared, keys, activeKey, keyring: suppliedKeyring, keyringFile, logins, contacts, channels, providers,
   deliveryActor = 'admin', deliveryContext: suppliedDeliveryContext, objectModel = 'Object', clock = Date.now,
-  webhooks, passwordPolicy, proofPolicy, authChannel: authChannelConfig, derived: derivedConfig, schedulerOptions = {},
+  webhooks, passwordPolicy, proofPolicy, authChannel: authChannelConfig, derived: derivedConfig, schedulerOptions, scheduling,
   objectLimits, objectCheckLimits = {}, engineLimits, serviceLimits = {}, workerLimits = {}, onError = () => {}, applyEffect, onBootstrapPhase = async () => {}, storage: suppliedStorage, ...unknown } = {}) {
   fields(unknown, [], []);
   if (process.platform !== 'linux') fail('INVALID_DEPLOYMENT', 'Selected self-hosted target is Linux');
   fields(serviceLimits, ['maxBodyBytes', 'maxResponseBytes', 'maxActive', 'maxPageSize', 'requestTimeoutMs', 'maxUploadBytes', 'maxDownloadBytes'], []);
   fields(workerLimits, ['workerId', 'leaseMs','sharedQuota'], []);
-  fields(schedulerOptions, ['concurrency', 'maxWorkersPerGroup', 'hostBudget', 'admitWhen', 'executionController', 'reactiveTriggers', 'sampleSystem', 'jobsPerWorker', 'capacity'], []);
+  if (scheduling !== undefined && schedulerOptions !== undefined) fail('INVALID_DEPLOYMENT', 'Supply one scheduling policy');
+  schedulerOptions = hostScheduling(scheduling === undefined ? (schedulerOptions === undefined ? {} : schedulerOptions) : scheduling, false);
   fields(objectCheckLimits, ['maxFiles', 'maxBytes', 'maxSources', 'maxRows'], []);
   if (!Object.values(objectCheckLimits).every(value => Number.isSafeInteger(value) && value > 0)) fail('INVALID_DEPLOYMENT', 'Finite positive object check limits required');
   objectCheckLimits = Object.freeze(cloneData(objectCheckLimits));
@@ -210,6 +211,8 @@ export async function openSelfHosted({ descriptor, deploymentFile, definition, c
     if (contexts.getStore()?.token === token && contexts.getStore().active) return Promise.reject(Object.assign(Error('Cannot start inside admitted runtime work'), { code: 'NESTED_RUNTIME' }));
     if (closing || closed || draining || serving || starting) return Promise.reject(Object.assign(Error('Runtime cannot admit another start'), { code: 'SERVICE_CLOSED' }));
     if (typeof audit!=='boolean') return Promise.reject(Object.assign(Error('Expected boolean audit option'), { code:'INVALID_DEPLOYMENT' }));
+    if (shared !== undefined && schedulerOptions.placement !== undefined)
+      return Promise.reject(Object.assign(Error('Configure placement on the shared scheduler'), {code:'INVALID_DEPLOYMENT'}));
     if (shared!==undefined && (typeof shared?.register!=='function' || workerIntervalMs!==0 || maxJobs!==1)) return Promise.reject(Object.assign(Error('A shared scheduler owns its own budget and interval'), { code: 'INVALID_DEPLOYMENT' }));
     if (!Number.isSafeInteger(workerIntervalMs) || workerIntervalMs < 0 || workerIntervalMs > 2147483647 || !Number.isSafeInteger(maxJobs) || maxJobs < 1) return Promise.reject(Object.assign(Error('Finite worker schedule required'), { code: 'INVALID_DEPLOYMENT' }));
     starting = true;

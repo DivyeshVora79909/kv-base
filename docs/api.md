@@ -1700,7 +1700,8 @@ Use a number for equality or combine `gt`, `gte`, `lt`, `lte`, `eq` and `neq`.
 The scheduler clock supplies time. A synchronous `sampleSystem()` supplies
 fractions from 0 through 1. Missing or invalid readings block the corresponding
 condition. One observation is shared by the gates and execution controller
-per dispatch. The controller must return a nonnegative safe integer `admit`.
+per ordinary dispatch. Placement adds a final live veto after the queue
+reads. The controller must return a nonnegative safe integer `admit`.
 A blocked subscription waits for `retryMs` while dispatch considers a bounded
 page of other groups. Conditions can change after admission. Host measurements
 confer no durable rights or leases.
@@ -2110,8 +2111,11 @@ Each instance owns an ephemeral server ID. `publishPresence()` also works
 without a timer. The default observations use OS CPU counter deltas and
 free memory divided by total memory. Supply container-aware measurements
 when host-wide readings are unsuitable. Missing or expired presence returns
-`null`. Only CPU and memory fractions are published. Supply the host's own
-`sampleSystem` to the scheduler for local gates.
+`null`. In addition to CPU and memory fractions, a heartbeat can include
+`workerSlots`, a nonnegative safe integer supplied by `sampleSystem`.
+Report the number of workers the host can currently accept. Zero
+advertises no spare capacity. Without this field peers assume equal
+wave widths. Supply live local measurements for scheduler gates.
 
 Predictions cover catalog-declared eventual partitions. Keys include the
 deployment, catalog identity, derived namespace, index ID and typed partition.
@@ -2194,11 +2198,22 @@ uncertain signals retain their positions as `undefined`. The singular
 The scheduler considers the first `lookahead` ready queues by rank
 (default 8, range 2–64). A positive gap with a scorer also considers
 up to that many earliest wake times within the same priority bound.
-The best combined score can lie outside these bounded views. Queues
-are assigned in rounds, one per eligible host in each round. Every host
-can still try other work. A displaced head keeps its next turn while
-its row remains unchanged. Different snapshots or spare worker slots
-can lead to overlapping choices.
+The best combined score can lie outside these bounded views. The
+scheduler assigns distinct queues across the reported worker slots.
+While a peer report is fresh it scores its own host using its last
+successful heartbeat when available. Live local conditions and actual
+slot limits still control admission. A small queue can give its unused
+share of the job budget to other selected queues.
+
+A peer assignment defers a local attempt for at most one `retryMs`
+grace period before allowing takeover on the next eligible dispatch.
+The clock starts on first deferral and fresh heartbeats cannot extend
+it. A scheduler remembers up to twice `lookahead` such deadlines across
+directory evictions. At saturation it allows competing claims. Advice
+can be lost on restart. Missing peers, differing observations, short
+grace periods or changing candidates can still produce overlapping
+attempts. Choose a grace period compatible with normal claim times
+and keep periodic discovery running.
 
 Errors, changed candidates or an observation timeout (default 25 ms)
 leave ordinary ordering in place. At most 16 advisory reads run at
@@ -2253,6 +2268,15 @@ Pass `audit:true` for complete authority, source and file checks before opening
 the listener. Defaults are loopback, ephemeral port, a 60-second repair
 interval and one job per dispatch. Local commits wake the dispatcher
 immediately. Zero interval disables local worker admission.
+
+Pass `scheduling` to either `openSelfHosted` or `createTenantHost`.
+The self-hosted entry point also accepts its original `schedulerOptions`
+name. Use only one. Both support placement, capacity, admission,
+worker and job limits, retry delay, reconciliation batch size, custom
+dispatch order and projections. Only the tenant host has a discovery
+source and supports `maxDiscoveredGroups`. Hosts own subscriptions,
+discovery, clock and error handling. Unknown policy keys are rejected.
+Configure placement on an externally supplied scheduler directly.
 
 To share workers across tenants, start one scheduler in the host and pass
 `{scheduler:shared}` when starting each runtime. The host owns the interval

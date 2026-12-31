@@ -24,41 +24,36 @@ function synchronous(value) {
 
 const compare = (a,b) => a === b ? 0 : a < b ? -1 : 1;
 
-// One queue per host in each round. Try free hosts before moving a
-// higher-ranked queue along an augmenting path. A flexible queue can
-// thus leave a scarce eligible host to a more restricted queue.
-function match(work, localId, hostCount) {
-  if (hostCount === 1) return work.map(item => item.group);
-  const preferred = [], fallback = [];
-  let remaining = work;
-  while (remaining.length) {
-    const assigned = new Map(), next = [];
-    function place(item, seen) {
-      for (const {id} of item.hosts) {
-        if (!assigned.has(id)) {
-          assigned.set(id,item);
-          return true;
-        }
-      }
-      for (const {id} of item.hosts) {
-        if (seen.has(id)) continue;
-        seen.add(id);
-        if (place(assigned.get(id), seen)) {
-          assigned.set(id,item);
-          return true;
-        }
-      }
-      return false;
+// A bounded capacitated matching. Never materialize an array of advertised
+// slots. Fill one slot per willing host before giving it a second queue.
+// An augmenting path can move a flexible assignment to fit a constrained one.
+function match(work, limits) {
+  const assigned = new Map([...limits.keys()].map(id => [id, new Set()]));
+  function place(item, seen) {
+    let free;
+    for (const {id} of item.hosts) {
+      const used = assigned.get(id).size;
+      if (used < limits.get(id) && (free === undefined || used < assigned.get(free).size)) free = id;
     }
-    for (const item of remaining)
-      if (assigned.size === hostCount || !place(item, new Set())) next.push(item);
-    for (const [id, item] of assigned)
-      (id === localId ? preferred : fallback).push(item.group);
-    remaining = next;
+    if (free !== undefined) {
+      assigned.get(free).add(item);
+      return true;
+    }
+    for (const {id} of item.hosts) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const held = assigned.get(id);
+      for (const other of held) {
+        if (!place(other,seen)) continue;
+        held.delete(other);
+        held.add(item);
+        return true;
+      }
+    }
+    return false;
   }
-  // A peer preference never reserves work. The original queue remains
-  // available if this host has capacity after trying its own assignments.
-  return preferred.concat(fallback);
+  for (const item of work) place(item,new Set());
+  for (const [id,items] of assigned) for (const item of items) item.owner = id;
 }
 
 export function advisoryPlacement(options, report) {
@@ -81,7 +76,8 @@ export function advisoryPlacement(options, report) {
     return [...new Set(ids)].filter(id => id !== localId);
   }
   const fixed = Array.isArray(peers) && roster(peers);
-  const yielded = new WeakSet();
+  const yielded = new WeakSet(), deferred = new Map();
+  const distributed = !fixed || fixed.length > 0;
   let pending = false;
 
   const gap = BigInt(maxPriorityGap);
@@ -91,7 +87,7 @@ export function advisoryPlacement(options, report) {
   // Bound both views. Only consult the time ordering if the first view
   // missed ready work. Recreate this same shortlist after asynchronous I/O.
   async function shortlist(page, time, first) {
-    if (page.length < 2 || yielded.has(page[0].row)) return [];
+    if (!page.length || (!distributed && (page.length === 1 || yielded.has(page[0].row)))) return [];
     const last = page[0].row.contributions.best + gap;
     const groups = new Set(page.slice(0, lookahead));
     if (includeOldest && page.length > lookahead) {
@@ -108,7 +104,7 @@ export function advisoryPlacement(options, report) {
         tenant:scope.tenant, partition:scope.partition, index, resource, priority, lane, count, nextDue, wake,
       }});
     }
-    return candidates;
+    return candidates.length === 1 && page.length > 1 ? [] : candidates;
   }
 
   // Cache I/O runs outside admission. Bound fan-out even for many signals
@@ -148,7 +144,7 @@ export function advisoryPlacement(options, report) {
   }
 
   async function observe(candidates) {
-    if (pending || candidates.length < 2) return;
+    if (pending || !candidates.length) return;
     if (local) return { candidates, hosts: [] };
     pending = true;
     let timer, expired = false;
@@ -160,15 +156,24 @@ export function advisoryPlacement(options, report) {
     } finally { clearTimeout(timer); }
   }
 
-  function order(page, fresh, observation, system, now, permits, localRoom) {
+  function order(page, fresh, observation, system, now, permits, localRoom, slots = 1, retryMs = 1000) {
     const { candidates, hosts } = observation;
     if (!capacity(system) || fresh.length !== candidates.length ||
         candidates.some(({group,row},i) => fresh[i].group !== group || fresh[i].row !== row)) return page;
-    const live = hosts.filter(host => capacity(host) && current(host, now))
+    const limits = new Map([[localId,slots]]);
+    for (const h of hosts) if (capacity(h) && current(h,now) &&
+      (h.workerSlots === undefined || (Number.isSafeInteger(h.workerSlots) && h.workerSlots > 0)))
+      limits.set(h.serverId, h.workerSlots ?? slots);
+    const live = hosts.filter(host => limits.has(host.serverId))
       .map(({serverId, cpuAvailable, memoryAvailable}) => Object.freeze({serverId, cpuAvailable, memoryAvailable}));
     if (!score && !live.length) return page;
-    live.push(Object.freeze({serverId:localId, cpuAvailable:system.cpuAvailable, memoryAvailable:system.memoryAvailable}));
     try {
+      // Compare the same reported observations on all hosts. A newer
+      // private sample still decides whether this host may actually run.
+      const published = live.length && advisories?.lastPresence?.();
+      const self = published?.serverId === localId && current(published, now) && capacity(published)
+        ? published : system;
+      live.push(Object.freeze({serverId:localId, cpuAvailable:self.cpuAvailable, memoryAvailable:self.memoryAvailable}));
       const work = [];
       for (const {group, row, info, signals} of candidates) {
         const snapshot = score && freezeDeep(structuredClone({...info, waitMs:now-info.nextDue}));
@@ -176,7 +181,8 @@ export function advisoryPlacement(options, report) {
           p?.uncertain === false && current(p, now) ? structuredClone(p) : undefined));
         const hosts = [];
         for (const host of live) {
-          if (!permits(group.admitWhen, host, now) || (host.serverId === localId && !localRoom(group))) continue;
+          const here = host.serverId === localId;
+          if (!permits(group.admitWhen, here ? system : host, now) || (here && !localRoom(group))) continue;
           const value = score
             ? synchronous(score({group:snapshot, host, predictions, prediction:predictions[0], now}))
             : affinity(group.id, host);
@@ -192,10 +198,33 @@ export function advisoryPlacement(options, report) {
       work.sort((a,b) => compare(b.value,a.value) ||
         compare(a.row.contributions.best,b.row.contributions.best) ||
         compare(a.row.contributions.wake,b.row.contributions.wake) || compare(a.group.id,b.group.id));
-      const ranked = match(work, localId, live.length);
-      if (!ranked.length) return page;
-      if (ranked[0] !== page[0]) yielded.add(page[0].row);
-      const seen = new Set(ranked);
+      if (!work.length) return page;
+      if (live.length > 1) match(work, limits);
+      const seen = new Set(), preferred = [], takeover = [];
+      for (const {group,owner} of work) {
+        seen.add(group);
+        if (owner && owner !== localId) {
+          // Expiry is local and deliberately independent of the peer's
+          // heartbeat. A live but stalled peer cannot renew this grace.
+          const until = deferred.get(group.id);
+          if (until === undefined) {
+            if (deferred.size < 2 * lookahead) {
+              deferred.set(group.id,now + BigInt(retryMs));
+              continue;
+            }
+            // The directory can rotate faster than the grace period.
+            // At capacity allow a claim instead of continually restarting
+            // the grace on rediscovery. Retire expired hints opportunistically.
+            for (const [key, deadline] of deferred) if (deadline <= now) deferred.delete(key);
+          } else if (now < until) continue;
+          takeover.push(group);
+        } else if (yielded.has(group.row)) takeover.push(group);
+        else preferred.push(group);
+        deferred.delete(group.id);
+        yielded.delete(group.row);
+      }
+      const ranked = takeover.concat(preferred);
+      if (ranked[0] !== page[0] && preferred.includes(page[0])) yielded.add(page[0].row);
       return ranked.concat(page.filter(group => !seen.has(group)));
     } catch (error) { report(error); return page; }
   }
