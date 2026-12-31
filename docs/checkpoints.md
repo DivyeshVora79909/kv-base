@@ -1,5 +1,30 @@
 # Checkpoints and acceptance gates
 
+## Bounded priority sharing and queue selection, 2026-12-31 UTC
+
+The isolated suite at parent 3a03ddf passed all 1,229 tests on Node
+24.22.1, including FoundationDB 7.3.81, SurrealKV and local Dragonfly.
+Four new placement tests failed on the parent. With this change all 27
+cases in `node --test test/dragonfly.test.mjs` passed. The local run of
+`node --test --test-concurrency=4 --test-reporter=tap test/*.test.mjs`
+passed 906 with 166 service-dependent skips.
+
+A local two-process barrier on FoundationDB and Dragonfly compared one
+slot per process and two due reports. With priorities 0 and 1 the strict
+policy gave 12 overlapping first choices in 12 trials. Opting into a gap
+of one gave zero, with 24 first-wave completions. Killing one worker after
+selection and before claiming allowed the survivor to complete both jobs.
+An external brute-force check matched the number of distinct first choices
+for all 8,848 small eligibility matrices tested with shared observations.
+These checks cover local processes and bounded candidates. They give no
+fleet-wide guarantee of collision avoidance or optimal throughput.
+
+Four clients each issuing 96 simultaneous warm prediction reads fell
+back to KV 64 times across the clients with 16 active and 64 queued
+commands per client. With 80 queued the same trial had zero fallbacks.
+Memory, SQLite, SurrealKV and FoundationDB agreed. A timeout can still
+cause fallback. Default cache limits remain unchanged.
+
 ## Retry deadlines under capped discovery, 2026-12-31 UTC
 
 Parent ce54ec4, Node 24.22.1. The frozen-clock witness failed with three

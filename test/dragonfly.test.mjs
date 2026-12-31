@@ -545,3 +545,138 @@ test('placement / automatic dispatch consults a bounded leading tie and ignores 
     assert.deepEqual(seen,[undefined,undefined]);
   } finally {clearTimeout(timeout);}
 });
+
+test('placement / different priorities can share a wave only within the allowed gap',async t=>{
+  for (const gap of [1,2]) {
+    const f=await queues(t);
+    const peers=[f.host({sampleSystem:f.sampleSystem}),f.host({sampleSystem:f.sampleSystem})];
+    for(const peer of peers) await peer.publishPresence();
+    const plans=[];
+    const gate=Promise.withResolvers();
+    t.after(gate.resolve);
+    const subscriptions=f.subscriptions.map((q,i)=>({...q,priority:i?1:-1,async run(options){
+      plans.push(q.engine.tenant);
+      if(plans.length===2)gate.resolve();
+      await gate.promise;
+      return q.run(options);
+    }}));
+    const hosts=peers.map((advisories,i)=>f.scheduler({
+      advisories, peers:peers.map(p=>p.serverId), maxPriorityGap:gap,
+    },{subscriptions:i?[...subscriptions].reverse():subscriptions}));
+    const results=await Promise.all(hosts.map(s=>s.dispatch({maxJobs:1})));
+    assert.deepEqual(plans.sort(),gap===1?['a','a']:['a','b']);
+    assert.equal(results.flat().reduce((n,r)=>n+(r.result?.outcomes.length??0),0),gap===1?1:2);
+    for(const e of f.engines)await e.check();
+  }
+});
+
+test('placement / common work scores survive peer comparison and gated hosts never score', async t=>{
+  const f=await queues(t);
+  const high={cpuAvailable:0.9,memoryAvailable:0.7}, low={...high,cpuAvailable:0.2};
+  const observations=[];
+  const hosts=['high','low'].map((serverId,i)=>f.scheduler({
+    advisories:{serverId, readPresence:id=>({
+      serverId:id, observedAt:f.clock(), expiresAt:f.clock()+50, ...(i ? high : low),
+    })},
+    peers:['low','high'], maxPriorityGap:1,
+    score:({host,group})=>{
+      observations.push([host.serverId,group.tenant]);
+      return (group.tenant==='a'?10:0)+host.cpuAvailable;
+    },
+  },{sampleSystem:()=>i?low:high,subscriptions:f.subscriptions.map((q,j)=>({
+    ...q, priority:j, admitWhen:j?{cpuAvailable:{gte:0.5}}:undefined,
+    run:()=>({outcomes:[true]}),
+  }))}));
+  // Only one host can take B. Assigning A there would leave the other idle.
+  const decisions=await Promise.all(hosts.map(s=>s.dispatch({maxJobs:1})));
+  assert.deepEqual(decisions.map(([r])=>r.tenant),['b','a']);
+  assert.ok(observations.length);
+  assert.ok(observations.every(([id,tenant])=>id!=='low'||tenant!=='b'));
+});
+
+test('placement / score multiple aligned signals and include an older queue beyond priority leaders',async t=>{
+  const f=await queues(t);
+  const {reportQueues}=await import('../examples/reports.mjs');
+  const extra=createEngine({tenant:'c',catalog:f.engines[0].catalog,store:createMemoryStore()});
+  await f.add(extra,'old');
+  const subscriptions=[...f.subscriptions,...reportQueues({engine:extra,clock:f.clock})].map((q,i)=>({...q,priority:i}));
+  // Give the lower priority queue an earlier absolute due date.
+  for(const e of f.engines)await e.mutate([{type:'put',record:{
+    id:'first',tenant:e.tenant,owner:'operator',model:'Report',createdAt:'1',
+    data:{state:'queued',format:'summary',dueAt:'10',values:[5]},
+  }}]);
+  const reads=[],seen=[];
+  const observedAt=f.clock();
+  const advisories={serverId:'local',readPresence:()=>null,readPrediction:(engine,id)=>{
+    reads.push([engine.tenant,id]);
+    const signals={a:[10,0],b:[0,10],c:[7,7]};
+    return {observedAt,expiresAt:observedAt+100, uncertain:id==='stale',
+      size:signals[engine.tenant][id==='jobs'?0:1]};
+  }};
+  const s=f.scheduler({advisories,lookahead:2,maxPriorityGap:2,
+    prediction:()=>['jobs','cost','stale'].map(id=>({id})),
+    score:({group,now,prediction,predictions})=>{
+      seen.push([group.tenant,group.waitMs===now-group.nextDue,prediction===predictions[0],
+        predictions[2],Object.isFrozen(predictions)]);
+      return predictions[0].size+predictions[1].size;
+    }},{subscriptions});
+  const [r]=await s.dispatch({maxJobs:1});
+  assert.equal(r.tenant,'c');
+  assert.deepEqual(seen,['a','b','c'].map(id=>[id,true,true,undefined,true]));
+  assert.equal(reads.length,9);
+  assert.equal((await s.dispatch({maxJobs:1}))[0].tenant,'a');
+});
+
+test('placement / a host-independent work score is meaningful with fresh peers',async t=>{
+  const f=await queues(t);
+  const advisories={serverId:'a', readPresence:serverId=>({
+    ...f.sampleSystem(),serverId,observedAt:f.clock(),expiresAt:f.clock()+50,
+  })};
+  const s=f.scheduler({advisories,peers:['z'],score:({group})=>group.tenant==='b'?100:1});
+  assert.equal((await s.dispatch({maxJobs:1}))[0].tenant,'b');
+});
+
+test('placement / local formulas need no peer service, exclude blocked work and respect the priority boundary',async t=>{
+  const f=await queues(t);
+  const seen=[];
+  const subscriptions=f.subscriptions.map((q,i)=>({...q,priority:i,run:()=>({outcomes:[true]})}));
+  const policy={maxPriorityGap:1, score:({group,host})=>{
+    seen.push([group.tenant,host.serverId]);
+    return Number(group.priority);
+  }};
+  const local=f.scheduler(policy,{subscriptions});
+  assert.equal((await local.dispatch({maxJobs:1}))[0].tenant,'b');
+  assert.deepEqual(seen,[['a','local'],['b','local']]);
+  seen.length=0;
+  const restricted=f.scheduler(policy,{subscriptions:subscriptions.map((q,i)=>({
+    ...q, admitWhen:i?{memoryAvailable:{gte:0.8}}:undefined,
+  }))});
+  assert.equal((await restricted.dispatch({maxJobs:1}))[0].tenant,'a');
+  assert.deepEqual(seen,[['a','local']]);
+  for(const maxPriorityGap of [-1,1.1,Infinity,null,'1'])
+    assert.throws(()=>f.scheduler({...policy,maxPriorityGap}),{code:'INVALID_SCHEDULE'});
+  assert.throws(()=>f.scheduler(policy,{dispatchOrder:{fields:['field'],project:()=>[1]}}),{code:'INVALID_SCHEDULE'});
+  assert.throws(()=>f.scheduler({...policy,peers:['peer']}),{code:'INVALID_SCHEDULE'});
+});
+
+test('placement / evidence reads have bounded fan-out, no queued reads launch after timeout',async t=>{
+  const f=await queues(t);
+  const release=Promise.withResolvers();
+  let running=0,peak=0,started=0;
+  const request=async()=>{
+    started++;
+    peak=Math.max(peak,++running);
+    await release.promise;
+    running--;
+    return null;
+  };
+  const advisories={serverId:'local',readPresence:request,readPrediction:request};
+  const s=f.scheduler({advisories,timeoutMs:30,peers:Array.from({length:64},(_,i)=>'p'+i),
+    prediction:()=>Array.from({length:8},(_,i)=>({id:'signal'+i})),score:()=>1});
+  assert.equal((await s.dispatch({maxJobs:1}))[0].tenant,'a');
+  release.resolve();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(peak,16);
+  assert.equal(started,16);
+  assert.equal(running,0);
+});

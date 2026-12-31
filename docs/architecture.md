@@ -513,17 +513,28 @@ A heap expands the best minimum first and uses in-order position to break
 ties. This lets a newly due high-priority group win while preserving time
 range counts and the earliest future wake in the same tree.
 
-For optional decentralized placement, snapshot a bounded leading tie,
-release admission serialization and read host reports and selected
-predictions. Verify the original queue and row identities against the
-current ordered page before applying advice. The default affinity for
-each queue and host uses weighted rendezvous hashing. Divide available
-capacity by the negative logarithm of a stable hash fraction in (0,1).
-A host ranks each queue by its local score minus the best observed peer
-score. With two hosts seeing the same inputs, these margins have opposite
-signs. Different snapshots, equal scores, larger fleets and failures can
-still produce collisions. No placement decision reserves work on a peer.
-Live local admission and the transactional handler remain authoritative.
+For optional decentralized placement, bound the candidates by priority
+distance from the ready head. Custom rank tuples stay strict. When using
+a positive gap and a scorer, merge the rank and wake views by queue
+identity. This can include an old queue beyond the rank leaders using
+the same AVL. Release serialization for advisory reads. Reconstruct the
+candidate set and compare queue and row identities before using the result.
+
+Apply eligibility conditions before scoring each queue and host pair.
+An application score ranks a queue by its best feasible host score.
+This preserves shared signals such as backlog. By default the queue
+keeps its rank and the host preference uses weighted rendezvous hashing.
+Break remaining ties deterministically. In each round try free hosts
+first, then find an augmenting path to move a flexible assignment if
+another queue has fewer eligible hosts. For identical feasibility
+graphs this maximizes the number of distinct first assignments on the
+shortlist. It gives no global score optimum. Real hosts can disagree
+on readiness, capacity or measurements.
+
+Only reorder local candidates. A peer preference never reserves a
+queue. The local host rechecks admission and the transactional worker
+still owns the claim. This also lets a survivor take work while another
+host's last heartbeat is still visible.
 
 Only selected groups need durable due counts. When the declared minimum
 matches the first order key across every binding, inclusive prefix counts

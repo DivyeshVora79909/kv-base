@@ -2101,6 +2101,10 @@ within their original timeout. Set it to zero for immediate fallback.
 An expired queued read never starts. When the queue fills or all active
 commands are stalled, predictions fall back to KV. Optional publications
 can be dropped at capacity. Bound application concurrency separately.
+For example, admitting 96 simultaneous distinct reads on an otherwise
+idle client with 16 active commands needs at least 80 waiting places.
+Increasing this bound trades more retained requests for fewer fallbacks.
+Only use it if the reads can still finish within the timeout.
 
 Each instance owns an ephemeral server ID. `publishPresence()` also works
 without a timer. The default observations use OS CPU counter deltas and
@@ -2131,9 +2135,18 @@ running independently of the reports.
 ### Optional decentralized placement
 
 Pass `placement` and a synchronous `sampleSystem()` to the root scheduler
-or the tenant host's `scheduling` options. Each process starts its own
-advisory heartbeat with `await hints.start()` and calls `hints.stop()` on
-shutdown. Exchange process IDs through the trusted host environment.
+or the tenant host's `scheduling` options. By default, only queues with
+the same leading rank can change places. With ordinary numeric priorities,
+`maxPriorityGap` allows a queue to move ahead if its priority is at most
+that many units above the best ready priority. Lower numbers run first.
+For example, a gap of two lets priority 7 share a decision with priority
+5 while protecting both from priority 8. The gap must be a nonnegative
+safe integer. A custom `dispatchOrder` requires the default gap of zero.
+
+For shared placement, each process calls `await hints.start()` and
+`hints.stop()` at shutdown. Exchange process IDs through the trusted host
+environment. The following example assumes two declared eventual
+projections partitioned by tenant. Tune the units to the application.
 
 ```js
 const scheduler = createRootScheduler({
@@ -2141,39 +2154,58 @@ const scheduler = createRootScheduler({
   placement: {
     advisories: hints,
     peers: () => currentServerIds,
+    maxPriorityGap: 2,
     lookahead: 8,
     timeoutMs: 25,
+    prediction: ({ tenant }) => [
+      { id: 'waiting', partition: [tenant] },
+      { id: 'recentFailures', partition: [tenant] },
+    ],
+    score({ group, host, predictions: [waiting, failures] }) {
+      const age = Math.min(Number(group.waitMs) / 60000, 10);
+      const demand = waiting ? Math.log1p(waiting.size) : 0;
+      const penalty = failures ? Math.log1p(failures.size) : 0;
+      return age + demand - penalty - Number(group.priority)
+        + Math.min(host.cpuAvailable, host.memoryAvailable);
+    },
   },
 });
 ```
 
-The default policy uses the smaller of available CPU and memory fractions
-to weight a deterministic affinity for each host and queue. Each worker
-prefers a queue where its score exceeds other hosts' scores by the most.
-`peers` is an array of at most 64 server IDs or a synchronous callback
-returning one. The local ID is ignored. Missing or expired reports carry
-no weight. Provide a live roster if process IDs change. The scheduler
-never enumerates all cache keys.
+For local scoring alone omit `advisories`, `peers` and `prediction`.
+The scorer then sees one host with ID `local`. For shared placement,
+`peers` is a list of up to 64 server IDs or a synchronous callback
+returning one. The scheduler ignores its own ID, missing reports and
+expired reports. Without a scorer, queues retain their rank preference
+and a deterministic affinity weighted by available CPU and memory
+selects preferred hosts.
 
-For an application-specific policy, supply a pure synchronous
-`score({ group, host, prediction, now })` returning a finite number.
-Higher scores favor that host. Read-only group fields include `tenant`,
-`index`, `partition`, `resource`, `lane`, `priority`, `count`, `wake` and
-`nextDue`. The metric fields and `now` use bigint. The host supplies
-`serverId`, `cpuAvailable` and `memoryAvailable`. Optionally supply
-`prediction(group)` returning `{ id, partition }` for a declared eventual
-projection or `undefined`. This option requires a scorer because each
-aggregate has application-specific meaning. Absent, expired or uncertain
-estimates arrive as `undefined`. Even a fresh zero can be stale.
+A pure synchronous `score({ group, host, prediction, predictions, now })`
+returns a finite number. A larger score favors the queue and host.
+Read-only group fields include `tenant`, `index`, `partition`, `resource`,
+`lane`, `priority`, `count`, `wake`, `nextDue` and `waitMs` (time since
+`nextDue`). Metric fields and `now` use bigint. The host supplies
+`serverId`, `cpuAvailable` and `memoryAvailable`. Optional
+`prediction(group)` returns one reference, up to eight references in
+order, or `undefined`. It requires a scorer. Missing, expired or
+uncertain signals retain their positions as `undefined`. The singular
+`prediction` argument is `predictions[0]`. Even a fresh zero can be stale.
 
-Only a leading equal-rank page is eligible for reordering. `lookahead`
-defaults to 8, with range 2–64. A displaced head keeps its next turn
-while the row remains unchanged. Errors, a changed page or the placement
-timeout (default 25 ms) leave the ordinary ordering in place. Only one
-lookup batch can be outstanding per scheduler. A timed-out operation
-occupies this slot until it settles. Both manual and automatic dispatch
-recheck local conditions and budgets. Every handler must still verify and
-claim work transactionally. Hosts can choose the same queue.
+The scheduler considers the first `lookahead` ready queues by rank
+(default 8, range 2–64). A positive gap with a scorer also considers
+up to that many earliest wake times within the same priority bound.
+The best combined score can lie outside these bounded views. Queues
+are assigned in rounds, one per eligible host in each round. Every host
+can still try other work. A displaced head keeps its next turn while
+its row remains unchanged. Different snapshots or spare worker slots
+can lead to overlapping choices.
+
+Errors, changed candidates or an observation timeout (default 25 ms)
+leave ordinary ordering in place. At most 16 advisory reads run at
+once per scheduler. A timeout prevents starting further reads in that
+batch. Outstanding calls must settle before another batch starts.
+Manual and automatic dispatch check local gates and budgets again.
+Every handler must still verify and claim work transactionally.
 
 ## Linux runtime, recovery and release (D5)
 

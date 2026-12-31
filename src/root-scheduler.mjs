@@ -193,6 +193,7 @@ export function createRootScheduler({
     } catch {}
   };
   const advisor = placement !== undefined && advisoryPlacement(placement, report);
+  if (advisor?.crossRank && dispatchOrder) invalid();
   function serialize(fn) {
     if (closed) return Promise.reject(Object.assign(Error('Scheduler stopped'), { code: 'SERVICE_CLOSED' }));
     const task = chain.then(fn);
@@ -681,7 +682,8 @@ export function createRootScheduler({
     const page = await serialize(async () => {
       await refresh();
       if (closed || hostBudget?.workerLimits().total === 0) return [];
-      return indexes.eligible(resource, now(), advisor.lookahead);
+      const time = now(), ranked = await indexes.eligible(resource, time, advisor.limit);
+      return advisor.shortlist(ranked, time, n => first(resource, n));
     });
     if (!closed) return advisor.observe(page);
   }
@@ -702,10 +704,16 @@ export function createRootScheduler({
     // rejected groups on the existing wake ordering so later pages progress.
     const limited = room && ((supportsJobs && room.execution < slots) || (supportsHooks && room.webhook < slots));
     const lookahead = gated || limited ? Math.min(reconcileBatchSize, 64) : 0;
-    const page = await indexes.eligible(resource, current,
-      Math.min(info.groups, Math.max(activePerGroup.size + slots + lookahead, advice ? advisor.lookahead : 0)));
-    if (advice) advisor.order(page, advice, system, current, permits);
+    let page = await indexes.eligible(resource, current,
+      Math.min(info.groups, Math.max(activePerGroup.size + slots + lookahead, advice ? advisor.limit : 0)));
     const groupCap = group => group.maxWorkers ?? maxWorkersPerGroup;
+    const availableHere = group => group.retryAt <= current && (activePerGroup.get(group.id) ?? 0) < groupCap(group) &&
+      !dirty.has(group) && !notices.has(group.id);
+    if (advice) {
+      const fresh = await advisor.shortlist(page, current, n => first(resource, n));
+      page = advisor.order(page, fresh, advice, system, current, permits,
+        group => availableHere(group) && room?.[group.lane] !== 0);
+    }
     // Rank windows are hints within this host. While a parallel wave is
     // running, start additional workers after its last reserved rank.
     const startRank = new Map();
@@ -716,7 +724,7 @@ export function createRootScheduler({
       const batch = [];
       while (cursor < page.length && batch.length < slots - counts.size) {
         const group = page[cursor++];
-        if (group.retryAt > current || (activePerGroup.get(group.id) ?? 0) >= groupCap(group) || dirty.has(group) || notices.has(group.id)) continue;
+        if (!availableHere(group)) continue;
         if (startRank.has(group.id) && BigInt(startRank.get(group.id)) >= group.row.contributions.count) continue;
         if (room?.[group.lane] === 0 || !permits(group.admitWhen, system, current)) {
           cooldown(group, 'gate', current);
