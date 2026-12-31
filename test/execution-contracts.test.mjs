@@ -1682,7 +1682,14 @@ contract('retry window survives displacement, rediscovery and an in-flight evict
   }));
   for (const cap of [undefined, 1, 256]) {
     let now = 10, calls = 0;
-    const job = {...queued, run(){ calls++; return {outcomes:[]}; }};
+    // Independent fixtures. Restarting another scheduler for the same
+    // queue must now observe the previous empty result's delay.
+    const tenant='cap'+(cap ?? 'all');
+    const isolated=createEngine({store,tenant,catalog:reportCatalog});
+    const command=put('Report','job',{format:'summary',state:'queued',dueAt:'0',values:[3]});
+    command.record.tenant=tenant;
+    await isolated.mutate([command]);
+    const job = {...queued, engine:isolated, run(){ calls++; return {outcomes:[]}; }};
     const entries = [job,...sleepers.slice(0, cap ?? 1)];
     const s = createRootScheduler({clock:()=>now, retryMs:1000, maxDiscoveredGroups:cap, discover:()=>entries});
     t.after(s.stop);
@@ -1692,6 +1699,10 @@ contract('retry window survives displacement, rediscovery and an in-flight evict
     }
     assert.equal(calls, 1, 'empty handler with cap ' + cap);
     await s.stop();
+    const restarted=createRootScheduler({clock:()=>now,retryMs:1000,discover:()=>entries});
+    t.after(restarted.stop);
+    assert.deepEqual(await restarted.dispatch({maxJobs:1}),[]);
+    assert.equal(calls,1);
   }
 
   let now = 10, calls = 0;
@@ -1724,4 +1735,69 @@ contract('retry window survives displacement, rediscovery and an in-flight evict
     await s.dispatch({maxJobs:1});
     assert.equal(calls,expected,'failure at ' + time);
   }
+});
+
+contract('distributed cooldown / another scheduler and a restarted worker respect a queue failure',async (t,store,reopen)=>{
+  const { createRootScheduler } = await import('../src/index.mjs');
+  const { reportCatalog, reportQueues } = await import('../examples/reports.mjs');
+  const engine = engineFor(store,reportCatalog);
+  await engine.mutate([put('Report','job',{format:'summary',state:'queued',dueAt:'0',values:[3]})]);
+  let time=10, calls=0;
+  const clock=()=>time;
+  function start(store) {
+    const engine=engineFor(store,reportCatalog);
+    const [q]=reportQueues({engine,clock});
+    const s=createRootScheduler({clock,retryMs:1000,subscriptions:[{...q,run(options){
+      calls++;
+      if(calls<=2)throw Error('offline');
+      return q.run(options);
+    }}]});
+    t.after(s.stop);
+    return s;
+  }
+  const first=start(store), peer=start(store);
+  await peer.reconcile();
+  assert.equal((await first.dispatch())[0].error,'WORKER_ERROR');
+  assert.deepEqual(await peer.dispatch(),[]);
+  await first.stop();
+  await peer.stop();
+  const resumed=start(await reopen());
+  for (const [at,expected] of [[1009,1],[1010,2],[3009,2],[3010,3]]){
+    time=at;
+    await resumed.dispatch();
+    assert.equal(calls,expected,'observed attempts at '+time);
+  }
+  assert.equal((await resumed.summary()).groups,0);
+});
+
+contract('distributed cooldown / a stale plan cannot bypass or refresh a peer delay',async (t,store)=>{
+  const { createRootScheduler }=await import('../src/index.mjs');
+  const { reportCatalog,reportQueues }=await import('../examples/reports.mjs');
+  const engine=engineFor(store,reportCatalog);
+  await engine.mutate([put('Report','job',{format:'summary',state:'queued',dueAt:'0',values:[3]})]);
+  let time=10;
+  const clock=()=>time, [q]=reportQueues({engine,clock});
+  const entered=Promise.withResolvers(), release=Promise.withResolvers();
+  function scheduler(run) {
+    const s=createRootScheduler({clock,retryMs:1000,subscriptions:[{...q,run}]});
+    t.after(s.stop);
+    return s;
+  }
+  const delayed=scheduler(async options=>{
+    entered.resolve();
+    await release.promise;
+    return q.run(options);
+  }).dispatch();
+  await entered.promise;
+  try {
+    const failure=scheduler(()=>{ throw Error('offline'); });
+    assert.equal((await failure.dispatch())[0].error,'WORKER_ERROR');
+    time=510;
+  } finally { release.resolve(); }
+  assert.deepEqual((await delayed)[0].result.outcomes,[]);
+  time=1009;
+  assert.deepEqual((await q.run({maxJobs:1})).outcomes,[]);
+  time=1010;
+  assert.equal((await q.run({maxJobs:1})).outcomes.length,1);
+  await engine.check();
 });

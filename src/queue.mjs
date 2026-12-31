@@ -2,6 +2,7 @@ import { indexId } from './index-declaration.mjs';
 import { mutateInTransaction } from './mutate.mjs';
 import { validateRecord } from './catalog.mjs';
 import { sourceKey } from './keys.mjs';
+import { blocked } from './queue-retry.mjs';
 import { treeReadWindow } from './read-window.mjs';
 import { assertAuthoritativeState, buildStateEventInTransaction } from './state-resources.mjs';
 import { canonical, compareDomain, decodeDomain, fail, freezeDeep } from './values.mjs';
@@ -114,6 +115,7 @@ export function defineQueue({
       const candidates = await engine.read(async tx => {
         const pages = await Promise.all(
           choices.map(async partition => {
+            if (await blocked(tx,engine,index,partition,now)) return [];
             const page = await treeReadWindow(
               tx,
               catalog,
@@ -170,6 +172,7 @@ export function defineQueue({
       const { sourceId, partition } = candidate;
       return engine.transact(
         async tx => {
+          if (await blocked(tx,engine,index,partition,BigInt(clock()))) return;
           const current = await tx.get(sourceKey(tenant, sourceId));
           if (!current) return;
           const record = validateRecord(catalog, current);

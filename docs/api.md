@@ -1759,11 +1759,25 @@ shares are capped at the respective count. These observations can come
 from different snapshots. Workers still validate membership, leases,
 credentials and quotas. No global due count is inferred.
 
-Empty work delays a group by `retryMs`
-(default 1000). A failed due-count read delays only that group, using
-the same retry policy as a failed handler. Other eligible groups can run
-on the next dispatch. Repeated errors double the delay up to 64 times that base.
-`onError` receives a code. The host bounds callback I/O.
+Empty work delays a group by `retryMs` (default 1000). Repeated failures
+double the delay up to 64 times the base. With a transactional engine, a
+failed or empty handler that leaves the queue due records one KV deadline
+and failure step per logical queue. All processes using that store check it
+when counting selected queues. Built-in queue workers, effect claims and
+accepted-result application also check inside the transaction. Direct
+application and `runOne` respect a postponed application even without a
+scheduler. A later failure cannot shorten its deadline. Application retries
+never repeat the external send.
+
+The guarantee starts at the deadline commit. A worker already executing
+may finish. A crash before recording a failure, a read-only adapter or an
+unavailable store can leave only a local delay. `onError` reports
+`RETRY_PERSISTENCE_FAILED` on a bookkeeping error. Claim conflicts, unknown
+commits, closure, fencing, admission gates and failed due-count reads use
+local backoff so one host cannot suspend healthy peers for those reasons.
+Custom handlers must still transactionally protect any business retry rules
+and leases. Use synchronized clocks and consistent retry settings. The host
+bounds callback I/O.
 
 `const unregister = await scheduler.register(entries)` adds groups immediately.
 `await unregister()` removes them and waits for their active handlers. An
@@ -1795,8 +1809,11 @@ concurrency)` small retry entries. `retrySlots` includes expired entries
 waiting for reuse. `retryOverflows` counts displacements of live deadlines.
 During overflow a newly discovered queue without a slot can wait until
 the last displaced deadline. Its next failure can start at the base
-delay. Stopping the scheduler discards this history. Durable job leases,
-retry policies and provider limits remain authoritative across processes.
+delay for local errors. Stopping discards the local window. Committed
+queue cooldowns, job deadlines, leases and provider limits survive
+scheduler restart. The next successful scheduled handler clears the
+expired deadline it observed. Direct queue deletion or draining outside
+the scheduler can leave an expired marker until the next scheduled success.
 
 The window keeps ready queues ahead of sleepers, then the nearest future
 wake times. At each pass equal-priority peers rotate by queue identity.

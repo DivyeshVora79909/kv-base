@@ -103,3 +103,44 @@ test('primary FoundationDB recovery: an obsolete local failure cannot isolate a 
   let before,result;try{await f.engine.transact(tx=>tx.set(sourceKey(attempt.tenant,attempt.id),attempt));f.time+=11;const current=createEffectWorker({engine:f.engine,custody:f.custody,providers:f.providers,workerId:'same-worker',clock:()=>f.time,leaseMs:10,apply:f.apply}),newLease=await current.claim('effect:raced',true);assert.equal(newLease.claimed,true);before=await f.source('effect:raced');}finally{release();result=await draining;}
   assert.ok(result.outcomes.some(outcome=>outcome.error==='CORRUPT_STATE'&&outcome.stale));assert.deepEqual(await f.source('effect:raced'),before);assert.equal((await factsFor(f,'effect:raced')).length,0);assert.equal(f.server.stats().starts,0);await f.engine.check();
 });
+
+test('direct application and runOne honor a deferred accepted fact on a second worker',async t=>{
+  const f=await fixture(t,'sqlite');
+  await f.accept('bad');
+  f.rejectDelivery=true;
+  const attempt=await f.worker().drain({maxJobs:1});
+  assert.equal(attempt.outcomes[0].deferred,true);
+  f.rejectDelivery=false;
+  const id='effect:bad', dueAt=Number((await f.source(id)).data.dueAt);
+  const second=f.worker();
+  assert.deepEqual(await second.apply(id),{applied:false});
+  assert.equal((await second.runOne(id)).applied,false);
+  assert.equal((await f.source(id)).data.state,'succeeded');
+  f.time=dueAt;
+  assert.deepEqual(await second.apply(id),{applied:true});
+  assert.equal(f.server.stats().starts,1);
+});
+
+test('primary FoundationDB recovery: a late failure cannot shorten an application delay',
+  {skip:clusterFile?false:'Selected real FDB cluster required'},async t=>{
+    const f=await fixture(t,'foundationdb');
+    await f.accept('raced');
+    const entered=Promise.withResolvers(), release=Promise.withResolvers();
+    const earlier=f.worker(async ()=>{
+      entered.resolve();
+      await release.promise;
+      throw Error('earlier failure');
+    }).drain({maxJobs:1});
+    await entered.promise;
+    const other=createEffectWorker({engine:f.engine,custody:f.custody,providers:f.providers,
+      clock:()=>f.time,leaseMs:100,apply(){throw Error('later failure');}});
+    try {
+      const {outcomes}=await other.drain({maxJobs:1});
+      assert.equal(outcomes[0].dueAt,String(f.time+100));
+    } finally { release.resolve(); await earlier; }
+    assert.equal((await f.source('effect:raced')).data.dueAt,String(f.time+100));
+    f.time+=100;
+    assert.deepEqual(await f.worker().apply('effect:raced'),{applied:true});
+    assert.equal(f.server.stats().starts,1);
+    await f.engine.check();
+  });

@@ -257,6 +257,11 @@ export function createTenantHost({
   function readQueue(fn) {
     return createEngine({ store, catalog, tenant: this.tenant, derived: derivedRuntime }).read(fn);
   }
+  function transactQueue(fn) {
+    return lookup(this.tenant, runtime => runtime.engine.transact(fn, { beforeCommit: async () => {
+      if (await runtime.checkFence() !== this.incarnation) fail('RESTORE_FENCED', 'Queue incarnation changed');
+    }}));
+  }
   async function runQueue(options, group) {
     return lookup(group.scope.tenant, async runtime => {
       if ((await runtime.checkFence()) !== group.engine.incarnation)
@@ -276,7 +281,7 @@ export function createTenantHost({
     });
   }
   function watch(runtime) {
-    const engine = { tenant: runtime.tenant, catalog, derived: derivedRuntime, incarnation: runtime.incarnation, read: readQueue };
+    const engine = { tenant: runtime.tenant, catalog, derived: derivedRuntime, incarnation: runtime.incarnation, read: readQueue, transact: transactQueue };
     const byRoot = new Map(),
       watched = new Set(),
       unsubscribe = [];

@@ -1,5 +1,24 @@
 # Checkpoints and acceptance gates
 
+## Cross-process retry deadlines, 2026-12-31 UTC
+
+Parent 928ae10 passed 1,243 checks without skips in the installed-package
+gate on Node 24.22.1, FoundationDB 7.3.81 and local Dragonfly. At ae8adcc,
+five fresh Node processes on one local FoundationDB cluster attempted the
+same failing queue at 10, 1009, 1010 and 3009 ms before succeeding at
+3010 ms. Each was killed after dispatch. A 1000 ms base delay should
+suppress 1009 and 3009. Direct application of an accepted effect could
+also bypass a committed deferral. A concurrent planner with a shorter
+lease reduced a 1100 ms deadline to 1010 ms.
+
+After correction, the 14 retry checks selected by
+`node --test --test-name-pattern='distributed cooldown|retry window|direct application|shorten an application' test/{execution-contracts,effects-recovery}.test.mjs`
+passed with all four adapters available. The ordinary
+`node --test --test-concurrency=4 test/*.test.mjs` pass had 920 successes,
+168 service skips and zero failures. These checks use local stores and
+a simulated provider. They cannot recover a deadline never committed or
+guarantee clock synchronization across machines.
+
 ## Multi-slot placement and runtime integration, 2026-12-31 UTC
 
 Parent ae8adcc. Two Node processes using local FoundationDB and

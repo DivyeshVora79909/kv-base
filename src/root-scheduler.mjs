@@ -6,6 +6,7 @@ import { rootKey, physicalRootKey, readPhysicalHeader } from './keys.mjs';
 import { countThrough } from './tree.mjs';
 import { checkHostBudget, matchesCondition } from './feedback-controller.mjs';
 import { advisoryPlacement } from './placement.mjs';
+import { readRetry, retryAfter, finishRetry } from './queue-retry.mjs';
 import { rootWindow, retryWindow } from './root-window.mjs';
 import { rootIndexes } from './root-indexes.mjs';
 import { canonical, decodeDomain, fail } from './values.mjs';
@@ -620,18 +621,17 @@ export function createRootScheduler({
   }
   // A worker can finish after discovery has evicted or replaced its queue.
   // A parallel success must not cancel a sibling's still-live failure delay.
-  function cooldown(group, reason, time = now()) {
+  function cooldown(group, reason, time = now(), shared) {
     const current = groups.get(group.id);
     if (group.discovered && retries && current !== group) {
       if (current?.discovered) group = current;
       else retries.restore(group, time);
     }
-    const step = group.failures ?? 0;
-    const until = reason === 'success' ? 0n :
-      time + (BigInt(retryMs) << BigInt(reason === 'failure' ? step : 0));
+    const next = shared ?? retryAfter(reason,time,retryMs,group.failures ?? 0);
+    const until = reason === 'success' ? 0n : next.until;
     if (group.retryAt > time && group.retryAt >= until) return;
     group.retryAt = until;
-    if (reason !== 'gate') group.failures = reason === 'failure' ? Math.min(step + 1, 6) : 0;
+    if (reason !== 'gate') group.failures = next.failures;
     if (group.discovered) retries?.remember(group, time);
   }
   function launch(group, jobs, workerIndex = 0, offset = 0) {
@@ -639,7 +639,17 @@ export function createRootScheduler({
     if (hostBudget && !release) return;
     reserved += jobs;
     const outcome = { tenant: group.engine.tenant, resource: group.resource };
-    const startedAt = performance.now();
+    const startedAt = performance.now(), observed = group.retry;
+    async function finish(reason, code) {
+      const time = now();
+      // A host losing a claim or closing cannot delay work on other hosts.
+      let shared;
+      if (!['STORAGE_CONFLICT','COMMIT_UNKNOWN','RESTORE_FENCED','SERVICE_CLOSED','STORAGE_CLOSED'].includes(code)) {
+        try { shared = await finishRetry(group,observed,reason,time,retryMs); }
+        catch (error) { report({code:'RETRY_PERSISTENCE_FAILED', cause:error?.code}); }
+      }
+      cooldown(group, reason, time, shared);
+    }
     const slot = { id: group.id, jobs, end: offset + jobs, resource: group.resource, task: null };
     activePerGroup.set(group.id, (activePerGroup.get(group.id) ?? 0) + 1);
     const task = Promise.resolve()
@@ -649,14 +659,14 @@ export function createRootScheduler({
           : group.run({ maxJobs: jobs, workerIndex, offset }),
       )
       .then(
-        result => {
-          cooldown(group, result?.outcomes?.length ? 'success' : 'empty');
+        async result => {
+          await finish(result?.outcomes?.length ? 'success' : 'empty');
           executionController?.recordOutcome?.({ durationMs: performance.now() - startedAt, failed: false });
           return { ...outcome, result };
         },
-        error => {
-          cooldown(group, 'failure');
+        async error => {
           const code = error?.code ?? 'WORKER_ERROR';
+          await finish('failure',code);
           executionController?.recordOutcome?.({ durationMs: performance.now() - startedAt, failed: true });
           report({ code });
           return { ...outcome, error: code };
@@ -684,12 +694,25 @@ export function createRootScheduler({
   // worker target. A custom unsorted minimum can prove only one due item.
   async function countCandidate(group, current) {
     const { engine, scope } = group;
-    if (!engine.catalog.indexes[scope.view].orderedMinima.includes(group.due))
-      return { count: 1, ordered: false };
+    const ordered = engine.catalog.indexes[scope.view].orderedMinima.includes(group.due);
+    if (!ordered && !engine.transact) return { count:1, ordered };
     try {
-      const count = await engine.read(tx => countThrough(tx, engine.catalog, scope, current));
+      const [count,retry] = await engine.read(tx => Promise.all([
+        ordered ? countThrough(tx, engine.catalog, scope, current) : 1,
+        engine.transact && readRetry(tx,group.id),
+      ]));
+      group.retry = retry;
+      if (retry) {
+        group.failures = retry.failures;
+        if (retry.until > current) {
+          group.retryAt = retry.until;
+          if (group.discovered) retries?.remember(group,current);
+          mark(group);
+          return {count:0, ordered};
+        }
+      }
       if (!count) mark(group);
-      return { count, ordered: true };
+      return {count, ordered};
     } catch (error) {
       cooldown(group, 'failure');
       mark(group);

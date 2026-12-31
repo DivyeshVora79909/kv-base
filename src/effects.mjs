@@ -6,6 +6,7 @@ import { sourceKey } from './keys.mjs';
 import { resolveRequestAuthority, permitsRecord, dominates } from './authority.mjs';
 import { defineWindow } from './constraints.mjs';
 import { defineQueue } from './queue.mjs';
+import { blocked } from './queue-retry.mjs';
 import {
   defineStateMachine,
   assertAuthoritativeState,
@@ -282,6 +283,11 @@ export function createEffectWorker({engine,custody,providers,workerId=randomUUID
     const effect=await get(tx,id);if(!effect)return {claimed:false};const now=time(clock),data=effect.data;if(data.incarnation!==undefined&&incarnation===undefined)fail('RESTORE_FENCED','Required external incarnation unavailable');const restoredLease=data.leaseIncarnation!==undefined&&data.leaseIncarnation!==incarnation;
     const allowed=recovery?['started','unknown'].includes(data.state)&&(data.leaseOwner===workerId||BigInt(data.leaseUntil)<=now||restoredLease):data.state==='pending'&&BigInt(data.dueAt)<=now||data.state==='leased'&&(BigInt(data.leaseUntil)<=now||restoredLease);
     if(!allowed||!matches(data,candidate,now))return {claimed:false};
+    // Early recovery by the lease owner (or after a restore) does not
+    // waive an explicit postponement beyond the original lease.
+    if (data.state !== 'pending' && BigInt(data.dueAt) > BigInt(data.leaseUntil) && BigInt(data.dueAt) > now)
+      return {claimed:false};
+    if (await blocked(tx,engine,EFFECT_QUEUE,[data.operation,data.state],now)) return {claimed:false};
     await checkHistory(tx,effect);
     if(!configured(providers,effect)){await save(tx,[{...effect,data:{...data,state:'isolated',reason:'unsupported provider configuration'}}]);return {claimed:false,isolated:true};}
     const epoch=String(BigInt(data.epoch)+1n),next={...effect,data:{...data,epoch,leaseOwner:workerId,leaseUntil:String(now+BigInt(leaseMs)),dueAt:String(now+BigInt(leaseMs)),...(incarnation===undefined?{}:{leaseIncarnation:incarnation}),state:recovery?'unknown':'leased'}};
@@ -424,7 +430,10 @@ export function createEffectWorker({engine,custody,providers,workerId=randomUUID
     if(records.length)await save(tx,records);return {current,state:current?observedState:effect.data.state,factId:fid};
   });}
   async function applyResult(id,candidate){return transaction(async(tx,incarnation)=>{
-    const effect=await get(tx,id);if(!effect||effect.data.state==='applied')return {applied:false};if(effect.data.state!=='succeeded'||candidate&&!matches(effect.data,candidate,time(clock)))return {applied:false};
+    const effect=await get(tx,id);if(!effect||effect.data.state==='applied')return {applied:false};
+    const now=time(clock);
+    if(effect.data.state!=='succeeded'||BigInt(effect.data.dueAt)>now||!matches(effect.data,candidate,now)||
+       await blocked(tx,engine,EFFECT_QUEUE,[effect.data.operation,'succeeded'],now))return {applied:false};
     await checkHistory(tx,effect);
     const fact=await get(tx,effect.data.lastFactId,'EffectFact');if(!fact||fact.data.effectId!==id||fact.data.result.status!=='accepted')fail('CORRUPT_STATE','Application has no accepted fact');
     const changes=apply?await apply(tx,{effect:cloneData(effect),fact:cloneData(fact)}):[];if(!Array.isArray(changes))fail('INVALID_EFFECT','Application planner must return source commands');
@@ -473,7 +482,12 @@ export function createEffectWorker({engine,custody,providers,workerId=randomUUID
       if(effect.data.state==='applied')return {effectId:id,error:code,applied:true};
       if(effect.data.state!=='succeeded'&&(!token||!owns(effect,token)))return {effectId:id,error:code,stale:true};
       if(effect.data.state==='succeeded'||storageFailure&&['pending','leased','started','unknown'].includes(effect.data.state)){
-        const dueAt=String(time(clock)+BigInt(leaseMs));await save(tx,[{...effect,data:{...effect.data,dueAt,reason:code}}],{recordState:false});return {effectId:id,error:code,deferred:true,dueAt,...(effect.data.state==='succeeded'?{applicationPending:true}:{recoveryRequired:true})};
+        // A late planner failure must not shorten a peer's durable deferral.
+        const next=time(clock)+BigInt(leaseMs);
+        const dueAt=BigInt(effect.data.dueAt)>next ? effect.data.dueAt : String(next);
+        if (dueAt!==effect.data.dueAt)
+          await save(tx,[{...effect,data:{...effect.data,dueAt,reason:code}}],{recordState:false});
+        return {effectId:id,error:code,deferred:true,dueAt,...(effect.data.state==='succeeded'?{applicationPending:true}:{recoveryRequired:true})};
       }
       if(['pending','leased','started','unknown'].includes(effect.data.state)){await checkHistory(tx,effect);await save(tx,[{...effect,data:{...effect.data,state:'isolated',reason:code}}]);return {effectId:id,error:code,isolated:true};}
       return {effectId:id,error:code};

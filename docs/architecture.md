@@ -481,6 +481,17 @@ remain visible. Startup statistics are partial. Remote commits that race a
 page can require another pass. Between batches the walker yields to I/O.
 Later automatic passes spread earlier observed work over a target interval.
 
+A handler can finish after its process loses a planning race, so placement
+advice cannot enforce a retry delay. A private `queue-retry/` key uses the
+logical tenant, view and partition, independent of physical packing and
+generation. When a failed or empty handler leaves a due queue, check the
+actual header and merge the deadline in a serializable transaction. Avoid
+shortening a peer's delay or renewing it for a stale empty read. Retry
+bookkeeping alone on a conflict or uncertain commit. Success clears only
+the expired marker observed at admission. On the healthy path there is no
+extra coordination write. A missing marker is a protected read in built-in
+job transactions. No directory scan or Dragonfly lookup is required.
+
 For capped discovery, store a delayed queue's identity, deadline and
 failure step separately from its subscription. Record the delay when a
 read fails, a gate defers work or a handler finishes. A late result can
